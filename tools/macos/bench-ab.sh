@@ -10,15 +10,21 @@
 #
 #   tools/macos/bench-ab.sh --exe <game executable> \
 #       --a "VICTORY_TWIN_UAV_READS=0" --b "VICTORY_TWIN_UAV_READS=1" \
-#       [--runs 4] [--frames 300] [--warmup 120] [--replay <jsonl>] [--out <dir>]
+#       [--runs 4] [--frames 300] [--warmup 450] [--replay <jsonl>] [--out <dir>]
 #
 # Then: cargo xtask bench-compare <out dir> --frames <measured frames>
 set -eu
 cd "$(dirname "$0")/../.."
 root="$PWD"
-exe="" a="" b="" runs=4 frames=300 warmup=120
+# The warm-up counts world frames, so a faster side leaves it sooner, while
+# the world is still streaming in at fewer draws: with 120 frames the same
+# switches gave medians of 340 to 478 ms on an M5 Pro, with 450 they gave
+# 292 to 298 ms over the settled scene (docs/macos.md).
+exe="" a="" b="" runs=4 frames=300 warmup=450
 replay="$root/tools/macos/bench/stand-still.json"
-out="$root/target/bench/$(date +%Y%m%d-%H%M%S)"
+# The game refuses to write VICTORY_BENCH_OUT inside the repository
+# (victory_gpu::bench::ensure_outside_repo), so the reports go to the cache.
+out="$HOME/Library/Caches/victory-bench/$(date +%Y%m%d-%H%M%S)"
 while [ $# -gt 0 ]; do
     case "$1" in
         --exe) exe="$2"; shift 2 ;;
@@ -35,6 +41,13 @@ done
 [ -n "$exe" ] || { echo "--exe <game executable> is needed" >&2; exit 2; }
 [ -f "$replay" ] || { echo "no replay script $replay" >&2; exit 2; }
 mkdir -p "$out"
+out="$(cd "$out" && pwd -P)"
+case "$out/" in
+    "$(pwd -P)"/*)
+        echo "--out $out is inside the repository, where the game refuses to write its reports; pick a folder outside it" >&2
+        exit 2
+        ;;
+esac
 echo "A: $a" > "$out/sets.txt"
 echo "B: $b" >> "$out/sets.txt"
 
@@ -53,6 +66,9 @@ run() {
 }
 
 run warm "$a"
+# A warm run without a report means none of the others would write one
+# either (a refused path, a run that never reached the world): stop here.
+[ -f "$out/warm.json" ] || { echo "the warm-up run wrote no report; see $out/warm.log" >&2; exit 1; }
 i=1
 while [ "$i" -le "$runs" ]; do
     run "A$i" "$a"

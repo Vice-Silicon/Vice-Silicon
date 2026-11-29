@@ -325,13 +325,15 @@ The title takes its output size from its own settings (`settings.xml`, `video/re
 
 ## A/B benchmarks that the noise does not drown
 
-Single game runs vary by about 20 % (where the camera looks, streaming, heat), more than most changes gain. `tools/macos/bench-ab.sh` runs two switch sets at the same spot, interleaved (A B A B ...), each a full start in benchmark mode: `VICTORY_BENCH_WARMUP` world frames (120) are skipped, `VICTORY_BENCH_EXIT_FRAMES` (300) are measured, and the game exits and writes a `VICTORY_BENCH_OUT` report. `VICTORY_INPUT_REPLAY` gives every run the same input by world frame; `tools/macos/bench/stand-still.json` keeps the player still where the save loads. `VICTORY_KEYS` still steers the menus into the world. One unmeasured run first fills the shader caches; with `VICTORY_PREWARM` set, they are prewarmed.
+Single game runs vary by about 20 % (where the camera looks, streaming, heat), more than most changes gain. `tools/macos/bench-ab.sh` runs two switch sets at the same spot, interleaved (A B A B ...), each a full start in benchmark mode: `VICTORY_BENCH_WARMUP` world frames (450) are skipped, `VICTORY_BENCH_EXIT_FRAMES` (300) are measured, and the game exits and writes a `VICTORY_BENCH_OUT` report. `VICTORY_INPUT_REPLAY` gives every run the same input by world frame; `tools/macos/bench/stand-still.json` keeps the player still where the save loads. `VICTORY_KEYS` still steers the menus into the world. One unmeasured run first fills the shader caches; with `VICTORY_PREWARM` set, they are prewarmed.
+
+The warm-up counts frames, so a side that is faster leaves it sooner, while the world is still streaming in at fewer draws, and measures a cheaper scene. On an M5 Pro (64 GB, Series X, 28 November) a 120-frame warm-up gave medians of 340 to 478 ms for the same switches, with draws a frame averaging 3,600 to 4,500, and one faster run measured 3,164 draws against the other side's 4,362. With 450 frames every run measured the settled prison cell (4,920 to 4,970 draws), medians were 292 to 298 ms, and the 95th percentile was within 7 % of the median, so a 5 % change (`VICTORY_QUICK_SYNC`, `VICTORY_DISJOINT_SPANS` and `VICTORY_CENSUS_FAST` together) showed in two runs a side. `bench-compare` prints each run's draws and warns when the two sides' are more than 5 % apart.
 
 ```bash
 tools/macos/bench-ab.sh --exe <game executable> --a "VICTORY_TWIN_UAV_READS=0" --b "VICTORY_TWIN_UAV_READS=1" --runs 4
 ```
 
-It ends with `cargo xtask bench-compare <dir>`: each run's median frame time, each side's median, B - A, and a bootstrap 95 % interval of it. An interval that holds 0 means those runs cannot tell A from B; add runs. Reports and logs are in `target/bench/<date>`.
+It ends with `cargo xtask bench-compare <dir>`: each run's median frame time, each side's median, B - A, and a bootstrap 95 % interval of it. An interval that holds 0 means those runs cannot tell A from B; add runs. Reports and logs are in `~/Library/Caches/victory-bench/<date>`, outside the repository, where the game refuses to write them; `--out` must be outside it too. If the warm-up run writes no report, the script stops there instead of running the rest for nothing.
 
 ## Optional switches for slow storage, low memory and speed
 

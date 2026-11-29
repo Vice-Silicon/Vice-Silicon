@@ -5,10 +5,20 @@
 //! reports), prints each run's median frame time, each side's median, the
 //! difference B - A and a bootstrap 95 % interval of it. An interval that
 //! holds 0 means the runs cannot tell A from B.
+//!
+//! It also prints each run's draws a frame and warns when the two sides'
+//! medians of them are more than [`SCENE_DRAWS_APART`] apart: frame time
+//! follows the draws, and a side that is faster leaves a warm-up counted in
+//! frames sooner, while the world is still streaming in at fewer draws, so
+//! it measures a cheaper scene than the other side.
 
 use std::path::Path;
 
 use anyhow::{Context, Result};
+
+/// How far apart (as a share) the sides' median draws a frame may be before
+/// the comparison says they measured different scenes.
+const SCENE_DRAWS_APART: f64 = 0.05;
 
 /// What a report gives the comparison.
 #[derive(Debug, Clone, PartialEq)]
@@ -17,6 +27,8 @@ struct Run {
     median: f64,
     p95: f64,
     frames: u64,
+    /// The average draws a frame, if the report has them.
+    draws: Option<f64>,
 }
 
 /// The number after `"key":` at or after `from` in `text`.
@@ -39,11 +51,16 @@ fn parse(name: &str, text: &str) -> Option<Run> {
     let ms = text.find("\"frame_ms\"")?;
     let median = number_after(text, ms, "median")?.0;
     let p95 = number_after(text, ms, "p95")?.0;
+    let draws = text
+        .find("\"draws\"")
+        .and_then(|at| number_after(text, at, "avg"))
+        .map(|(n, _)| n);
     Some(Run {
         name: name.to_owned(),
         median,
         p95,
         frames,
+        draws,
     })
 }
 
@@ -130,8 +147,11 @@ pub fn run(dir: &Path, expected_frames: Option<u64>) -> Result<()> {
         side(dir, 'B', expected_frames)?,
     );
     for r in a.iter().chain(&b) {
+        let draws = r
+            .draws
+            .map_or(String::new(), |d| format!(", {d:.0} draws/frame"));
         println!(
-            "  {}: median {:7.1} ms, p95 {:7.1} ms, {} frames",
+            "  {}: median {:7.1} ms, p95 {:7.1} ms, {} frames{draws}",
             r.name, r.median, r.p95, r.frames
         );
     }
@@ -158,7 +178,26 @@ pub fn run(dir: &Path, expected_frames: Option<u64>) -> Result<()> {
     if lo <= 0.0 && 0.0 <= hi {
         println!("the interval holds 0: no difference these runs can show");
     }
+    if let Some((da, db)) = scenes_apart(&a, &b) {
+        println!(
+            "warning: A and B measured different scenes ({da:.0} against {db:.0} draws/frame, more than {:.0} % \
+             apart), so B - A is partly the scene: a longer --warmup, or VICTORY_BENCH_WARM_DRAWS, measures the \
+             settled scene on both sides",
+            SCENE_DRAWS_APART * 100.0
+        );
+    }
     Ok(())
+}
+
+/// The sides' median draws a frame, when every run has them and they are
+/// more than [`SCENE_DRAWS_APART`] apart.
+fn scenes_apart(a: &[Run], b: &[Run]) -> Option<(f64, f64)> {
+    let draws = |runs: &[Run]| -> Option<f64> {
+        let d: Option<Vec<f64>> = runs.iter().map(|r| r.draws).collect();
+        d.filter(|d| !d.is_empty()).map(|d| median(&d))
+    };
+    let (da, db) = (draws(a)?, draws(b)?);
+    ((da - db).abs() > SCENE_DRAWS_APART * da.max(db)).then_some((da, db))
 }
 
 #[cfg(test)]
@@ -170,7 +209,12 @@ mod tests {
     #[test]
     fn reads_the_benchmark_report() {
         let r = parse("A1.json", REPORT).unwrap();
-        assert_eq!((r.median, r.p95, r.frames), (338.5, 390.25, 300));
+        assert_eq!(
+            (r.median, r.p95, r.frames, r.draws),
+            (338.5, 390.25, 300, Some(6800.0))
+        );
+        let older = REPORT.replace("  \"draws\": {\n    \"avg\": 6800.000\n  },\n", "");
+        assert_eq!(parse("A3.json", &older).unwrap().draws, None);
         let gone = REPORT.replace("\"device_removed\": false", "\"device_removed\": true");
         assert_eq!(parse("A2.json", &gone), None);
     }
@@ -183,6 +227,37 @@ mod tests {
         let (lo, hi) = interval(&[340.0, 300.0, 380.0], &[330.0, 370.0, 310.0], 10_000);
         assert!(lo <= 0.0 && 0.0 <= hi, "{lo} {hi}");
         assert_eq!(median(&[3.0, 1.0, 2.0, 4.0]), 2.5);
+    }
+
+    #[test]
+    fn sides_that_drew_different_scenes_are_told_apart() {
+        let run = |draws| Run {
+            name: String::new(),
+            median: 300.0,
+            p95: 320.0,
+            frames: 250,
+            draws,
+        };
+        // The 28 November runs on an M5 Pro: the faster side measured the
+        // world still streaming in (3164 draws a frame against 4362).
+        assert_eq!(
+            scenes_apart(
+                &[run(Some(4362.0)), run(Some(4371.0))],
+                &[run(Some(3164.0)), run(Some(3200.0))]
+            ),
+            Some((4366.5, 3182.0))
+        );
+        assert_eq!(
+            scenes_apart(
+                &[run(Some(4938.0)), run(Some(4948.0))],
+                &[run(Some(4970.0)), run(Some(4920.0))]
+            ),
+            None
+        );
+        assert_eq!(
+            scenes_apart(&[run(None), run(Some(4000.0))], &[run(Some(3000.0))]),
+            None
+        );
     }
 
     #[test]
