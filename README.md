@@ -10,7 +10,7 @@ It is built on <a href="https://github.com/Marvisak/VIctory">VIctory</a>, which 
 <p align="center">
 <img alt="Apple Silicon M1 or newer" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-555555">
 <img alt="macOS 15 or newer" src="https://img.shields.io/badge/macOS-15%2B-blue">
-<img alt="701 tests passed" src="https://img.shields.io/badge/tests-701%20passed-2ea44f">
+<img alt="1,860 tests passed under Wine" src="https://img.shields.io/badge/tests-1860%20passed-2ea44f">
 <img alt="GPL-3.0 licence" src="https://img.shields.io/badge/licence-GPL--3.0-lightgrey">
 </p>
 
@@ -18,8 +18,21 @@ It is built on <a href="https://github.com/Marvisak/VIctory">VIctory</a>, which 
 If you want to see GTA VI on a Mac, please star the repo and read <a href="CONTRIBUTING.md">CONTRIBUTING.md</a>. Help is welcome at every level.
 </p>
 
+<table>
+<tr>
+<td width="50%"><a href="https://github.com/user-attachments/assets/da277c75-8045-48d5-9b90-ab3c14563018"><img src="https://github.com/user-attachments/assets/da277c75-8045-48d5-9b90-ab3c14563018" alt="The player in an orange prison uniform beside a guard in the prison block"></a><br><sub>The prison block with a guard, <b>5 fps</b> (191.8 ms a frame)</sub></td>
+<td width="50%"><a href="https://github.com/user-attachments/assets/9bb0c416-43e0-4304-92e8-8c15f3b5a472"><img src="https://github.com/user-attachments/assets/9bb0c416-43e0-4304-92e8-8c15f3b5a472" alt="A guard leads the player down a lit prison corridor"></a><br><sub>Led down the prison corridor, <b>3 fps</b> (333.7 ms a frame)</sub></td>
+</tr>
+<tr>
+<td width="50%"><a href="https://github.com/user-attachments/assets/778d5e50-6ba9-40d4-8454-5cd97832c1bc"><img src="https://github.com/user-attachments/assets/778d5e50-6ba9-40d4-8454-5cd97832c1bc" alt="The player at the counter of a lit pawn shop with other characters"></a><br><sub>The pawn shop in the story's first robbery, <b>2 fps</b> (471 ms a frame)</sub></td>
+<td width="50%"><a href="https://github.com/user-attachments/assets/ac52b73c-b29e-4e14-8e31-c6bbea976125"><img src="https://github.com/user-attachments/assets/ac52b73c-b29e-4e14-8e31-c6bbea976125" alt="An airboat chase across a river with a bridge, trees and clouds"></a><br><sub>An airboat chase on the river, <b>2 fps</b> (520.8 ms a frame)</sub></td>
+</tr>
+</table>
+
+<p align="center"><sub>Played on main by Animacustoms on a 32 GB M1 Max with the Series S profile, 28 and 29 November 2026 (#662). Each window title shows the frame rate at that moment. Click a picture for its full size, and see <a href="docs/gallery.md">docs/gallery.md</a> for more.</sub></p>
+
 > [!IMPORTANT]
-> **The game is not playable yet, on the Mac or anywhere else.** On testers' Macs the game starts, plays its intro and audio, loads into the world and, since 27 November, gives the player control in the prologue cell on several Macs, from a 16 GB M1 Pro to an M5 Max (#50, #513, #632). It is still far too slow and wrong-looking to play. On current main a world frame takes about 0.2 to 1 s on most Macs, and the best tester numbers are about 6 fps on a 24 GB M5 Pro and an M1 Max with the memory switch set (#664, #662). Lighting is still partly missing, some surfaces flash white and some geometry is missing, mostly because a few dozen of the game's compute shaders still do not translate for Apple's 32-lane waves (#413, #553). Macs with 32 GB or less should start with `VICTORY_SET=16gb` (#454, #662). This project makes the whole VIctory platform run on a Mac, so the Mac moves forward as VIctory does. No game files are included here or ever will be. You need your own copy of the game.
+> **The game is not playable yet, but the story now plays on a Mac at 2 to 5 fps.** On current main the game boots, runs its menus at about 30 fps, loads into the world and gives the player control. On a 32 GB M1 Max with the Series S profile it has gone past the prison prologue into the story's first robbery and an airboat chase, at 2 to 5 fps depending on the scene, with a settled benchmark of 2.5 fps (381 to 403 ms a frame) in the prison (#662). An M5 Pro runs a world frame in about 277 ms, or 3.6 fps, with `VICTORY_SET=m5pro` (#753). A separate Mac branch by Ahmet Dedeler reaches 6 to 8 fps on an M5 Max (#448, #771), and we are bringing its ideas here. What is still wrong: some lighting and ray-traced effects are missing or flash white, a few dozen of the game's compute shaders do not translate for Apple's 32-lane GPU waves, and long runs can still stall. Macs with 32 GB or less should start with `VICTORY_SET=16gb` or `24gb`. No game files are included here or ever will be. You need your own copy of the game.
 
 ## What works today
 
@@ -31,11 +44,11 @@ Every part of VIctory now runs on an Apple Silicon Mac, and its full test suite 
 | Console runtime | Stands in for the Xbox: memory, files, saves, input, audio and network rules | Works |
 | GPU layer | Turns the console's Direct3D 12.X into desktop Direct3D 12 | Works on Metal through D3DMetal |
 | Shader recompiler | Recompiles the console GPU's shaders, checked against the hardware's results | All 69 checks pass on Metal |
-| Test suite | 711 tests across every crate | 701 passed, 0 failed, 10 ignored |
+| Test suite | 1,922 tests across every crate under Wine, 908 natively | 1,860 and 885 passed, 0 failed, on main on 29 November 2026 |
 
 <p align="center"><img src="docs/images/tests.svg" width="640" alt="Terminal output of the test suite under CrossOver Wine with D3DMetal on an Apple M4: 701 passed and 0 failed"></p>
 
-This is the real result of a clean run of `./setup.sh` followed by the test suite on a MacBook with an M4 chip.
+The picture is the first clean run of `./setup.sh` and the test suite on a MacBook with an M4 chip, on 25 November 2026, when the suite had 711 tests. It has grown since, and the table above has the current numbers.
 
 Getting there took a few Mac-specific fixes, and each one is explained in [docs/macos.md](docs/macos.md). Two of them fixed real bugs that would have broken the picture on screen. Texture uploads were being skipped because Wine cannot see the memory that D3DMetal maps, and Metal's `sin` and `cos` return 0 where the console GPU returns NaN.
 
@@ -50,6 +63,9 @@ Several people who own the game have run it on their Macs and reported back in t
 | M5 | At the Player prompt the game's 3840x2160 image held the picture while the 1920x1080 image sent to the window was black. | #15 |
 | M2 Max, 32 GB, Series X | On 25 and 26 November, with CrossOver 26.3 and D3DMetal 4.0 beta 3, #167, #178 and local unmerged patches (mesh output counting and linking, and an opt-out of the wave32 path), the game reached the in-world prologue cinematics and the opening credits, with `VICTORY_KEYS` passing the prompts. In one earlier run the gameplay HUD appeared on screen; that player control responds has not been verified. Compiler disconnects fell to 0 and one mesh-size rejection remained. Heavy frames took about 2 to 10 s. Some runs ended in the game's heartbeat check, at different times in the world, and others reached a 30-minute cap. In the two runs that held A for 30 s during the opening cinematic, the picture went almost empty, which the runs without that hold did not do. | #28 |
 | M2 Pro, 32 GB, Series X | On 25 and 26 November the game reached the world, the opening credits and the prologue's first gameplay prompt ("Move around / Move the camera"), and the camera followed input from the keyboard stand-in pad, at about 2 s per world frame. One run lasted almost 35 minutes before the game's watchdog stopped it. On main `b6dd0b1` with fault tracking the prologue yard drew recognisably (fence, guard tower, sky, figures), where a day earlier it was red and neon smears. Lighting is still broken and some layers are stale. | #50, #131 |
+| M1 Max, 32 GB, Series S, 28 and 29 November | On main from `64ade10` to `2738044` with `VICTORY_SET=m1max`, the game went past the prison prologue into the pawn shop robbery and an airboat chase on the river, at 2 to 5 fps depending on the scene. A settled benchmark in the prison gave 381 to 403 ms a frame (2.5 fps), down from 570 to 600 ms on `64ade10`. `VICTORY_RAY_SKIP=activate,shadow` removed the white ray flashes, and that is now the default (#763). | #662 |
+| M5 Pro, 64 GB, Series X, 28 November | Forty measured runs on main `2738044`. A world frame takes about 277 to 282 ms (3.6 fps) with `VICTORY_QUICK_SYNC`, `VICTORY_DISJOINT_SPANS` and `VICTORY_CENSUS_FAST`, which made it 5.4% faster and are now `VICTORY_SET=m5pro`. | #753 |
+| M1 Max, 32 GB, Series S, 29 November | The same Mac and save on main and on Ahmet Dedeler's separate branch: about 441 ms a frame on main against about 420 ms on that branch, with its preparing step at 32 ms against our 140 ms because it aliases more of the game's memory. | #771 |
 | M1 Max, 32 GB, Series X, 27 November | With `VICTORY_BARRIER_AFTER_CAP=1` (#514) the world draws and the player has control in the prologue cell, at about 1 s per frame and 4,900 draws per frame. Without it the TAA resolve shader was refused and the screen stayed black. White flashes, ghosting and grey skin remain, and 35 shaders still do not translate. | #50, #513 |
 | M1 Max, 32 GB, Series X, 28 November | On main `4396e31` without a switch set the game used about 30 GB and deadlocked before the world. With `VICTORY_SET=16gb` and `VICTORY_GPU_BUDGET_MB=8192` it stayed under 10 GB and ran the world at about 6 fps. `VICTORY_RAY_SKIP=activate` took a frame from 731 to 607 ms. | #662 |
 | M1 Pro, 16 GB, Series S, 27 and 28 November | On main `d1609d9` with a warm pipeline cache the game reached a lit night street, buildings, daylight outdoors and the gameplay HUD, about 28 minutes in, before Rosetta stopped with "EmulateForward". A second 16 GB Mac (M2 Pro) is trying to repeat it. | #632 |
@@ -63,7 +79,6 @@ Several people who own the game have run it on their Macs and reported back in t
 | M5 Pro, Series X | On 25 November, with no variables set, the game ran its intro and loading at 25 to 30 fps, then its draw count jumped to 3,000 to 3,900 per frame, which suggests it was drawing the world, though the screen stayed grey at 0.1 fps. A later run with `VICTORY_PATCH_MASKED=all` only went on into the world and drew a dark city skyline, still at 0.1 fps. After the freeze fixes, plain main with `VICTORY_PATCH_MASKED=all VICTORY_FAULT_TRACKING=1` loaded into the world with up to 5,400 draws per frame and no freeze, at 0.2 fps. With #111 (fewer memory mappings under Wine's one memory lock) world frames fell from 4.5 s to about 2.4 to 2.9 s while it copied 57 to 83 GB of memory per frame. With the store patch and fault tracking on, copies stayed under a few MB per frame through loading, and it froze about three minutes in. That freeze led to #63. | #50 |
 | M3 Max, Series X | On 25 November the picture showed with no workaround. The intro played and the game reached the "Vice City, two years ago" title card, where it froze while Apple's shader compiler kept crashing. A second run with a warm shader cache had no compiler crashes, but the window went black after the loading artwork. In a later run the game world appeared on screen before the game's own watchdog stopped it, with frames taking up to 28 seconds, most of it copying memory. With the store patch from #59 and #60 and fault tracking on, loading ran at 26 fps instead of 8 and copies fell from 158.7 MB to under 1 MB per frame, until a freeze about three minutes in. After the freeze fixes, plain main stayed in the world for over 20 minutes without freezing, at 0.1 to 0.2 fps, with far fewer shader compiler crashes (37 against about 150). With today's speed changes frames there were 14% faster, and a later run stayed in the world for 11 minutes before the game's own timing checks gave up at about 12 seconds per frame. | #50 |
 
-<p align="center"><img loading="lazy" src="https://github.com/user-attachments/assets/02bc86ef-2b66-4b39-91de-4d8d398833d6" width="480" alt="The prologue yard of the game on an M2 Pro under VIctory"><br><sub>The prologue yard on cocobailey's M2 Pro on main <code>b6dd0b1</code>, 26 November 2026 (#50).</sub></p>
 
 <p align="center">More screenshots and videos from testers are in <a href="docs/gallery.md">docs/gallery.md</a>.</p>
 

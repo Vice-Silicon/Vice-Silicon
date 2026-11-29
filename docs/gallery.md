@@ -1,6 +1,22 @@
 # What testers have seen
 
-Screenshots and videos that testers posted in the issues. The ones from 27 and 28 November are at the top, and the older ones follow. They are kept here rather than in the README so the README loads quickly. Each one is the game window only, from the tester's own copy of the game.
+Screenshots and videos that testers posted in the issues. The newest are at the top, and the older ones follow. They are kept here rather than in the README so the README loads quickly. Each one is the game window only, from the tester's own copy of the game.
+
+- The cell with depth of field and glass drawn, Series S with `VICTORY_AMBIENT=estimate`, 2 fps (573 ms a frame), main `64ade10` on Animacustoms's 32 GB M1 Max, 28 and 29 November 2026 (#662).
+
+  <img src="https://github.com/user-attachments/assets/e81f3e3f-6872-4001-b5ab-5e4ae641659f" width="480" alt="The prison cell with depth of field on an M1 Max under VIctory" loading="lazy">
+
+- Running from the police across rooftops in the low sun, 1 fps, main `64ade10` on Animacustoms's 32 GB M1 Max, 28 and 29 November 2026 (#662).
+
+  <img src="https://github.com/user-attachments/assets/e85d95af-897b-475b-bfbc-2d5ea046868b" width="480" alt="A rooftop chase in low sunlight on an M1 Max under VIctory" loading="lazy">
+
+- Open water under a bridge with sun glare, main on Animacustoms's 32 GB M1 Max, 28 and 29 November 2026 (#662).
+
+  <img src="https://github.com/user-attachments/assets/d8afe5d8-0a5d-486d-960a-793785ac9628" width="480" alt="Open water and a bridge on an M1 Max under VIctory" loading="lazy">
+
+- The airboat chase with spray, 1 fps (742.8 ms a frame), main on Animacustoms's 32 GB M1 Max, 28 and 29 November 2026 (#662).
+
+  <img src="https://github.com/user-attachments/assets/1d8942bf-3622-47b7-8e6a-8927917bdfd8" width="480" alt="The airboat chase with spray on an M1 Max under VIctory" loading="lazy">
 
 - [Video](https://github.com/user-attachments/assets/37e042d7-238b-4a75-b4ef-aef3f9eeecb8): hackgods's M5 Pro (64 GB), Series X, 27 November 2026, sped up about 10 times. The player walks around the opening cell, gets the "Approach a cellmate" prompt and then follows the prison guard to the door, at about 2.2 fps in this capture build (#513).
 
