@@ -5810,18 +5810,30 @@ impl HostList {
                 Step::GpuWrite(shadow, address, len, marked, _) => {
                     // The shaders start from the title's data, which a
                     // snapshot must hold (marked ranges keep none).
-                    if shadow.is_aliased() {
+                    let key = std::sync::Arc::as_ptr(shadow) as usize;
+                    // With `VICTORY_PREP_AHEAD=ranges` the write waits only
+                    // for a flight that touches it and flushes only its own
+                    // copy. Otherwise it is as before: the flight lands
+                    // first and every pending refresh is done.
+                    let overlap = flight::prep_ranges_enabled();
+                    if overlap && shadow.is_aliased() {
                         continue;
                     }
-                    let key = std::sync::Arc::as_ptr(shadow) as usize;
-                    if flight::conflicts_gpu_write(key, *address, *len) {
+                    if overlap && flight::conflicts_gpu_write(key, *address, *len) {
                         batch
                             .deferred_gpu_writes
                             .push((shadow.clone(), *address, *len, *marked));
                         continue;
                     }
+                    if !overlap {
+                        flight::before_gpu_write(key, *address, *len);
+                    }
                     if !marked {
-                        batch.flush_shadow(shadow);
+                        if overlap {
+                            batch.flush_shadow(shadow);
+                        } else {
+                            batch.flush();
+                        }
                     }
                     shadow.writing(*address, *len, *marked);
                     // Constants among these bytes are the shaders' from
@@ -6175,6 +6187,12 @@ impl Batch {
         }
         let (key, end) = (std::sync::Arc::as_ptr(shadow) as usize, address + len);
         flight::probe_refresh(key, address, len);
+        // With `VICTORY_PREP_AHEAD=ranges` a refresh that meets the flight
+        // lands it when the batch is flushed (`flush_work`); otherwise here,
+        // as before.
+        if !flight::prep_ranges_enabled() {
+            flight::before_refresh(key, address, len);
+        }
         // Only what is not current: most lists ask for a copy whole, after
         // a title copy took a few bytes of it.
         let empty = crate::ranges::Ranges::default();
@@ -9015,6 +9033,8 @@ mod batch {
 
     #[test]
     fn step_gpu_write_flushes_only_its_own_shadow() {
+        // Only with `VICTORY_PREP_AHEAD=ranges`; otherwise a write flushes all.
+        let _mode = super::flight::ModeGuard::with_prep_ranges();
         let Some((pa, a)) = plain(2) else {
             return; // no host GPU here
         };
