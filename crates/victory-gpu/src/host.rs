@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::backend::{BufferState, HostCommands, HostGpu, HostMemory};
+use crate::backend::{BufferState, HostCommands, HostGpu, HostMemory, TitleBuffer};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -2903,6 +2903,7 @@ impl Host {
                 group.push(mark.list());
             }
             let queue = self.queue();
+            self.make_title_memory_resident();
             // SAFETY: closed lists; the fence and event are ours.
             let waited = unsafe {
                 // All native calls share the existing fence signal and wait.
@@ -6795,8 +6796,125 @@ mod title_copies {
     }
 }
 
+/// Keeps the backing heap of an in-place title buffer alive
+/// (`OpenExistingHeapFromAddress*`); empty for committed buffers
+/// (`mach_vm_remap`), which own their own heap.
+#[derive(Default)]
+pub(crate) struct HostResidency(#[allow(dead_code)] Option<ID3D12Heap>);
+
+fn open_existing_heap_buffer(
+    device: &ID3D12Device,
+    address: usize,
+    len: usize,
+) -> Option<TitleBuffer<ID3D12Resource, HostResidency>> {
+    use std::ffi::c_void;
+    use windows::core::Interface;
+
+    // SAFETY: `address` and `len` are page-aligned and live for the call;
+    // D3D12 refuses unsupported hosts with an error HRESULT.
+    let heap = unsafe {
+        device
+            .cast::<ID3D12Device13>()
+            .and_then(|d13| d13.OpenExistingHeapFromAddress1(address as *const c_void, len))
+            .or_else(|_| {
+                device
+                    .cast::<ID3D12Device3>()?
+                    .OpenExistingHeapFromAddress(address as *const c_void)
+            })
+            .ok()?
+    };
+
+    let mut desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: len as u64,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+
+    for flags in [
+        D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_FLAG_NONE,
+    ] {
+        desc.Flags = flags;
+        let mut placed: Option<ID3D12Resource> = None;
+        // SAFETY: plain placement at offset 0 of a live heap of `len` bytes.
+        let made = unsafe {
+            device.CreatePlacedResource(
+                &heap,
+                0,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut placed,
+            )
+        };
+        if let Ok(()) = made
+            && let Some(buffer) = placed
+        {
+            // SAFETY: `buffer` is live.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            if gpu != 0 {
+                return Some(TitleBuffer {
+                    buffer,
+                    cpu: address as *mut u8,
+                    offset: 0,
+                    gpu,
+                    residency: HostResidency(Some(heap)),
+                });
+            }
+        }
+    }
+    None
+}
+
+impl Host {
+    fn open_existing_heap_supported(&self) -> bool {
+        static SUPPORTED: OnceLock<bool> = OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            if cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP") {
+                return false;
+            }
+            use windows_sys::Win32::System::Memory::{
+                MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            };
+            let page = crate::watch::PAGE;
+            // SAFETY: standalone `PAGE`-byte allocation freed below after dropping
+            // any opened heap/buffer.
+            let ptr = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    page,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            };
+            if ptr.is_null() {
+                return false;
+            }
+            let opened = open_existing_heap_buffer(&self.device, ptr as usize, page);
+            let ok = opened.is_some();
+            drop(opened);
+            // SAFETY: `ptr` was allocated with `VirtualAlloc`.
+            unsafe { VirtualFree(ptr, 0, MEM_RELEASE) };
+            if ok {
+                tracing::info!("in-place title memory active (OpenExistingHeapFromAddress)");
+            }
+            ok
+        })
+    }
+}
+
 impl HostMemory for Host {
     type Buffer = ID3D12Resource;
+    type Residency = HostResidency;
 
     /// A GPU-only buffer of `size` bytes in the copy-destination state.
     fn default_buffer(&self, size: u64) -> Option<ID3D12Resource> {
@@ -6896,6 +7014,30 @@ impl HostMemory for Host {
                 None
             }
         }
+    }
+
+    unsafe fn title_buffer(
+        &self,
+        address: usize,
+        len: usize,
+        preserve_contents: bool,
+    ) -> Option<TitleBuffer<ID3D12Resource, HostResidency>> {
+        let page = crate::watch::PAGE;
+        if address == 0
+            || len < page
+            || !address.is_multiple_of(page)
+            || !len.is_multiple_of(page)
+            || address.checked_add(len).is_none()
+        {
+            return None;
+        }
+        if self.open_existing_heap_supported()
+            && let Some(tb) = open_existing_heap_buffer(&self.device, address, len)
+        {
+            return Some(tb);
+        }
+        // SAFETY: caller upholds `[address, address + len)` alignment and ownership.
+        unsafe { crate::alias::remap_title_buffer(self, address, len, preserve_contents) }
     }
 }
 
@@ -9954,6 +10096,83 @@ mod tiled_tests {
             std::slice::from_raw_parts(readback_ptr.cast::<u32>(), WORDS.len())
         };
         assert_eq!(got, &WORDS);
+    }
+
+    #[test]
+    fn host_memory_title_buffer_zero_copy_roundtrip() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        let Some(host) = super::host() else {
+            return;
+        };
+        let _mode = super::ModeGuard::new(false, false);
+        let page = crate::watch::PAGE;
+        // SAFETY: standalone `PAGE`-byte allocation freed after `tb` drops.
+        let ptr = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                page,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        }
+        .cast::<u8>();
+        assert!(!ptr.is_null());
+
+        // SAFETY: `ptr` is valid RW memory of `page` bytes.
+        unsafe { ptr.cast::<u32>().write_volatile(0x1357_2468) };
+
+        let Some(tb) = (unsafe {
+            // SAFETY: `[ptr, ptr + page)` is committed, page-aligned, owned, and outlives `tb`.
+            host.title_buffer(ptr as usize, page, true)
+        }) else {
+            // SAFETY: `ptr` was allocated with `VirtualAlloc`.
+            unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE) };
+            return;
+        };
+
+        // SAFETY: `tb.buffer` is live.
+        assert_eq!(tb.gpu, unsafe { tb.buffer.GetGPUVirtualAddress() } + tb.offset);
+
+        let (readback, readback_ptr) = host.readback_buffer(64).expect("readback buffer");
+        let (upload, upload_ptr) = host.upload_buffer(64).expect("upload buffer");
+
+        // 1. Existing contents survived creation (`preserve_contents = true`).
+        let list = host.new_list().expect("list 1");
+        // SAFETY: open list, live buffers.
+        unsafe { list.list.CopyBufferRegion(&readback, 0, &tb.buffer, tb.offset, 4) };
+        list.close();
+        host.execute(&[&list]);
+        // SAFETY: `host.execute` waited for completion.
+        assert_eq!(unsafe { readback_ptr.cast::<u32>().read_volatile() }, 0x1357_2468);
+
+        // 2. CPU write is visible to the GPU without a refresh copy.
+        // SAFETY: `ptr` is mapped title memory.
+        unsafe { ptr.cast::<u32>().write_volatile(0xCAFE_BABE) };
+        let list = host.new_list().expect("list 2");
+        // SAFETY: open list, live buffers.
+        unsafe { list.list.CopyBufferRegion(&readback, 0, &tb.buffer, tb.offset, 4) };
+        list.close();
+        host.execute(&[&list]);
+        // SAFETY: `host.execute` waited for completion.
+        assert_eq!(unsafe { readback_ptr.cast::<u32>().read_volatile() }, 0xCAFE_BABE);
+
+        // 3. GPU write is visible to the CPU without a copy-back.
+        // SAFETY: `upload_ptr` is mapped upload memory.
+        unsafe { upload_ptr.cast::<u32>().write_volatile(0xBEEF_F00D) };
+        let list = host.new_list().expect("list 3");
+        // SAFETY: open list, live buffers.
+        unsafe { list.list.CopyBufferRegion(&tb.buffer, tb.offset + 16, &upload, 0, 4) };
+        list.close();
+        host.execute(&[&list]);
+        // SAFETY: `host.execute` waited for completion.
+        assert_eq!(unsafe { ptr.add(16).cast::<u32>().read_volatile() }, 0xBEEF_F00D);
+
+        drop(tb);
+        // SAFETY: `tb` is dropped before freeing the backing allocation.
+        unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE) };
     }
 
     #[test]

@@ -11,13 +11,13 @@ The step 0 probe for that work, which needs no game files, is in issue #221.
 | Trait | What it covers | Status |
 | --- | --- | --- |
 | `HostGpu` | What the host can run (mesh shaders, waves of 32, 64-bit heap atomics), new command lists, holding submissions off, and running a submission | Done |
-| `HostMemory` | Host buffers by how the CPU and the GPU share them: GPU-only, upload, readback, and shared (host copies of title memory) | Done |
+| `HostMemory` | Host buffers by how the CPU and the GPU share them (GPU-only, upload, readback, shared), plus in-place title buffers (`title_buffer`) and residency (`Residency`, `make_title_memory_resident`) | Done |
 | `HostCommands` | Buffer copies, buffer state barriers, global shader-write barriers, and closing a list for submission | Partial (copies and barriers; draws, dispatches and bindings next) |
 
 ## What comes next, in order
 
 1. **Recording commands.** Buffer copies, buffer state barriers, global shader-write barriers and closing a list are now behind `HostCommands`. Draws, dispatches, bindings, and texture copies/barriers still record into `HostList::list` directly (`draw.rs`, `memory.rs`, `widened.rs`, `texture.rs`) and come next.
-2. **Title memory in place.** `HostMemory` gains a buffer over title memory itself, plus residency for it. On D3D12 that is `OpenExistingHeapFromAddress` where the host has it, the `mach_vm_remap` alias of #207 under D3DMetal, or nothing. On Metal it is a no-copy buffer, with all its buffers in a residency set. The probe in #221 showed that the GPU does not keep two of its addresses for one physical page coherent within a submission. Memory the title maps at several addresses therefore has to reach the GPU through one buffer, and `title_memory_aliased` already reports where that happens.
+2. **Title memory in place (Done).** `HostMemory` now provides `title_buffer` and `make_title_memory_resident` (`OpenExistingHeapFromAddress*` where supported, `mach_vm_remap` under D3DMetal, or `None`). Physically aliased title memory (`watch::title_memory_aliased`) reuses one canonical GPU buffer (`Shadow::new_aliased_view`) or refuses partial overlaps instead of creating a second GPU buffer over the same physical page.
 3. **Descriptors and root signatures**, as Metal argument buffers in the layout Apple's Metal Shader Converter expects.
 4. **Pipelines.** DXIL from `victory-shader` goes through the Metal Shader Converter, and pipelines are kept in an `MTLBinaryArchive`, built ahead of time by `victory translate --cache --pipelines`.
 5. **Textures** (detiling on the GPU from title memory) **and presentation.**

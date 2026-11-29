@@ -1126,6 +1126,7 @@ impl Host {
             fence_value
         };
         let launched = std::time::Instant::now();
+        crate::backend::HostMemory::make_title_memory_resident(self);
         // SAFETY: closed lists; fence and events are ours.
         let waited = unsafe {
             let mut first = 0;
