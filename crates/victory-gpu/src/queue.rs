@@ -469,7 +469,7 @@ fn pump_ready_under_drain(why: Why) -> bool {
                     &fence,
                     &will_write,
                     &can_join,
-                    coalesce_pieces(),
+                    coalesce_pieces() && !crate::host::async_compute_enabled(),
                 );
                 if item.is_none() && !held.is_empty() {
                     start_held_timer();
@@ -513,12 +513,15 @@ fn pump_ready_under_drain(why: Why) -> bool {
                 hazard_splits_total += hazard_splits;
                 waited_all.extend(waited);
                 let at = std::time::Instant::now();
+                let use_async = crate::host::async_compute_enabled()
+                    && !queues.is_empty()
+                    && queues.iter().all(|&q| queue(q as This).kind == 2);
                 for_each_copy_ordered_part(segments, |part| {
                     let (run_segments, barriers) = part.into_iter().unzip();
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::PumpExecutes, 1);
                     if crate::host::flight1_enabled() {
-                        host.execute_flight1(run_segments, barriers);
+                        host.execute_flight1_on(run_segments, barriers, use_async);
                     } else {
                         host.execute_sync_segments(run_segments, barriers);
                     }

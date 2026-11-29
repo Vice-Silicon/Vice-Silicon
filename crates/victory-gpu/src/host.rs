@@ -60,6 +60,37 @@ impl Drop for Holding {
     }
 }
 
+#[cfg(test)]
+static TEST_ASYNC_COMPUTE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether title compute queues (`kind == 2`) are routed to a dedicated
+/// second host command queue (`VICTORY_ASYNC_COMPUTE=1`, off by default).
+pub(crate) fn async_compute_enabled() -> bool {
+    #[cfg(test)]
+    match TEST_ASYNC_COMPUTE.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::switch::value_is_on(std::env::var_os("VICTORY_ASYNC_COMPUTE").as_deref())
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_async_compute<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(u8);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_ASYNC_COMPUTE.store(self.0, Ordering::Release);
+        }
+    }
+    let prev = TEST_ASYNC_COMPUTE.swap(if on { 2 } else { 1 }, Ordering::AcqRel);
+    let _restore = Restore(prev);
+    f()
+}
+
 /// Submissions held off ([`HostGpu::quiet`]).
 pub(crate) struct Quiet<'a> {
     holding: Option<Holding>,
@@ -100,6 +131,12 @@ pub(crate) struct Host {
     /// The direct queue; a new one replaces it when it stops running work
     /// ([`Host::lost`]).
     queue: Mutex<ID3D12CommandQueue>,
+    /// Optional second command queue for title compute queues
+    /// (`VICTORY_ASYNC_COMPUTE=1`), backed by its own `ID3D12Fence` so compute
+    /// work overlaps Direct work on Apple Silicon.
+    async_queue: OnceLock<Option<ID3D12CommandQueue>>,
+    async_fence: OnceLock<Option<ID3D12Fence>>,
+    async_submitted: std::sync::atomic::AtomicU64,
     pub(crate) depth_bounds_supported: bool,
     enhanced_barriers_supported: bool,
     fence: ID3D12Fence,
@@ -596,6 +633,9 @@ fn create() -> windows::core::Result<Host> {
         Ok(Host {
             device,
             queue: Mutex::new(queue),
+            async_queue: OnceLock::new(),
+            async_fence: OnceLock::new(),
+            async_submitted: std::sync::atomic::AtomicU64::new(0),
             depth_bounds_supported,
             enhanced_barriers_supported,
             fence,
@@ -3501,6 +3541,40 @@ impl Host {
     /// Waits until the host fence reaches `value`, polling `event` every
     /// `poll_ms` milliseconds so a dropped D3DMetal event (#50) never hangs.
     pub(super) fn wait_for_on_event(&self, event: HANDLE, value: u64, poll_ms: u32) {
+        self.wait_for_fence_on_event(&self.fence, event, value, poll_ms);
+    }
+
+    pub(super) fn wait_for_queue(&self, is_async: bool, value: u64) {
+        let fence = if is_async {
+            self.async_fence().unwrap_or(&self.fence)
+        } else {
+            &self.fence
+        };
+        self.wait_for_fence_on_event(fence, self.event, value, 1000);
+    }
+
+    pub(super) fn wait_for_queue_on_event(
+        &self,
+        is_async: bool,
+        event: HANDLE,
+        value: u64,
+        poll_ms: u32,
+    ) {
+        let fence = if is_async {
+            self.async_fence().unwrap_or(&self.fence)
+        } else {
+            &self.fence
+        };
+        self.wait_for_fence_on_event(fence, event, value, poll_ms);
+    }
+
+    fn wait_for_fence_on_event(
+        &self,
+        fence: &ID3D12Fence,
+        event: HANDLE,
+        value: u64,
+        poll_ms: u32,
+    ) {
         use std::sync::atomic::AtomicU64;
         static MISSED: AtomicU64 = AtomicU64::new(0);
         let started = std::time::Instant::now();
@@ -3508,13 +3582,13 @@ impl Host {
         let mut logged_hang = false;
         loop {
             // SAFETY: our fence.
-            if unsafe { self.fence.GetCompletedValue() } >= value {
+            if unsafe { fence.GetCompletedValue() } >= value {
                 return;
             }
             // SAFETY: our event and fence.
             let woke = unsafe { WaitForSingleObject(event, poll_ms) };
             // SAFETY: as above.
-            let completed = unsafe { self.fence.GetCompletedValue() };
+            let completed = unsafe { fence.GetCompletedValue() };
             if completed >= value {
                 if woke != windows::Win32::Foundation::WAIT_OBJECT_0
                     && started.elapsed().as_millis() >= 1000
@@ -3548,6 +3622,42 @@ impl Host {
     /// The queue submissions go to now.
     pub(crate) fn queue(&self) -> ID3D12CommandQueue {
         self.queue.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Optional second host command queue for title compute queues
+    /// (`VICTORY_ASYNC_COMPUTE=1`).
+    pub(super) fn async_queue(&self) -> Option<ID3D12CommandQueue> {
+        self.async_queue
+            .get_or_init(|| {
+                // SAFETY: plain D3D12 command queue creation on our live device.
+                let q: windows::core::Result<ID3D12CommandQueue> = unsafe {
+                    self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                };
+                match q {
+                    Ok(q) => {
+                        name(&q, || "async compute host queue".into());
+                        Some(q)
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not make async compute host queue");
+                        None
+                    }
+                }
+            })
+            .clone()
+    }
+
+    /// Fence paired with [`Self::async_queue`].
+    pub(super) fn async_fence(&self) -> Option<&ID3D12Fence> {
+        self.async_fence
+            .get_or_init(|| {
+                // SAFETY: plain D3D12 fence creation on our live device.
+                unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()
+            })
+            .as_ref()
     }
 
     /// The list submissions end with ([`Mark`]); `None` if it could not be

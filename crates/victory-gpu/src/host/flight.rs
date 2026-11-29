@@ -911,6 +911,8 @@ pub(super) fn probe_counts() -> Vec<u64> {
 
 struct InFlight {
     fence_value: u64,
+    queue_fence_value: u64,
+    is_async: bool,
     segments: Vec<Arc<HostList>>,
     /// Copies whose pages it armed for its shaders' undeclared writes
     /// ([`arm_undeclared`]), disarmed once it has landed.
@@ -946,7 +948,17 @@ impl Host {
     /// ([`prep_ahead_enabled`]), at most two in flight.
     /// Falls back to synchronous execution when Flight-1 is disabled or when
     /// per-submission diagnostics tracing is active on this frame.
+    #[cfg(test)]
     pub(crate) fn execute_flight1(&self, segments: Vec<Arc<HostList>>, barrier_before: Vec<bool>) {
+        self.execute_flight1_on(segments, barrier_before, false);
+    }
+
+    pub(crate) fn execute_flight1_on(
+        &self,
+        segments: Vec<Arc<HostList>>,
+        barrier_before: Vec<bool>,
+        use_async_queue: bool,
+    ) {
         if segments.is_empty() {
             return;
         }
@@ -1094,7 +1106,25 @@ impl Host {
         // Armed before the GPU may write: a title write from here on saves
         // its page.
         let armed = arm_undeclared(&segments, &prep.heaps);
-        let queue = self.queue();
+        let is_async = use_async_queue
+            && crate::host::async_compute_enabled()
+            && self.async_queue().is_some()
+            && self.async_fence().is_some();
+        let queue = if is_async {
+            self.async_queue().expect("checked")
+        } else {
+            self.queue()
+        };
+        let fence = if is_async {
+            self.async_fence().expect("checked")
+        } else {
+            &self.fence
+        };
+        let queue_fence_value = if is_async {
+            self.async_submitted.fetch_add(1, Ordering::AcqRel) + 1
+        } else {
+            fence_value
+        };
         let launched = std::time::Instant::now();
         // SAFETY: closed lists; fence and events are ours.
         let waited = unsafe {
@@ -1111,10 +1141,9 @@ impl Host {
             #[cfg(test)]
             super::tests::native_call(group.len() - first);
             queue.ExecuteCommandLists(&group[first..]);
-            match queue.Signal(&self.fence, fence_value).and_then(|()| {
-                self.fence.SetEventOnCompletion(fence_value, self.event)?;
-                self.fence
-                    .SetEventOnCompletion(fence_value, self.flight_event)
+            match queue.Signal(fence, queue_fence_value).and_then(|()| {
+                fence.SetEventOnCompletion(queue_fence_value, self.event)?;
+                fence.SetEventOnCompletion(queue_fence_value, self.flight_event)
             }) {
                 Ok(()) => true,
                 Err(e) => {
@@ -1140,6 +1169,8 @@ impl Host {
         let split_count = native_boundaries.len();
         let flight = InFlight {
             fence_value,
+            queue_fence_value,
+            is_async,
             segments,
             armed,
             uploads: prep.uploads,
@@ -1288,11 +1319,16 @@ impl Host {
         _reason: Option<Early>,
     ) {
         let gpu_done = if flight.waited {
+            let fence = if flight.is_async {
+                self.async_fence().unwrap_or(&self.fence)
+            } else {
+                &self.fence
+            };
             // SAFETY: plain fence completion query.
-            if unsafe { self.fence.GetCompletedValue() } < flight.fence_value {
+            if unsafe { fence.GetCompletedValue() } < flight.queue_fence_value {
                 #[cfg(feature = "diagnostics")]
                 let started = _reason.map(|_| std::time::Instant::now());
-                self.wait_for(flight.fence_value);
+                self.wait_for_queue(flight.is_async, flight.queue_fence_value);
                 let done = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 if let Some((reason, started)) = _reason.zip(started) {
@@ -1339,10 +1375,10 @@ impl Host {
             // first, as the probe that follows submits behind it.
             let newest = {
                 let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
-                state.flights.back().map(|f| f.fence_value)
+                state.flights.back().map(|f| (f.is_async, f.queue_fence_value))
             };
-            if let Some(v) = newest {
-                self.wait_for(v);
+            if let Some((is_async, v)) = newest {
+                self.wait_for_queue(is_async, v);
             }
             self.lost(submitted, mark);
         }
@@ -1427,7 +1463,7 @@ fn spawn_flight_worker() {
                 return;
             };
             loop {
-                let (fence_value, waited) = {
+                let (fence_value, queue_fence_value, is_async, waited) = {
                     let mut state = host.flight.lock().unwrap_or_else(|e| e.into_inner());
                     while state.flights.is_empty() {
                         state = host
@@ -1436,12 +1472,12 @@ fn spawn_flight_worker() {
                             .unwrap_or_else(|e| e.into_inner());
                     }
                     let f = state.flights.front().expect("a flight in the air");
-                    (f.fence_value, f.waited)
+                    (f.fence_value, f.queue_fence_value, f.is_async, f.waited)
                 };
                 // Wait on the GPU fence WITHOUT holding `HELD` or
                 // `Host::submitted`.
                 if waited {
-                    host.wait_for_on_event(host.flight_event, fence_value, 250);
+                    host.wait_for_queue_on_event(is_async, host.flight_event, queue_fence_value, 250);
                 }
                 let gpu_done = std::time::Instant::now();
                 #[cfg(test)]
@@ -2808,5 +2844,47 @@ void main() {
         for (i, &w) in words.iter().enumerate() {
             assert_eq!(w, (i as u64 + 1) * 100, "submission {i} BoP mismatch");
         }
+    }
+
+    #[test]
+    fn async_compute_queue_executes_concurrently_while_direct_queue_is_gated() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        crate::host::with_async_compute(true, || {
+            let (out_a, out_a_ptr) = host.mapped_buffer(64, true).expect("out_a");
+            let (out_b, out_b_ptr) = host.mapped_buffer(64, true).expect("out_b");
+
+            let mut gate = Gate::hold(host);
+            host.execute_flight1_on(vec![quiet_copy(host, 0x1111_0001, &out_a)], vec![], false);
+
+            let async_before = host.async_submitted.load(Ordering::Acquire);
+            host.execute_flight1_on(vec![quiet_copy(host, 0x7777_0007, &out_b)], vec![], true);
+            let async_target = async_before + 1;
+            let async_fence = host.async_fence().expect("async fence");
+
+            let deadline = Instant::now() + Duration::from_secs(1);
+            // SAFETY: plain fence completion query while Direct queue is gated.
+            while unsafe { async_fence.GetCompletedValue() } < async_target
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // SAFETY: plain fence completion query + readback after completion.
+            let async_done_while_direct_gated =
+                unsafe { async_fence.GetCompletedValue() } >= async_target;
+            assert!(
+                async_done_while_direct_gated,
+                "async compute queue must finish independently while direct queue is gated"
+            );
+            // SAFETY: async_target fence completed, so out_b is written.
+            assert_eq!(unsafe { out_b_ptr.cast::<u32>().read_volatile() }, 0x7777_0007);
+
+            gate.open();
+            host.finish_flight_now();
+            // SAFETY: both flights landed.
+            assert_eq!(unsafe { out_a_ptr.cast::<u32>().read_volatile() }, 0x1111_0001);
+        });
     }
 }
