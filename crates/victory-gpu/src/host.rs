@@ -2560,6 +2560,9 @@ struct Deferred {
     /// Work done once the list has run, before the bottom-of-pipe writes
     /// (title memory shaders wrote at addresses they computed goes back).
     after: Vec<Box<dyn Fn() + Send>>,
+    // only held until the list is reset, no work: keeps `after` empty so
+    // the list can still be quiet at landing
+    holds: Vec<Box<dyn std::any::Any + Send>>,
     /// Asked once the list has run, before anything goes back: whether its
     /// shaders read title memory with no copy (`crate::memory`); then what
     /// they wrote through views does not go back either.
@@ -5224,6 +5227,12 @@ impl HostList {
         self.deferred().after.push(Box::new(work));
     }
 
+    /// Keeps `what` alive until the list is reset, as `defer_after` would,
+    /// without counting as work after it.
+    pub(crate) fn defer_keep(&self, what: impl Send + 'static) {
+        self.deferred().holds.push(Box::new(what));
+    }
+
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
         self.deferred().writes.push((dst as usize, what, bytes));
@@ -5379,7 +5388,8 @@ impl HostList {
     /// over).
     pub(crate) fn is_empty(&self) -> bool {
         let d = self.deferred();
-        let has_copies = !d.copies.is_empty();
+        // held objects count here as before, not for the title-copy boundary
+        let has_copies = !d.copies.is_empty() || !d.holds.is_empty();
         !self.has_work(d, has_copies)
     }
 
