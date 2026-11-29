@@ -25,9 +25,23 @@ if [ -n "${VICTORY_SET:-}" ]; then
     applied=
     set_file="$ROOT/tools/macos/sets/$VICTORY_SET.txt"
     [ -f "$set_file" ] || { echo "no switch set $VICTORY_SET: the sets are $(ls "$ROOT/tools/macos/sets" | sed 's/\.txt$//' | tr '\n' ' ')" >&2; exit 1; }
+    tab=$(printf '\t')
+    cr=$(printf '\r')
     while IFS= read -r line || [ -n "$line" ]; do
+        # A value ends where its text ends. The switches compare whole
+        # values, so a space after "1", or the carriage return of a file
+        # saved with Windows line ends, would turn a switch off, and one
+        # after "0" would turn it on, while the line below still shows 1 or 0.
+        while :; do
+            case "$line" in
+                *' '|*"$tab"|*"$cr") line=${line%?} ;;
+                *) break ;;
+            esac
+        done
         case "$line" in
             ''|'#'*) continue ;;
+            *=*) ;;
+            *) echo "$set_file: not NAME=value: $line" >&2; exit 1 ;;
         esac
         name=${line%%=*}
         case "$name" in
