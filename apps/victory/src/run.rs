@@ -108,6 +108,12 @@ pub fn run(
     let original = patching.is_some().then_some(original);
 
     let images = cfg.cache_subdir("images")?;
+    // Rosetta stops on a 256-bit store that faults in its second page, in
+    // the executable and in any title DLL alike: with tracking on there,
+    // each image's list of them is looked for in the cache too.
+    if needs_patch {
+        victory_loader::wide::use_default_dir(cfg.cache_dir.join("wide"));
+    }
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
     // Mapped: the patched bytes (the exe's size, 114 MB) are not needed.
@@ -177,12 +183,53 @@ pub fn run(
     // Every other 256-bit store of the title split into 128-bit halves, from
     // a list made offline (`cargo xtask wide-stores`): Rosetta cannot resume
     // one that faults in its second page.
+    // `VICTORY_PATCH_WIDE` names the list, `0` turns it off; unset, it is
+    // found as a DLL's is (`victory_loader::wide::list_for`).
     #[cfg(windows)]
-    if let Some(list) = std::env::var_os("VICTORY_PATCH_WIDE").filter(|v| !v.is_empty() && v != "0")
     {
-        let (n, refused) =
-            victory_loader::wide::patch(image.base() as u64, std::path::Path::new(&list));
-        println!("wide stores    {n} split into 128-bit halves ({refused} refused)");
+        let list = match std::env::var_os("VICTORY_PATCH_WIDE").filter(|v| !v.is_empty()) {
+            Some(v) if v == "0" => None,
+            Some(v) => Some(std::path::PathBuf::from(v)),
+            None => victory_loader::wide::list_for(&hash, exe),
+        };
+        if let Some(list) = list {
+            let (n, refused) = victory_loader::wide::patch(image.base() as u64, &list);
+            println!("wide stores    {n} split into 128-bit halves ({refused} refused)");
+        }
+    }
+    // A way out of a title lookup that can loop forever on a Mac
+    // (victory_loader::probe_guard); off unless asked for.
+    let guard_lookup = std::env::var("VICTORY_GUARD_LOOKUP").as_deref() == Ok("1");
+    if guard_lookup {
+        match victory_loader::probe_guard::patch(image.base() as u64) {
+            Ok(()) => println!("lookup guard   on: the lookup at +0x50eb750 gives up when its key is absent"),
+            Err(why) => println!("lookup guard   not applied: {why}"),
+        }
+    }
+    // The longest step the title's clamped timers take in a
+    // frame, made longer (victory_loader::time_step); off unless asked for.
+    if let Some(seconds) =
+        victory_loader::time_step::wanted(std::env::var(victory_loader::time_step::SWITCH).ok().as_deref())
+    {
+        match victory_loader::time_step::patch(image.base() as u64, seconds) {
+            Ok(step) => println!(
+                "time step      on: the title's clamped timers step up to {step} s a frame (the title's 1/15 s; asked for {seconds})"
+            ),
+            Err(why) => println!("time step      not applied: {why}"),
+        }
+    }
+    // The title's time budget for placing map pieces, made
+    // larger (victory_loader::map_budget); off unless asked for.
+    if let Some(k) = victory_loader::map_budget::wanted(std::env::var(victory_loader::map_budget::SWITCH).ok().as_deref())
+    {
+        match victory_loader::map_budget::patch(image.base() as u64, k) {
+            Ok(()) => println!(
+                "map budget     on: {} to {} us a frame for placing map pieces (the title's limits times {k})",
+                250 * k,
+                1250 * k
+            ),
+            Err(why) => println!("map budget     not applied: {why}"),
+        }
     }
     let resolver = HleResolver::new(if strict {
         HostPolicy::none()
@@ -252,6 +299,10 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // The title's Bink exports go through the movie skipper when
+    // VICTORY_SKIP_BINK asks for it (bound as before otherwise); beneath
+    // the FidelityFX interposer, which only looks at its own DLL.
+    let with_dlls = victory_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -274,8 +325,15 @@ pub fn run(
         return Ok(0);
     }
     victory_loader::report_crashes();
+    // Upstream also writes the pipeline book from a title thread's shutdown
+    // (`set_before_thread_shutdown`), which this loader has no hook for. The
+    // book is written on a clean exit and on a host GPU failure instead, so a
+    // run killed outright loses what it had recorded (VICTORY_PIPELINE_BOOK).
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
+    if guard_lookup {
+        victory_loader::probe_guard::watch();
+    }
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {
@@ -294,6 +352,8 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    #[cfg(windows)]
+    victory_hle::known_pipelines::flush();
     println!("title exited with {code}");
     Ok(code)
 }
@@ -499,6 +559,9 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
+                // As at startup: Bink imports of DLLs loaded later too
+                // (VICTORY_SKIP_BINK; bound as before otherwise).
+                let resolver = victory_hle::modules::bink::SkipMovies { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",

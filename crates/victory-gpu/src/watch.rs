@@ -958,39 +958,37 @@ impl Tracked {
         let mut g = guards();
         #[cfg(feature = "diagnostics")]
         drop(waited);
-        #[cfg(feature = "diagnostics")]
-        let asked = Timed(std::time::Instant::now(), crate::copystat::C::AliasUs);
-        let others = aliases(&g, &whole);
-        #[cfg(feature = "diagnostics")]
-        drop(asked);
+        let mut committed: BTreeSet<usize> = BTreeSet::new();
+        protect_with_aliases(&mut g, &whole, &[], true, Some(&mut unmapped), |pages| {
+            let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+            for &page in pages {
+                changed.remove(&page);
+                committed.insert(page);
+            }
+            set_dirty(self.changed.2, !changed.is_empty());
+            drop(changed);
+            self.changed.taken_many(pages);
+        });
+        drop(g);
+        unmapped.sort_unstable();
+        unmapped.dedup();
         for (i, &(from, to)) in clipped.iter().enumerate() {
-            let pages: Vec<usize> = pages[i]
+            let range_pages: Vec<usize> = pages[i]
                 .iter()
                 .copied()
                 .filter(|p| !taken.contains(p))
                 .collect();
             // Partial pages are copied but stay dirty for a later request.
-            let whole: Vec<usize> = pages
-                .iter()
-                .copied()
-                .filter(|&p| {
-                    (p * PAGE).max(self.start) >= from && ((p + 1) * PAGE).min(self.end) <= to
-                })
-                .collect();
-            protect_with_aliases(&mut g, &whole, &others, true, Some(&mut unmapped), |pages| {
-                let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
-                for &page in pages {
-                    changed.remove(&page);
-                    taken.insert(page);
+            for &p in &range_pages {
+                if (p * PAGE).max(self.start) >= from
+                    && ((p + 1) * PAGE).min(self.end) <= to
+                    && committed.contains(&p)
+                {
+                    taken.insert(p);
                 }
-                set_dirty(self.changed.2, !changed.is_empty());
-                drop(changed);
-                self.changed.taken_many(pages);
-            });
-            unmapped.sort_unstable();
-            out.push(split_runs(&pages, from, to, &unmapped));
+            }
+            out.push(split_runs(&range_pages, from, to, &unmapped));
         }
-        drop(g);
         out
     }
 
@@ -1936,6 +1934,21 @@ pub(crate) fn alias_pages(at: usize, len: usize) -> Vec<usize> {
         .collect()
 }
 
+/// Alias links `(page, linked_pages)` for pages in `[at, at + len)` under
+/// one lock acquisition, used to enforce a single canonical GPU buffer per
+/// physical backing.
+pub(crate) fn alias_links(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    guards()
+        .alias_of
+        .range(first..last)
+        .map(|(&p, o)| (p, o.clone()))
+        .collect()
+}
+
 /// Handles a write access violation at `at`. Returns `true` when execution
 /// should resume (`EXCEPTION_CONTINUE_EXECUTION`), `false` when the fault does
 /// not belong to our guards (`EXCEPTION_CONTINUE_SEARCH`).
@@ -2439,6 +2452,28 @@ pub(crate) mod tests {
             assert_ne!(unmapped, 0);
             drop(unmapping);
         }
+    }
+
+    #[test]
+    fn take_split_many_batches_contiguous_ranges_into_one_protect() {
+        let p = pool(8);
+        let tracked = track(p, 8 * PAGE, true).expect("pool memory is tracked");
+        let ranges: Vec<(usize, usize)> = (0..8)
+            .map(|i| (p + i * PAGE, p + (i + 1) * PAGE))
+            .collect();
+        PROTECTS.with(|n| n.set(0));
+        let got = tracked.take_split_many(&ranges);
+        assert_eq!(
+            got,
+            ranges
+                .iter()
+                .map(|&(a, b)| (vec![(a, b)], Vec::new()))
+                .collect::<Vec<_>>(),
+        );
+        assert!(tracked.clean());
+        assert_eq!(PROTECTS.with(std::cell::Cell::get), 1);
+        drop(tracked);
+        free(p);
     }
 
     /// Pages of the ranges armed keep their bytes from before the first

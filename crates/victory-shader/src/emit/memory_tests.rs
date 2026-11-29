@@ -125,6 +125,7 @@ fn typed_store_program(soffset: u8) -> Result<HostShader, crate::ShaderError> {
     let io = io::raise(&p, &native).expect("io::raise");
     let lowered = lower::lower(&lower::Parts {
         halves_rendezvous: false,
+        halves_first_meet: false,
         native: &native,
         p: &p,
         st: &st,
@@ -137,6 +138,7 @@ fn typed_store_program(soffset: u8) -> Result<HostShader, crate::ShaderError> {
         atomic_locks: false,
         atomic_lock_rounds: false,
             atomic_umax: false,
+            racy_minmax: false,
         bias_as_gradients: false,
         narrow_waves: false,
         uav_size_level0: false,
@@ -296,6 +298,7 @@ fn program() -> HostShader {
     let io = io::raise(&p, &native).expect("io::raise");
     let l = lower::lower(&lower::Parts {
         halves_rendezvous: false,
+        halves_first_meet: false,
         native: &native,
         p: &p,
         st: &st,
@@ -308,6 +311,7 @@ fn program() -> HostShader {
         atomic_locks: false,
         atomic_lock_rounds: false,
         atomic_umax: false,
+        racy_minmax: false,
         bias_as_gradients: false,
         host_wave32: false,
         narrow_waves: false,
@@ -379,10 +383,11 @@ fn title_memory_is_read_and_written_at_computed_addresses() {
     let value = 0xCAFE_F00D;
     // Heap index 1 (the memory's view) has the title address, index 2 a
     // texture's size fields.
-    let mut view_addresses = vec![0u32; 4 * 5];
-    view_addresses[4..6].copy_from_slice(&[TITLE as u32, (TITLE >> 32) as u32]);
+    let mut view_addresses = vec![0u32; 4 * 6];
+    view_addresses[2..4].copy_from_slice(&[5, 5]);
+    view_addresses[8..10].copy_from_slice(&[TITLE as u32, (TITLE >> 32) as u32]);
     let image = [0xC000_0000, 0x0957_C0F9, 0x9004_2FAC];
-    view_addresses[9..12].copy_from_slice(&image);
+    view_addresses[13..16].copy_from_slice(&image);
     let mut ran = 0;
     for (label, warp) in [("hardware", false), ("warp", true)] {
         let Ok(host) = Host::new(warp) else {
@@ -508,6 +513,7 @@ fn four_dwords_at_a_pointer() -> HostShader {
     let io = io::raise(&p, &native).expect("io::raise");
     let l = lower::lower(&lower::Parts {
         halves_rendezvous: false,
+        halves_first_meet: false,
         native: &native,
         p: &p,
         st: &st,
@@ -520,6 +526,7 @@ fn four_dwords_at_a_pointer() -> HostShader {
         atomic_locks: false,
         atomic_lock_rounds: false,
         atomic_umax: false,
+        racy_minmax: false,
         bias_as_gradients: false,
         uav_size_level0: false,
         host_wave32: false,
@@ -785,6 +792,7 @@ fn root_views_read_their_copy_and_zeros_past_it() {
         let io = io::raise(&p, native).expect("io::raise");
         lower::lower(&lower::Parts {
             halves_rendezvous: false,
+            halves_first_meet: false,
             native,
             p: &p,
             st: &st,
@@ -797,6 +805,7 @@ fn root_views_read_their_copy_and_zeros_past_it() {
             atomic_locks: false,
             atomic_lock_rounds: false,
             atomic_umax: false,
+            racy_minmax: false,
             bias_as_gradients: false,
             host_wave32: false,
             narrow_waves: false,
@@ -947,6 +956,7 @@ fn writes_through_views_mark_their_pages() {
     let io = io::raise(&p, &native).expect("io::raise");
     let l = lower::lower(&lower::Parts {
         halves_rendezvous: false,
+        halves_first_meet: false,
         native: &native,
         p: &p,
         st: &st,
@@ -959,6 +969,7 @@ fn writes_through_views_mark_their_pages() {
         atomic_locks: false,
         atomic_lock_rounds: false,
         atomic_umax: false,
+        racy_minmax: false,
         bias_as_gradients: false,
         host_wave32: false,
         narrow_waves: false,
@@ -1193,6 +1204,7 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
         let io = io::raise(&p, &native).expect("io::raise");
         lower::lower(&lower::Parts {
             halves_rendezvous: false,
+            halves_first_meet: false,
             native: &native,
             p: &p,
             st: &st,
@@ -1207,6 +1219,7 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
             atomic_locks: false,
             atomic_lock_rounds: false,
         atomic_umax: false,
+        racy_minmax: false,
             bias_as_gradients: false,
             narrow_waves: false,
             uav_size_level0: false,
@@ -1328,6 +1341,7 @@ fn straddling_writes_across_256mib_and_4gib_boundaries_mark_exact_pages() {
     let io = io::raise(&p, &native).expect("io::raise");
     let l = lower::lower(&lower::Parts {
         halves_rendezvous: false,
+        halves_first_meet: false,
         native: &native,
         p: &p,
         st: &st,
@@ -1340,6 +1354,7 @@ fn straddling_writes_across_256mib_and_4gib_boundaries_mark_exact_pages() {
         atomic_locks: false,
         atomic_lock_rounds: false,
         atomic_umax: false,
+        racy_minmax: false,
         bias_as_gradients: false,
         narrow_waves: false,
         uav_size_level0: false,
@@ -1512,6 +1527,7 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
     let vio = io::raise(&vp, &vs_native).expect("vs io");
     let vs_lowered = lower::lower(&lower::Parts {
         halves_rendezvous: false,
+        halves_first_meet: false,
         native: &vs_native,
         p: &vp,
         st: &vst,
@@ -1546,6 +1562,7 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
         atomic_locks: false,
         atomic_lock_rounds: false,
         atomic_umax: false,
+        racy_minmax: false,
         bias_as_gradients: false,
         narrow_waves: false,
         uav_size_level0: false,
@@ -1614,6 +1631,7 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
     let pio = io::raise(&pp, &ps_native).expect("ps io");
     let ps_lowered = lower::lower(&lower::Parts {
         halves_rendezvous: false,
+        halves_first_meet: false,
         native: &ps_native,
         p: &pp,
         st: &pst,
@@ -1626,6 +1644,7 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
         atomic_locks: false,
         atomic_lock_rounds: false,
         atomic_umax: false,
+        racy_minmax: false,
         bias_as_gradients: false,
         narrow_waves: false,
         uav_size_level0: false,
@@ -2114,6 +2133,7 @@ fn lower_test_cs(native: &NativeProgram, view_marks: bool) -> (lower::Lowered, H
     let io = io::raise(&p, native).expect("io::raise");
     let l = lower::lower(&lower::Parts {
         halves_rendezvous: false,
+        halves_first_meet: false,
         native,
         p: &p,
         st: &st,
@@ -2126,6 +2146,7 @@ fn lower_test_cs(native: &NativeProgram, view_marks: bool) -> (lower::Lowered, H
         atomic_locks: false,
         atomic_lock_rounds: false,
         atomic_umax: false,
+        racy_minmax: false,
         bias_as_gradients: false,
         narrow_waves: false,
         uav_size_level0: false,
@@ -2562,6 +2583,7 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
     let vio = io::raise(&vp, &vs_native).expect("vs io");
     let vs_lowered = lower::lower(&lower::Parts {
         halves_rendezvous: false,
+        halves_first_meet: false,
         native: &vs_native,
         p: &vp,
         st: &vst,
@@ -2596,6 +2618,7 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
         atomic_locks: false,
         atomic_lock_rounds: false,
         atomic_umax: false,
+        racy_minmax: false,
         bias_as_gradients: false,
         narrow_waves: false,
         uav_size_level0: false,
@@ -2696,6 +2719,7 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
     let pio = io::raise(&pp, &ps_native).expect("ps io");
     let ps_lowered = lower::lower(&lower::Parts {
         halves_rendezvous: false,
+        halves_first_meet: false,
         native: &ps_native,
         p: &pp,
         st: &pst,
@@ -2708,6 +2732,7 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
         atomic_locks: false,
         atomic_lock_rounds: false,
         atomic_umax: false,
+        racy_minmax: false,
         bias_as_gradients: false,
         narrow_waves: false,
         uav_size_level0: false,

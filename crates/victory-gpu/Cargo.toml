@@ -11,7 +11,7 @@ publish.workspace = true
 blake3.workspace = true
 sha2.workspace = true
 miniz_oxide.workspace = true
-smallvec = { version = "1.16", features = ["union"] }
+smallvec = { version = "1.16", features = ["const_new", "union"] }
 tracing.workspace = true
 anyhow.workspace = true
 victory-formats.workspace = true
@@ -20,6 +20,9 @@ victory-shader = { workspace = true, features = ["host"] }
 [dev-dependencies]
 tracing-subscriber.workspace = true
 tempfile.workspace = true
+# Itself, with what its own tests of the frame recorder need
+# (`tests/replay.rs` runs a made-up frame through the host layer).
+victory-gpu = { path = ".", features = ["replay-testing"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 victory-game.workspace = true
@@ -27,6 +30,9 @@ victory-game.workspace = true
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
+# A made-up frame run through the host layer, for the tests of the frame
+# recorder (`replay::testing`). Not in any build of the runtime.
+replay-testing = []
 
 [lints]
 workspace = true

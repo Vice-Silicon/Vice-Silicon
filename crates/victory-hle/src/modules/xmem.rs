@@ -603,6 +603,48 @@ struct Pages {
     pages: HashMap<usize, Slice>,
 }
 
+/// The first page number given out; 0 stays unused.
+const FIRST_PAGE: usize = 0x10_0000;
+/// Numbers from here on do not survive the title's 21-bit `number >> 4`
+/// ([`FRAMES`]).
+const PAGE_LIMIT: usize = 1 << 25;
+
+impl Pages {
+    /// The first of `n` numbers, [`FRAMES`] apart, for new pages: after the
+    /// last one given while they fit the title's 21 bits (as before), then
+    /// the lowest run of `n` freed ones. `None` if there is no such run.
+    fn take(&mut self, n: usize) -> Option<usize> {
+        let len = n.checked_mul(FRAMES)?;
+        let end = self.next_page.checked_add(len);
+        if let Some(end) = end.filter(|&end| end <= PAGE_LIMIT) {
+            let first = self.next_page;
+            self.next_page = end;
+            return Some(first);
+        }
+        static REUSING: std::sync::Once = std::sync::Once::new();
+        REUSING.call_once(|| {
+            tracing::info!("page numbers reach the title's 21 bits: freed ones are given again");
+        });
+        let mut used: Vec<usize> = self.pages.keys().copied().collect();
+        used.sort_unstable();
+        free_run(used, len)
+    }
+}
+
+/// The lowest `start` from [`FIRST_PAGE`] where `len` (a multiple of
+/// [`FRAMES`]) numbers up to [`PAGE_LIMIT`] are all outside `used`
+/// (sorted).
+fn free_run(used: impl IntoIterator<Item = usize>, len: usize) -> Option<usize> {
+    let mut start = FIRST_PAGE;
+    for at in used.into_iter().chain([PAGE_LIMIT]) {
+        if at.checked_sub(start).is_some_and(|gap| gap >= len) {
+            return Some(start);
+        }
+        start = start.max(at.checked_add(FRAMES)?);
+    }
+    None
+}
+
 /// Where the title sees its pages: [`Physical::views`] indexed the other way.
 /// Locked separately from [`PHYSICAL`] for brief in-memory updates/queries so
 /// DirectStorage workers never wait behind host map/unmap syscalls.
@@ -754,6 +796,39 @@ pub(crate) fn physical_runs(at: usize, len: usize) -> Option<(usize, usize, usiz
     (pages > 0).then_some((pages, runs, sections.len()))
 }
 
+/// Takes one mapping snapshot for all live shadows in the copy census.
+/// The caller holds no GPU-side locks across this lookup.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn physical_copy_extents(
+    ranges: &[(usize, usize)],
+    out: &mut Vec<victory_gpu::PhysicalCopyExtent>,
+) {
+    let physical = physical();
+    out.clear();
+    for &(start, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        let end = start.saturating_add(len);
+        let first = physical
+            .views
+            .range(..=start)
+            .next_back()
+            .filter(|(base, (size, _))| start < *base + size)
+            .map_or(start, |(&base, _)| base);
+        for (&base, (size, slice)) in physical.views.range(first..end) {
+            let from = start.max(base);
+            let to = end.min(base + size);
+            out.push(victory_gpu::PhysicalCopyExtent {
+                address: from,
+                len: to - from,
+                section: Arc::as_ptr(&slice.section) as usize,
+                offset: slice.index * PAGE + (from - base),
+            });
+        }
+    }
+}
+
 /// The tiles showing title memory `[at, at + len)` (page aligned), one a
 /// page, for the GPU side's copies reading them in place
 /// (`victory_gpu::on_physical_tiles`): `None` where a page shows no section
@@ -821,7 +896,7 @@ fn physical() -> MutexGuard<'static, Physical> {
 static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
     RwLock::new(Pages {
         // Page numbers are opaque to titles; 0 stays unused.
-        next_page: 0x10_0000,
+        next_page: FIRST_PAGE,
         pages: HashMap::new(),
     })
 });
@@ -892,8 +967,14 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     );
     let section = Arc::new(Section::new(handle, n));
     let mut table = page_table_mut();
-    let first = table.next_page;
-    table.next_page += n * FRAMES;
+    let Some(first) = table.take(n) else {
+        drop(table);
+        // The title keeps 21 bits of a number (`FRAMES`).
+        tracing::warn!(n, "XMemAllocatePhysicalPages: out of page numbers");
+        // SAFETY: checked non-null. The section goes with `section`.
+        unsafe { count.write(0) };
+        return 0;
+    };
     for index in 0..n {
         let slice = Slice {
             section: section.clone(),
@@ -1788,6 +1869,28 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
 
+    #[test]
+    fn page_numbers_freed_are_given_again_past_the_title_s_21_bits() {
+        let mut table = Pages {
+            next_page: PAGE_LIMIT - 2 * FRAMES,
+            pages: HashMap::new(),
+        };
+        // The last numbers that fit, as before.
+        assert_eq!(table.take(2), Some(PAGE_LIMIT - 2 * FRAMES));
+        assert_eq!(table.next_page, PAGE_LIMIT);
+        // Then the lowest free run, still packed into 21 bits.
+        assert_eq!(table.take(3), Some(FIRST_PAGE));
+        assert_eq!(table.take(usize::MAX), None);
+        let f = |k: usize| FIRST_PAGE + k * FRAMES;
+        assert_eq!(free_run([f(0), f(1), f(3)], FRAMES), Some(f(2)));
+        assert_eq!(free_run([f(0), f(1), f(3)], 2 * FRAMES), Some(f(4)));
+        assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE), Some(FIRST_PAGE));
+        assert_eq!(free_run([f(0)], PAGE_LIMIT - FIRST_PAGE), None);
+        assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE + FRAMES), None);
+        let p = free_run([PAGE_LIMIT - FRAMES], FRAMES).unwrap();
+        assert_eq!((p >> 4 & 0x1f_ffff) << 4, p);
+    }
+
     /// The title's imports of `VirtualFree`, however it names their DLL,
     /// reach [`title_virtual_free`], which frees as the system does and
     /// passes placeholder splits through.
@@ -2011,6 +2114,57 @@ mod tests {
         // Not physical memory.
         let plain = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | MEM_COMMIT, 0, PAGE_READWRITE);
         assert_eq!(physical_runs(plain as usize, PAGE), None);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn copy_extents_follow_physical_aliases_and_remapping() {
+        let pages = allocate(3);
+        let reserve = || {
+            let at = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                3 * PAGE,
+                MEM_RESERVE | PAGES_64K,
+                0,
+                PAGE_READWRITE,
+            );
+            assert!(!at.is_null());
+            at
+        };
+        let a = reserve();
+        let b = reserve();
+        assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+        let nonconsecutive = [pages[1], pages[0]];
+        assert_eq!(XMemMapPhysicalPages(b, 2, nonconsecutive.as_ptr()), b);
+        let (a, b) = (a as usize, b as usize);
+        let ranges = [(a + PAGE + 7, 24), (b + 7, 24), (b + PAGE - 7, 15)];
+        let mut extents = Vec::new();
+        physical_copy_extents(&ranges, &mut extents);
+        let [a_first, b_first, b_tail, b_next] = extents.as_slice() else {
+            panic!("expected two aliases and a split range: {extents:?}");
+        };
+        assert_eq!(a_first.address, a + PAGE + 7);
+        assert_eq!(a_first.section, b_first.section);
+        assert_eq!((a_first.offset, a_first.len), (b_first.offset, b_first.len));
+        assert_eq!((b_tail.address, b_tail.len), (b + PAGE - 7, 7));
+        assert_eq!((b_next.address, b_next.len), (b + PAGE, 8));
+        assert_eq!(b_next.offset + PAGE + 7, a_first.offset);
+
+        let b = b as *mut c_void;
+        assert_eq!(XMemMapPhysicalPages(b, 1, &pages[2]), b);
+        physical_copy_extents(&ranges[..2], &mut extents);
+        assert_eq!(extents[0].offset + PAGE, extents[1].offset);
+        assert_eq!(XMemMapPhysicalPages(b, 2, std::ptr::null()), b);
+        physical_copy_extents(&ranges, &mut extents);
+        assert_eq!(extents.len(), 1);
+        let a = a as *mut c_void;
+        assert_eq!(XMemMapPhysicalPages(a, 3, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+        // SAFETY: these are the fixture's unmapped placeholder reservations.
+        unsafe {
+            VirtualFree(a, 0, MEM_RELEASE);
+            VirtualFree(b, 0, MEM_RELEASE);
+        }
     }
 
     #[test]

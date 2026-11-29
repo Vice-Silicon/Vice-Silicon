@@ -148,22 +148,24 @@
 //!   reach the next 64 KiB page looks that page up too and reads its
 //!   dwords there through that page's memory, which need not be the first
 //!   page's (added 2026-11-27: through the first page's view they lay past
-//!   its end and read 0). In such a program (and one with root
+//!   its end and read 0). Plain scalar loads through a root descriptor
+//!   (`s_load_dword*`) also read its address through the page table.
+//!   In such a program (and one with root
 //!   parameters past its user SGPRs) root SRVs and UAVs are title memory
 //!   too: no root views; the shader reads their addresses as user data
 //!   (root type [`RootType::Descriptor`] in [`HostShader::user_data`],
 //!   dword 0 the address's low dword, 1 the high), and the host must have
 //!   a copy holding each such address.
-//! * **View addresses** ([`HostShader::view_addresses`]): a buffer
-//!   descriptor's dwords 0-1 read as numbers (the BVH SRV's base address)
-//!   and an image descriptor's dwords 1-3 read only for sizes come from the
-//!   root SRV `t1` in [`MEMORY_SPACE`]: per resource-heap index, four
-//!   dwords, a console descriptor's first four as far as the host knows
-//!   them: a buffer view's title address (high dword bits 0-15; stride bits
-//!   0), a texture view's width and height - 1 (dword 1 bits 30-31, dword 2
-//!   bits 0-13 and 14-29), first and last level (dword 3 bits 12-15, 16-19)
-//!   and type (bits 28-31) with an identity swizzle; zeros for anything
-//!   else.
+//! * **View addresses** ([`HostShader::view_addresses`]): words a program
+//!   reads as numbers from a buffer or image descriptor come from the root
+//!   SRV `t1` in [`MEMORY_SPACE`]. A 16-byte header contains the title and
+//!   total slot counts in dwords 2 and 3, followed by four dwords per slot.
+//!   A buffer view holds its title address (high dword bits 0-15, stride
+//!   bits 0) and record count (dword 2, bytes for raw views and elements
+//!   for typed and structured views). A texture view holds width and
+//!   height - 1 (dword 1 bits 30-31, dword 2 bits 0-13 and 14-29), first
+//!   and last level (dword 3 bits 12-15, 16-19) and type (bits 28-31)
+//!   with an identity swizzle. Empty slots read zero.
 //! * **Write marks** ([`HostShader::view_marks`], with
 //!   [`Options::view_marks`]; added 2026-11-25): every store or atomic
 //!   through an unordered buffer view from the heap (tables, the heap
@@ -249,6 +251,8 @@ mod container;
 mod crosslane_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
+#[cfg(all(test, windows))]
+mod first_lane_bench;
 #[cfg(all(test, windows))]
 mod flow_tests;
 #[cfg(all(test, windows))]
@@ -475,11 +479,12 @@ pub const ROOT_UAV_VIEW: u32 = 3;
 pub const ROOT_VIEW_OFFSET: u32 = 4;
 /// `RootType::Other` code of a user-data dword the host fills at a dispatch
 /// whose counts are threads, not groups (the console's `DispatchX` with its
-/// thread-dimensions flag): how many threads along x run, the lanes past
-/// that count leaving at once; 0, every lane of every group. Its
-/// [`UserData::dword`] is the group's width. Read only in translations
-/// with [`Options::thread_limits`], by compute programs of one dimension
-/// whose lanes never wait for each other (`Lower::leave_past_the_count`).
+/// thread-dimensions flag): how many threads along x run; 0, every lane of
+/// every group. Its [`UserData::dword`] is the group's width. Read only in
+/// translations with [`Options::thread_limits`], by compute programs of
+/// one dimension: the lanes past the count leave at once where no lane
+/// waits for another (`Lower::leave_past_the_count`), and elsewhere stay,
+/// outside EXEC from the entry on (`structure::structure_limited`).
 /// After DexNom/VIctory bc3cd4b0.
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 
@@ -564,6 +569,16 @@ pub struct Options {
     /// representative a group locking (module notes, "Atomic locks"). The
     /// translation differs, so the shader cache keys on it.
     pub atomic_umax: bool,
+    /// With [`Options::atomic_locks`]: a compute or mesh program's glc-clear
+    /// 64-bit min or max runs as a plain read, compare and write, without the
+    /// lock and its fences. Two lanes that update one texel at the same time
+    /// can lose the smaller update (the texel keeps a value that was written,
+    /// never a torn one), which Grand Theft Auto VI's hair visibility pass
+    /// (`CS_VisHair`, a strand per lane, one atomic per pixel it crosses)
+    /// shows at most as a strand behind another for a frame, at a fraction
+    /// of the lock's cost. The translation differs, so the shader cache keys
+    /// on it.
+    pub racy_minmax: bool,
     /// Compute-stage biased samples run as gradient samples with the quad
     /// gradients scaled by `2^bias`, for hosts that ignore the bias of a
     /// compute shader's sample (D3DMetal, #30).
@@ -599,9 +614,18 @@ pub struct Options {
     /// a read across the halves is refused. The translation differs, so
     /// the shader cache keys on it.
     pub halves_rendezvous: bool,
-    /// A compute program of one dimension whose lanes never wait for each
-    /// other reads [`USER_DISPATCH_THREADS_X`]: the lanes past a dispatch's
-    /// count of threads leave at once, as the console never starts them.
+    /// With [`Options::halves_rendezvous`]: a first-lane read
+    /// (`v_readfirstlane_b32`) of a value that may differ between the
+    /// halves, in divergent code, meets the other half too (`lower::meet`):
+    /// the console's first active lane is the lower half's first if that
+    /// half has lanes there, else the upper half's. Without it such a read
+    /// is refused. The translation differs, so the shader cache keys on it.
+    pub halves_first_meet: bool,
+    /// A compute program of one dimension reads
+    /// [`USER_DISPATCH_THREADS_X`]: the console never starts the lanes past
+    /// a dispatch's count of threads. They leave at once where no lane
+    /// waits for another; where lanes wait (a group barrier, 32-lane halves
+    /// passing values) they stay, outside EXEC from the entry on.
     /// The host asks for it only for programs a dispatch counted in threads
     /// ends in a part of a group of (`victory_gpu::pipeline::thread_limited`).
     pub thread_limits: bool,
@@ -1111,11 +1135,13 @@ fn emit_pruned(
         atomic_locks: options.atomic_locks,
         atomic_lock_rounds: options.atomic_lock_rounds,
         atomic_umax: options.atomic_umax,
+        racy_minmax: options.racy_minmax,
         bias_as_gradients: options.bias_as_gradients,
         host_wave32: options.host_wave32,
         narrow_waves: options.narrow_waves,
         uav_size_level0: options.uav_size_level0,
         halves_rendezvous: options.halves_rendezvous,
+        halves_first_meet: options.halves_first_meet,
     };
     let (literal, limits) = (!options.disable_literal_halves, options.thread_limits);
     let (l, heap_index_sources) = match lower::lower_limited(
@@ -2703,7 +2729,9 @@ mod tests {
             ));
         }
         // Where the hardware has mesh shaders: the shapes within the limit
-        // draw; D3DMetal makes no-op pipelines of the others.
+        // draw; D3DMetal makes no-op pipelines of the others, which are
+        // made but not drawn: a draw with one never finished on an M3 Pro
+        // (macOS 26.2, D3DMetal 4.0 beta 3), and the queue stayed blocked.
         #[cfg(windows)]
         {
             use super::host::{Draw, Host, Root};
@@ -2736,29 +2764,28 @@ mod tests {
                 let root = host
                     .root_signature_for(&[(ms, D3D12_SHADER_VISIBILITY_MESH)])
                     .unwrap();
-                let drawn = host
-                    .mesh_pipeline_with(&root, &ms.dxil, &ps)
-                    .and_then(|pso| {
-                        host.draw(
-                            &root,
-                            &pso,
-                            &Draw {
-                                roots: vec![(0, Root::Constants(vec![0]))],
-                                textures: &[],
-                                samplers: &[],
-                                vertices: &[],
-                                stride: 0,
-                                size: (16, 16),
-                                mesh_groups: 1,
-                            },
-                        )
-                    });
-                let drawn = drawn.map(|t| t.iter().all(|t| *t == [1.0, 0.5, 0.25, 1.0]));
-                if bytes <= METAL_MESH_OUTPUT_BYTES {
-                    assert_eq!(drawn, Ok(true), "{label}: {bytes} bytes");
-                } else {
-                    eprintln!("{label}: {bytes} bytes, drawn {drawn:?}");
+                let pso = host.mesh_pipeline_with(&root, &ms.dxil, &ps);
+                if bytes > METAL_MESH_OUTPUT_BYTES {
+                    eprintln!("{label}: {bytes} bytes, pipeline made {}", pso.is_ok());
+                    continue;
                 }
+                let drawn = pso.and_then(|pso| {
+                    host.draw(
+                        &root,
+                        &pso,
+                        &Draw {
+                            roots: vec![(0, Root::Constants(vec![0]))],
+                            textures: &[],
+                            samplers: &[],
+                            vertices: &[],
+                            stride: 0,
+                            size: (16, 16),
+                            mesh_groups: 1,
+                        },
+                    )
+                });
+                let drawn = drawn.map(|t| t.iter().all(|t| *t == [1.0, 0.5, 0.25, 1.0]));
+                assert_eq!(drawn, Ok(true), "{label}: {bytes} bytes");
             }
         }
     }
@@ -4288,13 +4315,22 @@ mod tests {
                         )
                     };
                     let expected = [1.0, 0.5, 0.25, 1.0];
-                    // D3DMetal draws nothing with the standalone pair.
+                    // D3DMetal makes a no-op pipeline of the standalone pair. It
+                    // is made, not drawn: a draw with it never finished on an
+                    // M3 Pro, and the linked draw below queued behind it.
                     let full_ps = emit_pruned(&ps_in, Options::default(), None).unwrap();
-                    let standalone_drawn = draw(&standalone, &full_ps)
-                        .map(|t| t.iter().filter(|t| **t == expected).count());
+                    let standalone_made = host
+                        .root_signature_for(&[
+                            (&standalone, D3D12_SHADER_VISIBILITY_MESH),
+                            (&full_ps, D3D12_SHADER_VISIBILITY_PIXEL),
+                        ])
+                        .and_then(|root| {
+                            host.mesh_pipeline_with(&root, &standalone.dxil, &full_ps.dxil)
+                        })
+                        .is_ok();
                     eprintln!(
                         "{label}, scalar first {scalar_first}: {refused} bytes, \
-                         {standalone_drawn:?} of 256 texels drawn"
+                         standalone pipeline made {standalone_made}"
                     );
                     let texels = draw(&linked_ms, &linked_ps)
                         .unwrap_or_else(|e| panic!("{label}: linked mesh draw: {e}"));

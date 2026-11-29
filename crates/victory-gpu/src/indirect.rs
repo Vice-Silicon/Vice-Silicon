@@ -28,6 +28,8 @@ use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 
+use crate::backend::{BufferState, HostCommands};
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::host::{HostList, global_barrier, host, transition, uav_barrier};
@@ -734,7 +736,14 @@ fn clamp() -> Option<&'static Clamp> {
     static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
     CLAMP
         .get_or_init(|| match make() {
-            Ok(c) => Some(c),
+            Ok(c) => {
+                // By the name a frame replay knows it by (`VICTORY_RECORD`):
+                // `--keep-clamps` leaves its passes out by it. Named here, as
+                // the precompiled and words forms are not made through
+                // `crate::compute::pipeline`.
+                crate::host::name(&c.pso, || "victory: clamp".to_owned());
+                Some(c)
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "no argument clamp: indirect execution dropped");
                 None
@@ -1167,10 +1176,10 @@ fn bound_with(
             note_barriers(1);
         } else {
             // Earlier shader writes (the title's argument passes) first.
-            l.ResourceBarrier(&[
-                uav_barrier(),
-                transition(&out, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-            ]);
+            list.buffer_barriers(
+                &[(&out, BufferState::Common, BufferState::UnorderedAccess)],
+                true,
+            );
             note_barriers(2);
         }
         l.SetComputeRootSignature(&c.root);
@@ -1196,10 +1205,14 @@ fn bound_with(
             );
             note_barriers(1);
         } else {
-            l.ResourceBarrier(&[
-                uav_barrier(),
-                transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
-            ]);
+            list.buffer_barriers(
+                &[(
+                    &out,
+                    BufferState::UnorderedAccess,
+                    BufferState::IndirectArgument,
+                )],
+                true,
+            );
             note_barriers(2);
         }
     }
@@ -1491,20 +1504,17 @@ pub(crate) fn done(list: &HostList, arguments: &ID3D12Resource) {
     if list.narrow_clamp_sync() {
         return;
     }
-    // SAFETY: an open list and a live buffer.
-    unsafe {
-        list.list.ResourceBarrier(&[transition(
-            arguments,
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-            D3D12_RESOURCE_STATE_COMMON,
-        )])
-    };
+    list.buffer_barrier(
+        arguments,
+        BufferState::IndirectArgument,
+        BufferState::Common,
+    );
     note_barriers(1);
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::backend::{HostGpu, HostMemory};
+    use crate::backend::{BufferState, HostCommands, HostGpu, HostMemory};
 
     /// The clamp compiles with the system's compiler (including both 64-lane
     /// and 1-lane words forms) and the host takes it, and so does the group
@@ -2002,11 +2012,11 @@ void main(uint3 g : SV_GroupID) {
             let (arguments, offset) = if clamped {
                 bound(&list, record.GetGPUVirtualAddress(), (2, 12, 1), None).unwrap()
             } else {
-                list.list.ResourceBarrier(&[transition(
+                list.buffer_barrier(
                     &record,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-                )]);
+                    BufferState::Common,
+                    BufferState::IndirectArgument,
+                );
                 (record.clone(), 0)
             };
             let l = &list.list;
@@ -2017,11 +2027,11 @@ void main(uint3 g : SV_GroupID) {
             if clamped {
                 done(&list, &arguments);
             } else {
-                l.ResourceBarrier(&[transition(
+                list.buffer_barrier(
                     &record,
-                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-                    D3D12_RESOURCE_STATE_COMMON,
-                )]);
+                    BufferState::IndirectArgument,
+                    BufferState::Common,
+                );
             }
             list.close();
             host.execute(&[&list]);
@@ -2327,17 +2337,17 @@ void main(uint3 g : SV_GroupID) {
                 .expect("inline clamp");
                 let bytes = u64::from(case.stride) * u64::from(case.records);
                 let (copy, copy_ptr) = host.shared_buffer(bytes).unwrap();
-                inline_list.list.ResourceBarrier(&[super::transition(
+                inline_list.buffer_barrier(
                     &out,
-                    super::D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-                    super::D3D12_RESOURCE_STATE_COPY_SOURCE,
-                )]);
-                inline_list.list.CopyBufferRegion(&copy, 0, &out, off, bytes);
-                inline_list.list.ResourceBarrier(&[super::transition(
+                    BufferState::IndirectArgument,
+                    BufferState::CopySource,
+                );
+                inline_list.copy_buffer(&copy, 0, &out, off, bytes);
+                inline_list.buffer_barrier(
                     &out,
-                    super::D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    super::D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-                )]);
+                    BufferState::CopySource,
+                    BufferState::IndirectArgument,
+                );
                 super::done(&inline_list, &out);
                 readbacks.push((copy, copy_ptr));
             }
@@ -4073,17 +4083,17 @@ float4 ps() : SV_Target { return float4(1.0, 1.0, 1.0, 1.0); }
                         if !narrow {
                             let bytes = u64::from(case.stride) * u64::from(case.records);
                             let (copy, copy_ptr) = host.shared_buffer(bytes).unwrap();
-                            inline_list.list.ResourceBarrier(&[super::transition(
+                            inline_list.buffer_barrier(
                                 &out,
-                                super::D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-                                super::D3D12_RESOURCE_STATE_COPY_SOURCE,
-                            )]);
-                            inline_list.list.CopyBufferRegion(&copy, 0, &out, off, bytes);
-                            inline_list.list.ResourceBarrier(&[super::transition(
+                                BufferState::IndirectArgument,
+                                BufferState::CopySource,
+                            );
+                            inline_list.copy_buffer(&copy, 0, &out, off, bytes);
+                            inline_list.buffer_barrier(
                                 &out,
-                                super::D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                super::D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-                            )]);
+                                BufferState::CopySource,
+                                BufferState::IndirectArgument,
+                            );
                             legacy_readbacks.push((copy, copy_ptr));
                         }
                         super::done(&inline_list, &out);

@@ -31,6 +31,7 @@ mod ambient_estimate_set;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod ambient_set;
+mod batch;
 #[cfg(windows)]
 mod bindless;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -40,6 +41,9 @@ mod caption;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod census_fast;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod census_maps;
 #[cfg(windows)]
 mod composite;
 #[cfg(windows)]
@@ -56,6 +60,9 @@ pub mod dxgi;
 pub mod external;
 pub mod fence;
 pub mod frame;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod fresh;
 #[cfg(windows)]
 mod heap_worker;
 #[cfg(any(windows, test))]
@@ -90,7 +97,12 @@ mod ranges;
 mod ray_skip;
 #[cfg(any(windows, test))]
 mod recent;
+// The capture format is plain std: read, and tested, everywhere.
+pub mod replay;
 pub mod resource;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod rewritten;
 pub mod root;
 #[cfg(windows)]
 mod sampler;
@@ -138,6 +150,8 @@ pub use tiled::{on_physical_tiles, physical_retiled};
 pub use host::{MeshSupport, host_mesh_support, on_failure};
 #[cfg(windows)]
 pub use shadow::on_physical_runs;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use shadow::{PhysicalCopyExtent, on_physical_copy_extents};
 #[cfg(windows)]
 pub use watch::{
     Writing as KernelWrite, fault_tracking, rosetta, stores_need_patching, title_memory_aliased,

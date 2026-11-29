@@ -67,7 +67,9 @@ pub(crate) struct Staging {
     uploaded_once: std::sync::atomic::AtomicBool,
     /// Forces a refresh on the next pass even when a tracker reports clean
     /// (e.g. a pre-staged worker upload was discarded before reaching the GPU).
-    force_refresh: std::sync::atomic::AtomicBool,
+    /// Shared with the heaps' cached walk ([`Staging::clean_marks`]), which
+    /// reads it without holding the staging.
+    force_refresh: Arc<std::sync::atomic::AtomicBool>,
     /// Last `crate::queue::presented()` frame on which an untracked check ran.
     checked_frame: std::sync::atomic::AtomicU64,
     /// Per subresource, the bytes of the texture's memory it lies in (from
@@ -446,10 +448,8 @@ pub(crate) fn alias_copy(list: &HostList, from: This, to: This) -> bool {
 /// Has `resource`'s host copy brought up to date at the submission that
 /// runs `list`: its staging buffer detiled again if the memory changed, and
 /// then copied into the host texture by the submission's own upload list,
-/// once for all its lists (`crate::bindless::uploads`).
-///
-/// shortcut: a title copy into texture memory recorded in the same
-/// submission shows from the next one on.
+/// once for all its lists (`crate::bindless::uploads`). The submission's
+/// leading title copies run before this texture's staging reads.
 pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) {
     // shortcut: a texture the host copied into keeps the host's contents
     // even if the title later writes its memory too.
@@ -642,15 +642,60 @@ fn workers() -> Option<&'static rayon::ThreadPool> {
         .as_ref()
 }
 
+thread_local! {
+    /// Whether this thread is already executing inside [`in_parallel`]. Nested
+    /// `in_parallel` calls run inline instead of re-entering Rayon's
+    /// work-stealing scheduler (`pool.install`), preventing single-thread
+    /// re-entrant self-deadlock when a worker holds a non-recursive `Mutex`.
+    static IN_PARALLEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct ParallelDepthGuard(bool);
+
+impl ParallelDepthGuard {
+    #[inline]
+    fn enter() -> Self {
+        Self(IN_PARALLEL.with(|flag| flag.replace(true)))
+    }
+}
+
+impl Drop for ParallelDepthGuard {
+    #[inline]
+    fn drop(&mut self) {
+        IN_PARALLEL.with(|flag| flag.set(self.0));
+    }
+}
+
+#[inline]
+fn in_parallel_active() -> bool {
+    IN_PARALLEL.with(std::cell::Cell::get)
+}
+
 /// Runs `f(i)` for each `i` below `n` on up to a quarter of the CPUs (four
 /// at most: the title's own threads need the rest). Reuse the workers and
 /// their thread-local scratch across submissions.
+///
+/// Nested calls while already inside `in_parallel` execute inline on the
+/// current thread so Rayon cannot steal an unrelated outer job onto a thread
+/// holding a non-recursive `Mutex`.
 pub(crate) fn in_parallel(n: usize, f: impl Fn(usize) + Sync) {
-    if n > 1
-        && let Some(pool) = workers()
-    {
-        pool.install(|| (0..n).into_par_iter().for_each(&f));
+    if n == 0 {
+        return;
+    }
+    if n == 1 || in_parallel_active() {
+        let _depth = ParallelDepthGuard::enter();
+        (0..n).for_each(f);
+        return;
+    }
+    if let Some(pool) = workers() {
+        pool.install(|| {
+            (0..n).into_par_iter().for_each(|i| {
+                let _depth = ParallelDepthGuard::enter();
+                f(i);
+            });
+        });
     } else {
+        let _depth = ParallelDepthGuard::enter();
         (0..n).for_each(f);
     }
 }
@@ -684,6 +729,11 @@ pub(crate) enum WorkerRefresh {
 }
 
 impl Staging {
+    /// The title memory read to prepare this texture, before detiling.
+    pub(crate) fn memory_range(&self) -> (usize, usize) {
+        (self.memory as usize, self.layout.size as usize)
+    }
+
     /// Bytes required in a staging buffer for this texture.
     pub(crate) fn size_bytes(&self) -> u64 {
         self.size
@@ -704,6 +754,16 @@ impl Staging {
         last.states.clear();
         self.force_refresh
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// What tells, without the staging, that its memory has not changed
+    /// since it was last detiled ([`Staging::maybe_changed`] false): its
+    /// tracker's bit (`crate::watch::clean_bit`) and its forced-refresh
+    /// flag. `None` for untracked memory, which always may have changed, or
+    /// a tracker without a bit of its own.
+    pub(crate) fn clean_marks(&self) -> Option<(u32, Arc<std::sync::atomic::AtomicBool>)> {
+        let bit = self.tracked.as_ref()?.bit()?;
+        Some((bit, self.force_refresh.clone()))
     }
 
     /// Whether its memory may have changed since it was last detiled (an
@@ -1653,7 +1713,7 @@ pub(crate) fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<St
         memory,
         tracked: crate::watch::track(memory as usize, layout_size, true),
         uploaded_once: std::sync::atomic::AtomicBool::new(false),
-        force_refresh: std::sync::atomic::AtomicBool::new(false),
+        force_refresh: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         checked_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
         spans,
         last: Mutex::default(),
@@ -1805,6 +1865,7 @@ pub(crate) mod tests {
         // Clean up tracker reference.
         if let Some(copy) = crate::resource::host_copy(out) {
             copy.staging.lock().unwrap_or_else(|e| e.into_inner()).take();
+            crate::resource::GIVE_UPS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
         drop(s);
         crate::object::release(out);
@@ -1843,6 +1904,33 @@ pub(crate) mod tests {
             assert!(visits.iter().all(|count| count.load(Relaxed) == pass));
         }
         assert!(workers.into_inner().unwrap().len() <= 4);
+    }
+
+    /// Nested `in_parallel` called while holding a non-recursive `Mutex` must
+    /// execute inline via `IN_PARALLEL` instead of re-entering Rayon
+    /// work-stealing and self-deadlocking on an unrelated outer job.
+    #[test]
+    fn nested_in_parallel_under_non_recursive_mutex_never_self_deadlocks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let shared_lock = Mutex::new(0usize);
+        let completed = AtomicUsize::new(0);
+
+        for _round in 0..64 {
+            in_parallel(8, |_outer| {
+                let mut guard = shared_lock.lock().expect("outer non-recursive lock");
+                *guard += 1;
+                let inner_sum = AtomicUsize::new(0);
+                in_parallel(16, |inner| {
+                    inner_sum.fetch_add(inner + 1, Ordering::Relaxed);
+                });
+                assert_eq!(inner_sum.load(Ordering::Relaxed), (1..=16).sum::<usize>());
+                completed.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+
+        assert_eq!(completed.load(Ordering::Relaxed), 64 * 8);
+        assert_eq!(*shared_lock.lock().unwrap(), 64 * 8);
     }
 
     #[test]
@@ -2414,6 +2502,7 @@ pub(crate) mod tests {
     fn release_staging(object: This, s: Arc<Staging>) {
         if let Some(copy) = crate::resource::host_copy(object) {
             copy.staging.lock().unwrap_or_else(|e| e.into_inner()).take();
+            crate::resource::GIVE_UPS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
         drop(s);
     }
@@ -2544,5 +2633,121 @@ pub(crate) mod tests {
         assert_eq!(staging_byte(&upload, &s, 0, page), 0x77);
 
         release_staging(obj, s);
+    }
+
+    /// Where the first refresh of a fresh tracked texture goes (a streamed
+    /// texture made, or made again after eviction): run by name under Wine,
+    /// `--ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement: run by name"]
+    fn probe_first_refresh_phases() {
+        let Some(_host) = host() else {
+            return;
+        };
+        let page = crate::watch::PAGE;
+        let n = 16;
+        let pages = 64; // 2048x2048 BC7, one mip: 4 MiB
+        let iid = crate::object::guid(
+            0x696442be,
+            0xa72e,
+            0x4059,
+            [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+        );
+        let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+        let (mut make, mut stage, mut first, mut fill, mut again) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        let mut kept = None;
+        for k in 0..n {
+            let address = crate::watch::tests::pool(pages);
+            // SAFETY: our pool.
+            unsafe { (address as *mut u8).write_bytes(k as u8 + 1, pages * page) };
+            // 2048 wide, a height no other texture has, BC7, SW_64KB_S.
+            let height = 2048 - 4 * k as u32;
+            let words: [u32; 14] = [
+                3,
+                0,
+                0,
+                0,
+                2048,
+                0,
+                height,
+                1 | (1 << 16),
+                98,
+                1,
+                0,
+                0x109,
+                0,
+                0,
+            ];
+            let t = std::time::Instant::now();
+            let mut out = std::ptr::null();
+            let hr = crate::resource::create_at_address(
+                std::ptr::null(),
+                address as u64,
+                words.as_ptr().cast(),
+                0,
+                std::ptr::null(),
+                &iid,
+                &mut out,
+            );
+            assert_eq!(hr, 0);
+            let tex = crate::resource::host_resource(out).expect("host texture");
+            make += ms(t);
+            let t = std::time::Instant::now();
+            let s = staging(out, &tex).expect("staging");
+            stage += ms(t);
+            kept = Some(s.layout.clone());
+            let t = std::time::Instant::now();
+            let (_, up) = s.refresh_now(Staging::detile);
+            assert!(up.is_some());
+            first += ms(t);
+            let t = std::time::Instant::now();
+            for p in 0..pages {
+                // SAFETY: our pool.
+                unsafe { ((address + p * page) as *mut u8).write(0x40) };
+            }
+            fill += ms(t);
+            let t = std::time::Instant::now();
+            let _ = s.refresh_now(Staging::detile);
+            again += ms(t);
+            recycle();
+        }
+        // The parts on a pool of the same size, without a texture.
+        let (mut track, mut take, mut read, mut detile) = (0.0, 0.0, 0.0, 0.0);
+        let layout = kept.expect("a layout");
+        let mut buf = vec![0u8; pages * page];
+        let mut lin = vec![0u8; pages * page];
+        for _ in 0..n {
+            let address = crate::watch::tests::pool(pages);
+            let t = std::time::Instant::now();
+            let tr = crate::watch::track(address, pages * page, true).expect("tracked");
+            track += ms(t);
+            let t = std::time::Instant::now();
+            let _ = tr.take_split(address, address + pages * page);
+            take += ms(t);
+            let t = std::time::Instant::now();
+            crate::host::copy_mapped(buf.as_mut_ptr(), address as *const u8, pages * page, false);
+            read += ms(t);
+            {
+                let t = std::time::Instant::now();
+                let _ = layout.detile(&buf, 0, 0, &mut lin, 512 * 16, pages * page);
+                detile += ms(t);
+            }
+            std::mem::forget(tr);
+        }
+        let n = n as f64;
+        eprintln!(
+            "per 4 MiB texture, ms: make {:.2}, staging {:.2}, first refresh {:.2}, \
+             fill every page {:.2}, refresh after {:.2}; parts: track {:.2}, take_split {:.2}, \
+             kernel read {:.2}, detile {:.2}",
+            make / n,
+            stage / n,
+            first / n,
+            fill / n,
+            again / n,
+            track / n,
+            take / n,
+            read / n,
+            detile / n
+        );
     }
 }

@@ -581,29 +581,28 @@ pub(crate) fn log_unaliased() {
     tracing::info!("title memory committed without zero-copy aliasing, over the run: {}", parts.join(", "));
 }
 
-/// Aliases `[base, base + len)` onto a new write-back L0 D3D12 buffer so CPU
-/// and GPU share physical pages with zero copy.
-pub fn alias_region(base: usize, len: usize, preserve_contents: bool) -> bool {
-    static LOCK: Mutex<()> = Mutex::new(());
-    let Some(zeroed) = supported() else {
-        return false;
-    };
+/// Creates a zero-copy title buffer by remapping `[base, base + len)` onto a
+/// D3DMetal write-back L0 buffer (`mach_vm_remap`). Refuses regions that
+/// already share physical pages with another view (`watch::aliased`) so
+/// remapping never breaks CPU aliasing.
+///
+/// # Safety
+/// `[base, base + len)` must be committed, page-aligned, owned by the caller,
+/// and stay mapped while the returned buffer lives.
+pub(crate) unsafe fn remap_title_buffer(
+    h: &crate::host::Host,
+    base: usize,
+    len: usize,
+    preserve_contents: bool,
+) -> Option<crate::backend::TitleBuffer<ID3D12Resource, crate::host::HostResidency>> {
+    let zeroed = supported()?;
     if base == 0 || len < PAGE || !base.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) {
-        return false;
+        return None;
     }
-    let Some(end) = base.checked_add(len) else {
-        return false;
-    };
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if crate::shadow::has_aliased_overlap(base as u64, end as u64) {
-        return false;
+    if crate::watch::aliased(base, len) {
+        return None;
     }
-    let Some(h) = host() else {
-        return false;
-    };
-    let Some((buffer, gpu_mem, skip)) = shared_aligned(h, len) else {
-        return false;
-    };
+    let (buffer, gpu_mem, skip) = shared_aligned(h, len)?;
     // SAFETY: `base` and `gpu_mem` are `len`-byte owned mappings.
     unsafe {
         if preserve_contents {
@@ -624,22 +623,73 @@ pub fn alias_region(base: usize, len: usize, preserve_contents: bool) -> bool {
                 ?r,
                 "mach_vm_remap failed; keeping plain memory"
             );
-            return false;
+            return None;
         }
     }
-    crate::host::name(&buffer, || {
-        format!("aliased title buffer {base:#x}+{len:#x}")
-    });
     // SAFETY: `buffer` is alive.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + skip as u64;
-    let shadow = crate::shadow::Shadow::new_aliased(
+    Some(crate::backend::TitleBuffer {
         buffer,
-        gpu_mem,
+        cpu: gpu_mem,
+        offset: skip as u64,
         gpu,
-        base as u64,
-        len as u64,
-        skip as u64,
-    );
+        residency: crate::host::HostResidency::default(),
+    })
+}
+
+/// Aliases `[base, base + len)` onto a zero-copy host buffer (or reuses an
+/// existing canonical buffer when `[base, base + len)` maps the same physical
+/// pages).
+pub fn alias_region(base: usize, len: usize, preserve_contents: bool) -> bool {
+    static LOCK: Mutex<()> = Mutex::new(());
+    if base == 0 || len < PAGE || !base.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) {
+        return false;
+    }
+    let Some(end) = base.checked_add(len) else {
+        return false;
+    };
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::shadow::has_aliased_overlap(base as u64, end as u64) {
+        return false;
+    }
+    match crate::shadow::canonical_aliased(base as u64, len as u64) {
+        crate::shadow::CanonicalAlias::Reuse(canonical, canonical_start) => {
+            let shadow = crate::shadow::Shadow::new_aliased_view(
+                &canonical,
+                base as u64,
+                canonical_start,
+                len as u64,
+            );
+            crate::shadow::register_aliased(shadow);
+            tracing::debug!(
+                base = format_args!("{base:#x}"),
+                canonical = format_args!("{canonical_start:#x}"),
+                len,
+                "aliased title view reusing canonical GPU buffer"
+            );
+            return true;
+        }
+        crate::shadow::CanonicalAlias::Conflict => {
+            tracing::debug!(
+                base = format_args!("{base:#x}"),
+                len,
+                "refusing second GPU buffer over partially aliased physical pages"
+            );
+            return false;
+        }
+        crate::shadow::CanonicalAlias::None => {}
+    }
+    let Some(h) = host() else {
+        return false;
+    };
+    // SAFETY: `base..end` is page-aligned, committed, and owned by the caller.
+    let Some(tb) = (unsafe { h.title_buffer(base, len, preserve_contents) }) else {
+        return false;
+    };
+    crate::host::name(&tb.buffer, || {
+        format!("aliased title buffer {base:#x}+{len:#x}")
+    });
+    let shadow = crate::shadow::Shadow::new_in_place(tb, base as u64, len as u64);
     crate::shadow::register_aliased(shadow);
     if len >= 16 << 20 {
         tracing::info!(
@@ -1150,5 +1200,126 @@ mod tests {
         drop(shadow);
         // SAFETY: querying device health.
         assert!(unsafe { h.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn aliased_views_of_same_physical_pages_share_one_canonical_buffer() {
+        use windows::core::Interface;
+        if !crate::watch::rosetta() || host().is_none() {
+            return;
+        }
+        let len = 2 * PAGE;
+        // SAFETY: allocating two independent `2 * PAGE` regions for test.
+        let (a, b) = unsafe {
+            (
+                VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                    .cast::<u8>(),
+                VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                    .cast::<u8>(),
+            )
+        };
+        assert!(!a.is_null() && !b.is_null());
+        assert!(alias_region(a as usize, len, true));
+        for k in 0..2 {
+            crate::watch::title_memory_aliased(
+                b as usize + k * PAGE,
+                &[a as usize + k * PAGE],
+            );
+        }
+        assert!(alias_region(b as usize, len, true));
+        let sa = crate::shadow::find(a as u64, 64).expect("canonical shadow");
+        let sb = crate::shadow::find(b as u64, 64).expect("aliased view shadow");
+        assert_eq!(sa.buffer.as_raw(), sb.buffer.as_raw());
+        assert_eq!(sa.gpu(a as u64 + 128), sb.gpu(b as u64 + 128));
+        assert_eq!(sa.offset(a as u64 + 128), sb.offset(b as u64 + 128));
+
+        assert!(unalias_region(b as usize));
+        assert!(unalias_region(a as usize));
+        drop(sb);
+        drop(sa);
+        crate::watch::title_memory_remapped(b as usize, len);
+        crate::watch::title_memory_remapped(a as usize, len);
+        // SAFETY: allocated with `VirtualAlloc`.
+        unsafe {
+            VirtualFree(b.cast(), 0, MEM_RELEASE);
+            VirtualFree(a.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn partial_physical_alias_overlap_refuses_second_gpu_buffer() {
+        if !crate::watch::rosetta() || host().is_none() {
+            return;
+        }
+        // SAFETY: allocating `PAGE` and `2 * PAGE` regions for test.
+        let (a, c) = unsafe {
+            (
+                VirtualAlloc(
+                    std::ptr::null(),
+                    PAGE,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+                .cast::<u8>(),
+                VirtualAlloc(
+                    std::ptr::null(),
+                    2 * PAGE,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+                .cast::<u8>(),
+            )
+        };
+        assert!(!a.is_null() && !c.is_null());
+        assert!(alias_region(a as usize, PAGE, true));
+        crate::watch::title_memory_aliased(c as usize, &[a as usize]);
+        assert!(!alias_region(c as usize, 2 * PAGE, true));
+
+        assert!(unalias_region(a as usize));
+        crate::watch::title_memory_remapped(c as usize, 2 * PAGE);
+        crate::watch::title_memory_remapped(a as usize, PAGE);
+        // SAFETY: allocated with `VirtualAlloc`.
+        unsafe {
+            VirtualFree(c.cast(), 0, MEM_RELEASE);
+            VirtualFree(a.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn remap_title_buffer_skips_pre_aliased_region() {
+        let Some(h) = host() else {
+            return;
+        };
+        // SAFETY: allocating two `PAGE` regions for test.
+        let (a, b) = unsafe {
+            (
+                VirtualAlloc(
+                    std::ptr::null(),
+                    PAGE,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+                .cast::<u8>(),
+                VirtualAlloc(
+                    std::ptr::null(),
+                    PAGE,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+                .cast::<u8>(),
+            )
+        };
+        assert!(!a.is_null() && !b.is_null());
+        crate::watch::title_memory_aliased(b as usize, &[a as usize]);
+        // SAFETY: valid test allocation.
+        assert!(unsafe { remap_title_buffer(h, a as usize, PAGE, true) }.is_none());
+
+        crate::watch::title_memory_remapped(b as usize, PAGE);
+        crate::watch::title_memory_remapped(a as usize, PAGE);
+        // SAFETY: allocated with `VirtualAlloc`.
+        unsafe {
+            VirtualFree(b.cast(), 0, MEM_RELEASE);
+            VirtualFree(a.cast(), 0, MEM_RELEASE);
+        }
     }
 }

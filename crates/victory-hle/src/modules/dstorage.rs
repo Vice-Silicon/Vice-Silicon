@@ -1130,7 +1130,11 @@ impl Lanes {
                 "dstorage: reads held for a Submit start"
             );
         }
-        commands.append(&mut lane.unsubmitted);
+        // Late release only applies to commands the queue already submitted.
+        // New page reads can still point to pages the title has not picked.
+        if by != By::Late {
+            commands.append(&mut lane.unsubmitted);
+        }
         let hold_page_reads = by == By::Auto && hold_delay() > std::time::Duration::ZERO;
         for command in commands {
             let hold = hold_page_reads
@@ -1207,6 +1211,10 @@ impl Lane {
             let Some((_, status)) = self.statuses.pop_front() else {
                 return;
             };
+            if status.event != 0 {
+                set_event(status.event);
+                continue;
+            }
             let later = self.failures.split_off(&seq);
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
@@ -1332,15 +1340,23 @@ fn hold_delay() -> std::time::Duration {
     })
 }
 
-/// A status entry to write, holding a reference on its array.
+/// A status entry to write, holding a reference on its array, or an event
+/// to set ([`enqueue_set_event`]).
 struct Status {
+    /// Null for an event.
     array: Array,
     index: u32,
+    /// An event handle the title passed to `EnqueueSetEvent` (0: a status
+    /// entry). It is set, not written, and carries no result, so the
+    /// failures before it stay for the next status entry.
+    event: usize,
 }
 
 impl Drop for Status {
     fn drop(&mut self) {
-        release(self.array);
+        if !self.array.is_null() {
+            release(self.array);
+        }
     }
 }
 
@@ -1370,7 +1386,45 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     };
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
-    queue(this, Command::Status(Status { array, index }));
+    queue(
+        this,
+        Command::Status(Status {
+            array,
+            index,
+            event: 0,
+        }),
+    );
+}
+
+/// Slot 12 of `IDStorageQueueX1`, the interface the title asks for: the
+/// event is set once every request enqueued before it has finished, as a
+/// status entry is written. Blocks while the queue is full, as the other
+/// enqueues do.
+extern "system" fn enqueue_set_event(this: QueueRef, event: usize) {
+    if event == 0 {
+        tracing::warn!("dstorage: EnqueueSetEvent without an event");
+        return;
+    }
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        tracing::info!("dstorage: the title calls EnqueueSetEvent (IDStorageQueueX1 slot 12)")
+    });
+    queue(
+        this,
+        Command::Status(Status {
+            array: std::ptr::null_mut(),
+            index: 0,
+            event,
+        }),
+    );
+}
+
+fn set_event(event: usize) {
+    use windows_sys::Win32::System::Threading::SetEvent;
+    // SAFETY: a handle the title passed for this; a stale one only fails.
+    if unsafe { SetEvent(event as windows_sys::Win32::Foundation::HANDLE) } == 0 {
+        tracing::warn!(event, "dstorage: an EnqueueSetEvent event could not be set");
+    }
 }
 
 /// Adds a command to the queue; blocks while the queue is full, and
@@ -1737,19 +1791,24 @@ static LATE_LISTS: AtomicU32 = AtomicU32::new(0);
 
 /// Slots by the 2020 order, which the argument shapes at Grand Theft Auto
 /// VI's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
-static QUEUE_VTABLE: Methods<12> = Methods([
+/// The title asks for `IDStorageQueueX1` (`3c02cb0c-...`), which adds slot
+/// 12; X2 adds 13. With 12 slots a call to either jumped through whatever
+/// lay past the table.
+static QUEUE_VTABLE: Methods<14> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<Queue> as *const (),
     release::<Queue> as *const (),
-    enqueue_request as *const (), // 0x18
-    enqueue_status as *const (),  // 0x20
-    missing::<5> as *const (),    // 0x28 (2020: fence signal)
-    submit as *const (),          // 0x30
-    missing::<7> as *const (),    // 0x38 (2020: cancel by tag)
-    close as *const (),           // 0x40
-    missing::<9> as *const (),    // 0x48 (2020: error event)
-    missing::<10> as *const (),   // 0x50 (2020: error record)
-    missing::<11> as *const (),   // 0x58 (2020: queue info)
+    enqueue_request as *const (),   // 0x18
+    enqueue_status as *const (),    // 0x20
+    missing::<5> as *const (),      // 0x28 (2020: fence signal)
+    submit as *const (),            // 0x30
+    missing::<7> as *const (),      // 0x38 (2020: cancel by tag)
+    close as *const (),             // 0x40
+    missing::<9> as *const (),      // 0x48 (2020: error event)
+    missing::<10> as *const (),     // 0x50 (2020: error record)
+    missing::<11> as *const (),     // 0x58 (2020: queue info)
+    enqueue_set_event as *const (), // 0x60 (X1: set an event)
+    missing::<13> as *const (),     // 0x68 (X2: queue info with options)
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -2444,6 +2503,51 @@ mod tests {
         assert!(l.start().is_some());
     }
 
+    /// `EnqueueSetEvent` (slot 12 of the X1 queue the title asks for): the
+    /// event is set once every earlier read has finished, and a failure
+    /// before it is still reported by the next status entry.
+    #[test]
+    fn an_event_waits_for_every_earlier_read_and_keeps_failures() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        assert_eq!(QUEUE_VTABLE.0.len(), 14);
+        assert_eq!(QUEUE_VTABLE.0[12], enqueue_set_event as *const ());
+        // SAFETY: a manual-reset event of our own, unnamed.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!event.is_null());
+        // SAFETY: our event.
+        let set = || unsafe { WaitForSingleObject(event, 0) } == WAIT_OBJECT_0;
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        read(&mut l, 0, 0, 16);
+        read(&mut l, 0, 0, 16);
+        let lane = l.lanes.get_mut(&0).unwrap();
+        let null = std::ptr::null_mut();
+        lane.unsubmitted.push(Command::Status(Status {
+            array: null,
+            index: 0,
+            event: event as usize,
+        }));
+        add_ref_instance(array);
+        lane.unsubmitted.push(Command::Status(Status {
+            array,
+            index: 0,
+            event: 0,
+        }));
+        // SAFETY: an array we created.
+        (unsafe { &(*array).state.entries })[0].store(E_PENDING, Ordering::Release);
+        l.submit(0);
+        let jobs: Vec<Job> = (0..2).map(|_| l.start().unwrap()).collect();
+        l.finish(&jobs[1], Ok(()));
+        assert!(!set());
+        l.finish(&jobs[0], Err(INVALID_DATA));
+        assert!(set());
+        assert_eq!(result(array.cast(), 0), INVALID_DATA);
+        // SAFETY: our event.
+        unsafe { CloseHandle(event) };
+    }
+
     #[test]
     fn a_status_waits_for_every_earlier_read() {
         let mut l = lanes(STAGING);
@@ -2451,7 +2555,11 @@ mod tests {
         let array = status_array(2).cast::<Instance<StatusArray>>();
         let status = |index| {
             add_ref_instance(array);
-            Command::Status(Status { array, index })
+            Command::Status(Status {
+                array,
+                index,
+                event: 0,
+            })
         };
         read(&mut l, 0, 0, 16);
         read(&mut l, 0, 0, 16);
@@ -2685,7 +2793,11 @@ mod tests {
             .get_mut(&0)
             .unwrap()
             .unsubmitted
-            .push(Command::Status(Status { array, index: 0 }));
+            .push(Command::Status(Status {
+                array,
+                index: 0,
+                event: 0,
+            }));
         l.submit_as(0, By::Auto);
         // Only the plain read starts; the status waits behind the held one.
         let plain = l.start().unwrap();
@@ -2715,7 +2827,11 @@ mod tests {
             .get_mut(&0)
             .unwrap()
             .unsubmitted
-            .push(Command::Status(Status { array, index: 0 }));
+            .push(Command::Status(Status {
+                array,
+                index: 0,
+                event: 0,
+            }));
         l.submit_as(0, By::Auto);
         let plain = l.start().unwrap();
         l.finish(&plain, Ok(()));
@@ -2731,13 +2847,18 @@ mod tests {
         l.release_held(Duration::from_secs(3600));
         assert_eq!(l.lanes[&0].held.len(), 2);
         assert!(l.start().is_none());
-        // The Submit never came: they start anyway.
+        // A second page read queued for the next Submit may still name
+        // the wrong pages. Only the batch that auto-submitted can start.
+        read(&mut l, 0, PAGE_DESTINATION, 32);
         l.release_held(Duration::ZERO);
         assert!(l.lanes[&0].held.is_empty());
         let paged = l.start().unwrap();
-        assert_eq!(paged.request.options, PAGE_DESTINATION);
+        assert_eq!(paged.request.destination_size, 16);
         l.finish(&paged, Ok(()));
         assert!(l.lanes[&0].statuses.is_empty());
+        assert!(l.start().is_none());
+        l.submit(0);
+        assert_eq!(l.start().unwrap().request.destination_size, 32);
     }
 
     #[test]

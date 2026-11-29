@@ -136,6 +136,7 @@ fn lowered(native: &NativeProgram) -> Result<lower::Lowered, crate::ShaderError>
     let io = io::raise(&p, native).expect("io::raise");
     lower::lower(&lower::Parts {
         halves_rendezvous: false,
+        halves_first_meet: false,
         native,
         p: &p,
         st: &st,
@@ -148,6 +149,7 @@ fn lowered(native: &NativeProgram) -> Result<lower::Lowered, crate::ShaderError>
         atomic_locks: false,
         atomic_lock_rounds: false,
             atomic_umax: false,
+            racy_minmax: false,
         bias_as_gradients: false,
         host_wave32: false,
         narrow_waves: false,
@@ -1026,6 +1028,7 @@ fn pops_wait_loop_exits_immediately_for_inactive_lanes() {
         let io = io::raise(&p, native).expect("io");
         let l = lower::lower(&lower::Parts {
             halves_rendezvous: false,
+            halves_first_meet: false,
             native,
             p: &p,
             st: &st,
@@ -1038,6 +1041,7 @@ fn pops_wait_loop_exits_immediately_for_inactive_lanes() {
             atomic_locks: false,
             atomic_lock_rounds: false,
         atomic_umax: false,
+        racy_minmax: false,
             bias_as_gradients: false,
             narrow_waves: false,
             uav_size_level0: false,

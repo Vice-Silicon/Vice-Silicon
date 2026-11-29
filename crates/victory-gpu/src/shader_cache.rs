@@ -51,6 +51,13 @@ pub fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// What tells one set of translations from another ([`build`]). The warming
+/// of host pipelines keeps it beside them, so that a change of the
+/// translator makes the warmed ones stale.
+pub(crate) fn translation() -> [u8; 32] {
+    *build()
+}
+
 /// What a translation depends on besides its container: the translator
 /// (`victory_shader::SOURCE_HASH`: its sources, manifest, the lock file and
 /// the compiler), the entry's encoding (this file's text) and the
@@ -139,6 +146,23 @@ fn atomic_umax() -> bool {
     })
 }
 
+/// Whether a compute or mesh program's glc-clear 64-bit min or max runs
+/// without its lock (`victory_shader::emit::Options::racy_minmax`):
+/// `VICTORY_ATOMIC_RACY=1`, opt-in. On an M1 Max the hair visibility pass
+/// (`CS_VisHair`) costs ~158 ms of a ~517 ms GPU frame (leaving the pass
+/// out), and without the locks the frame took ~29 ms less GPU
+/// (docs/m1-max.md, 2026-11-27). Only with [`atomic_locks`].
+fn racy_minmax() -> bool {
+    static RACY: OnceLock<bool> = OnceLock::new();
+    *RACY.get_or_init(|| {
+        let on = atomic_locks() && crate::switch::on("VICTORY_ATOMIC_RACY");
+        if on {
+            tracing::info!("VICTORY_ATOMIC_RACY=1: compute programs' 64-bit min/max without locks");
+        }
+        on
+    })
+}
+
 /// The rounds, given whether the locks are on and
 /// `VICTORY_ATOMIC_LOCK_ROUNDS`: on with the locks unless it is `0`.
 fn rounds_on(locks: bool, var: Option<&str>) -> bool {
@@ -178,6 +202,13 @@ pub fn narrow_waves() -> bool {
 fn halves_rendezvous() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_HALVES_RENDEZVOUS").as_deref() != Ok("0"))
+}
+
+/// `VICTORY_HALVES_FIRST_MEET=1`: first-lane reads in divergent code meet
+/// between the halves too (`victory_shader::emit::Options::halves_first_meet`).
+fn halves_first_meet() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_HALVES_FIRST_MEET"))
 }
 
 /// Whether 64-thread wave64 shaders keep only the per-lane translation.
@@ -273,6 +304,7 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     let narrow = options.narrow_waves;
     let rounds = locks && options.atomic_lock_rounds;
     let umax = rounds && options.atomic_umax;
+    let racy = locks && options.racy_minmax;
     let uav_level0 = options.uav_size_level0;
     let no_literal = options.host_wave32 && options.disable_literal_halves;
     // Only where programs run in halves does the rendezvous change them.
@@ -290,7 +322,7 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     {
         return build();
     }
-    static BUILDS: [OnceLock<[u8; 32]>; 1024] = [const { OnceLock::new() }; 1024];
+    static BUILDS: [OnceLock<[u8; 32]>; 2048] = [const { OnceLock::new() }; 2048];
     let n = usize::from(locks)
         | usize::from(bias) << 1
         | usize::from(narrow) << 2
@@ -300,7 +332,8 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         | usize::from(uav_level0) << 6
         | usize::from(apart) << 7
         | usize::from(cap_barriers) << 8
-        | usize::from(limits) << 9;
+        | usize::from(limits) << 9
+        | usize::from(racy) << 10;
     BUILDS[n].get_or_init(|| {
         let mut h = blake3::Hasher::new();
         h.update(build());
@@ -312,6 +345,9 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         }
         if umax {
             h.update(b"atomic umax");
+        }
+        if racy {
+            h.update(b"racy minmax");
         }
         if bias {
             h.update(b"bias as gradients");
@@ -327,6 +363,9 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         }
         if apart {
             h.update(b"no halves rendezvous");
+        }
+        if options.host_wave32 && options.halves_rendezvous && options.halves_first_meet {
+            h.update(b"halves first-lane meets");
         }
         if cap_barriers {
             h.update(b"cap barriers refused");
@@ -349,6 +388,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         atomic_locks: atomic_locks(),
         atomic_lock_rounds: atomic_lock_rounds(),
         atomic_umax: atomic_umax(),
+        racy_minmax: racy_minmax(),
         bias_as_gradients: bias_as_gradients(),
         host_wave32: host_wave32(),
         narrow_waves: narrow_waves(),
@@ -356,6 +396,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         per_vertex_center: false,
         uav_size_level0: uav_size_level0(),
         halves_rendezvous: halves_rendezvous(),
+        halves_first_meet: halves_first_meet(),
         // Only for the pipelines a dispatch counted in threads needs it
         // for (`crate::pipeline::thread_limited`).
         thread_limits: false,
@@ -821,6 +862,32 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
 
 #[cfg(test)]
 mod tests {
+    /// Probe, by hand: translates every container in
+    /// `VICTORY_PROBE_SHADERS` (a folder of `<hash>.bin` files from the
+    /// cache's `shader-containers`) with the run's options and prints why
+    /// each fails.
+    #[test]
+    #[ignore = "a probe over shaders copied by hand"]
+    fn probe_translate_folder() {
+        let Some(dir) = std::env::var_os("VICTORY_PROBE_SHADERS") else {
+            return;
+        };
+        let mut paths: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        paths.sort();
+        for p in paths {
+            let bytes = std::fs::read(&p).unwrap();
+            let name = p.file_name().unwrap().to_string_lossy()[..16].to_owned();
+            match victory_shader::emit::translate_with(&bytes, runtime_options()) {
+                Ok(_) => println!("probe {name}: translates"),
+                Err(e) => println!("probe {name}: {e}"),
+            }
+        }
+    }
+
     use super::*;
 
     /// The rounds are on wherever the locks are, `VICTORY_ATOMIC_LOCK_ROUNDS=0`
