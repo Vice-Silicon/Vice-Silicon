@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::backend::{HostGpu, HostMemory};
+use crate::backend::{BufferState, HostCommands, HostGpu, HostMemory};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -1912,7 +1912,7 @@ pub(crate) struct HostList {
     widened_ready: Mutex<std::collections::HashSet<usize>>,
     /// Widened buffers this list has transitioned, by host address.
     widened_states: Mutex<
-        std::collections::HashMap<usize, (ID3D12Resource, D3D12_RESOURCE_STATES)>,
+        std::collections::HashMap<usize, (ID3D12Resource, BufferState)>,
     >,
     /// A list of ours (uploads), whose uses are no use of the title's
     /// (`crate::resource::evict`).
@@ -4556,31 +4556,28 @@ impl HostList {
     /// Moves widened buffers into the unordered state for widening copies.
     pub(crate) fn widen_begin_all(&self, buffers: &[ID3D12Resource]) {
         for buffer in buffers {
-            self.widen_state(buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            self.widen_state(buffer, BufferState::UnorderedAccess);
         }
     }
 
     /// Widening copies are complete; later shaders read these buffers.
     pub(crate) fn widen_end_all(&self, buffers: &[ID3D12Resource]) {
         for buffer in buffers {
-            self.widen_state(buffer, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+            self.widen_state(buffer, BufferState::ShaderRead);
         }
     }
 
-    fn widen_state(&self, buffer: &ID3D12Resource, wanted: D3D12_RESOURCE_STATES) {
+    fn widen_state(&self, buffer: &ID3D12Resource, wanted: BufferState) {
         let key = buffer.as_raw() as usize;
         let mut states = self.widened_states.lock().unwrap_or_else(|e| e.into_inner());
-        let before = states.get(&key).map_or(D3D12_RESOURCE_STATE_COMMON, |(_, state)| *state);
+        let before = states.get(&key).map_or(BufferState::Common, |(_, state)| *state);
         if before == wanted {
             return;
         }
         states.insert(key, (buffer.clone(), wanted));
         drop(states);
         self.keep(buffer);
-        // SAFETY: an open list and a live widened buffer.
-        unsafe {
-            self.list.ResourceBarrier(&[transition(buffer, before, wanted)]);
-        }
+        self.buffer_barrier(buffer, before, wanted);
     }
 
     /// Returns widened buffers to common so the CPU can refresh them before
@@ -4603,11 +4600,8 @@ impl HostList {
         self.widened_ready.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let states = std::mem::take(&mut *self.widened_states.lock().unwrap_or_else(|e| e.into_inner()));
         for (_, (buffer, before)) in states {
-            if before != D3D12_RESOURCE_STATE_COMMON {
-                // SAFETY: an open list and a live widened buffer.
-                unsafe {
-                    self.list.ResourceBarrier(&[transition(&buffer, before, D3D12_RESOURCE_STATE_COMMON)]);
-                }
+            if before != BufferState::Common {
+                self.buffer_barrier(&buffer, before, BufferState::Common);
             }
         }
     }
@@ -5157,21 +5151,11 @@ impl HostList {
         if buffers.is_empty() {
             return;
         }
-        let barriers: Vec<D3D12_RESOURCE_BARRIER> = buffers
+        let barriers: smallvec::SmallVec<[(&ID3D12Resource, BufferState, BufferState); 8]> = buffers
             .iter()
-            .map(|b| {
-                transition(
-                    b,
-                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-                    D3D12_RESOURCE_STATE_COMMON,
-                )
-            })
+            .map(|b| (b, BufferState::IndirectArgument, BufferState::Common))
             .collect();
-        // SAFETY: an open list and live argument buffers left in
-        // `INDIRECT_ARGUMENT` by `prelude`.
-        unsafe {
-            self.list.ResourceBarrier(&barriers);
-        }
+        self.buffer_barriers(&barriers, false);
     }
 
     /// Resets hoisted clamp tracking after the list finishes running, keeping
@@ -6912,6 +6896,94 @@ impl HostMemory for Host {
                 None
             }
         }
+    }
+}
+
+fn d3d_buffer_state(state: BufferState) -> D3D12_RESOURCE_STATES {
+    match state {
+        BufferState::Common => D3D12_RESOURCE_STATE_COMMON,
+        BufferState::UnorderedAccess => D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        BufferState::ShaderRead => D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+        BufferState::CopySource => D3D12_RESOURCE_STATE_COPY_SOURCE,
+        BufferState::CopyDest => D3D12_RESOURCE_STATE_COPY_DEST,
+        BufferState::IndirectArgument => D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+    }
+}
+
+impl HostCommands for HostList {
+    type Buffer = ID3D12Resource;
+
+    fn copy_buffer(
+        &self,
+        dst: &ID3D12Resource,
+        dst_offset: u64,
+        src: &ID3D12Resource,
+        src_offset: u64,
+        bytes: u64,
+    ) {
+        // SAFETY: an open command list with live buffers and caller-checked ranges.
+        unsafe {
+            self.list
+                .CopyBufferRegion(dst, dst_offset, src, src_offset, bytes);
+        }
+    }
+
+    fn copy_whole_buffer(&self, dst: &ID3D12Resource, src: &ID3D12Resource) {
+        // SAFETY: an open command list with live buffers.
+        unsafe {
+            self.list.CopyResource(dst, src);
+        }
+    }
+
+    fn uav_barrier(&self) {
+        // SAFETY: an open command list; global UAV barrier names no resource.
+        unsafe {
+            self.list.ResourceBarrier(&[uav_barrier()]);
+        }
+    }
+
+    fn buffer_barriers(
+        &self,
+        transitions: &[(&ID3D12Resource, BufferState, BufferState)],
+        with_uav: bool,
+    ) {
+        if transitions.is_empty() && !with_uav {
+            return;
+        }
+        if !with_uav && let &[(buffer, before, after)] = transitions {
+            if before != after {
+                let b = transition(buffer, d3d_buffer_state(before), d3d_buffer_state(after));
+                // SAFETY: an open command list and a live buffer.
+                unsafe {
+                    self.list.ResourceBarrier(&[b]);
+                }
+            }
+            return;
+        }
+        let mut barriers: smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 8]> =
+            smallvec::SmallVec::with_capacity(transitions.len() + usize::from(with_uav));
+        if with_uav {
+            barriers.push(uav_barrier());
+        }
+        for &(buffer, before, after) in transitions {
+            if before != after {
+                barriers.push(transition(
+                    buffer,
+                    d3d_buffer_state(before),
+                    d3d_buffer_state(after),
+                ));
+            }
+        }
+        if !barriers.is_empty() {
+            // SAFETY: an open command list and live buffers.
+            unsafe {
+                self.list.ResourceBarrier(&barriers);
+            }
+        }
+    }
+
+    fn close(&self) {
+        HostList::close(self);
     }
 }
 
@@ -9729,7 +9801,7 @@ mod waiting_on_tests {
 #[cfg(test)]
 mod tiled_tests {
     use crate::alias::{PhysicalHeap, Tile};
-    use crate::backend::{HostGpu, HostMemory};
+    use crate::backend::{BufferState, HostCommands, HostGpu, HostMemory};
     use crate::watch::PAGE;
     use std::sync::Mutex;
 
@@ -9792,10 +9864,9 @@ mod tiled_tests {
             // SAFETY: mapped readback memory, no copy into it in flight.
             unsafe { out_ptr.cast::<u32>().write_volatile(0xDEAD_DEAD) };
             let list = host.new_list().unwrap();
-            // SAFETY: open list, live buffers.
-            unsafe { list.list.CopyBufferRegion(&out, 0, &copy.buffer, copy.offset((at + page * PAGE) as u64), 4) };
+            list.copy_buffer(&out, 0, &copy.buffer, copy.offset((at + page * PAGE) as u64), 4);
             list.keep(&out);
-            list.close();
+            HostCommands::close(&list);
             host.execute(&[&list]);
             // SAFETY: the copy has run.
             unsafe { out_ptr.cast::<u32>().read_volatile() }
@@ -9808,10 +9879,9 @@ mod tiled_tests {
         // SAFETY: mapped upload memory.
         unsafe { src_ptr.cast::<u32>().write_volatile(0xBEEF) };
         let list = host.new_list().unwrap();
-        // SAFETY: open list, live buffers.
-        unsafe { list.list.CopyBufferRegion(&copy.buffer, copy.offset((at + 2 * PAGE + 8) as u64), &src, 0, 4) };
+        list.copy_buffer(&copy.buffer, copy.offset((at + 2 * PAGE + 8) as u64), &src, 0, 4);
         list.keep(&src);
-        list.close();
+        HostCommands::close(&list);
         host.execute(&[&list]);
         // SAFETY: mapped read-write.
         assert_eq!(unsafe { ((at + 2 * PAGE + 8) as *const u32).read_volatile() }, 0xBEEF);
@@ -9848,5 +9918,50 @@ mod tiled_tests {
         drop(copy);
         crate::watch::tests::free(p);
         crate::alias::TEST_PHYSICAL_TILES.with(|c| c.set(None));
+    }
+
+    fn copy_and_barrier_roundtrip<H>(host: &H)
+    where
+        H: HostGpu + HostMemory,
+        H::Error: std::fmt::Debug,
+        H::List: HostCommands<Buffer = H::Buffer>,
+    {
+        const WORDS: [u32; 4] = [0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00];
+        let (upload, upload_ptr) = host.upload_buffer(64).expect("upload buffer");
+        let mid = host.default_buffer(64).expect("mid default buffer");
+        let dst = host.default_buffer(64).expect("dst default buffer");
+        let (readback, readback_ptr) = host.readback_buffer(64).expect("readback buffer");
+
+        // SAFETY: `upload_ptr` and `readback_ptr` are mapped 64-byte buffers
+        // owned by this test with no submission referencing them yet.
+        unsafe {
+            std::ptr::copy_nonoverlapping(WORDS.as_ptr(), upload_ptr.cast::<u32>(), WORDS.len());
+            std::ptr::write_bytes(readback_ptr, 0, 16);
+        }
+
+        let list = host.new_list().expect("new list");
+        list.copy_buffer(&mid, 16, &upload, 0, 16);
+        list.buffer_barrier(&mid, BufferState::CopyDest, BufferState::CopySource);
+        list.uav_barrier();
+        list.copy_whole_buffer(&dst, &mid);
+        list.buffer_barrier(&dst, BufferState::CopyDest, BufferState::CopySource);
+        list.copy_buffer(&readback, 0, &dst, 16, 16);
+        list.close();
+        host.execute(&[&list]);
+
+        let got = unsafe {
+            // SAFETY: `host.execute` waited for the submission to finish.
+            std::slice::from_raw_parts(readback_ptr.cast::<u32>(), WORDS.len())
+        };
+        assert_eq!(got, &WORDS);
+    }
+
+    #[test]
+    fn host_commands_copy_and_barrier_roundtrip() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        let _mode = super::ModeGuard::new(false, false);
+        copy_and_barrier_roundtrip(host);
     }
 }

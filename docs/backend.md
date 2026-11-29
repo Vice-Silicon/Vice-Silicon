@@ -11,11 +11,12 @@ The step 0 probe for that work, which needs no game files, is in issue #221.
 | Trait | What it covers | Status |
 | --- | --- | --- |
 | `HostGpu` | What the host can run (mesh shaders, waves of 32, 64-bit heap atomics), new command lists, holding submissions off, and running a submission | Done |
-| `HostMemory` | Host buffers by how the CPU and GPU share them: GPU-only, upload, readback, and shared (host copies of title memory) | Done |
+| `HostMemory` | Host buffers by how the CPU and the GPU share them: GPU-only, upload, readback, and shared (host copies of title memory) | Done |
+| `HostCommands` | Buffer copies, buffer state barriers, global shader-write barriers, and closing a list for submission | Partial (copies and barriers; draws, dispatches and bindings next) |
 
 ## What comes next, in order
 
-1. **Recording commands.** `HostList::list` is still a D3D12 command list, and about 200 places record into it directly, most of them in `draw.rs`, `memory.rs` and `widened.rs`. The first commands to move are copies and barriers, because the memory path is what Metal changes first. Draws, dispatches and bindings come after them.
+1. **Recording commands.** Buffer copies, buffer state barriers, global shader-write barriers and closing a list are now behind `HostCommands`. Draws, dispatches, bindings, and texture copies/barriers still record into `HostList::list` directly (`draw.rs`, `memory.rs`, `widened.rs`, `texture.rs`) and come next.
 2. **Title memory in place.** `HostMemory` gains a buffer over title memory itself, plus residency for it. On D3D12 that is `OpenExistingHeapFromAddress` where the host has it, the `mach_vm_remap` alias of #207 under D3DMetal, or nothing. On Metal it is a no-copy buffer, with all its buffers in a residency set. The probe in #221 showed that the GPU does not keep two of its addresses for one physical page coherent within a submission. Memory the title maps at several addresses therefore has to reach the GPU through one buffer, and `title_memory_aliased` already reports where that happens.
 3. **Descriptors and root signatures**, as Metal argument buffers in the layout Apple's Metal Shader Converter expects.
 4. **Pipelines.** DXIL from `victory-shader` goes through the Metal Shader Converter, and pipelines are kept in an `MTLBinaryArchive`, built ahead of time by `victory translate --cache --pipelines`.

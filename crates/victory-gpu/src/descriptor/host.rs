@@ -5605,12 +5605,13 @@ mod tests {
             list.list.SetComputeRootDescriptorTable(0, gpu);
             list.list.SetPipelineState(&pso);
             list.list.Dispatch(1, 1, 1);
-            list.list.ResourceBarrier(&[crate::host::transition(
+            crate::backend::HostCommands::buffer_barrier(
+                &list,
                 &buffer,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            list.list.CopyResource(&readback, &buffer);
+                crate::backend::BufferState::UnorderedAccess,
+                crate::backend::BufferState::CopySource,
+            );
+            crate::backend::HostCommands::copy_whole_buffer(&list, &readback, &buffer);
         }
         list.close();
         host.execute(&[&list]);
@@ -6949,12 +6950,13 @@ void main(uint3 id : SV_DispatchThreadID) {
                 .SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
             list.list.SetPipelineState(&hp.pso);
             list.list.Dispatch(1, 1, 1);
-            list.list.ResourceBarrier(&[crate::host::transition(
+            crate::backend::HostCommands::buffer_barrier(
+                &list,
                 &uav_buf,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            list.list.CopyResource(&readback, &uav_buf);
+                crate::backend::BufferState::UnorderedAccess,
+                crate::backend::BufferState::CopySource,
+            );
+            crate::backend::HostCommands::copy_whole_buffer(&list, &readback, &uav_buf);
         }
         list.close();
         host.execute(&[&list]);

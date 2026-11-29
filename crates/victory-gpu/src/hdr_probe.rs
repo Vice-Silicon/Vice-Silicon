@@ -637,8 +637,7 @@ fn probe_texture_with_clock(
     const COPY_SOURCE: u32 = 0x800;
     const UNORDERED: u32 = 0x8;
     if restore_state == UNORDERED {
-        // SAFETY: `list.list` is open; flush prior UAV writes before copy.
-        unsafe { list.list.ResourceBarrier(&[crate::host::uav_barrier()]) };
+        crate::backend::HostCommands::uav_barrier(list);
     }
     crate::list::ensure_state(list, resource, COPY_SOURCE);
     let src_box = is_3d.then_some(D3D12_BOX {

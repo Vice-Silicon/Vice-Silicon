@@ -4495,7 +4495,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                 .SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
             list.list.SetComputeRootUnorderedAccessView(1, writer_gpu);
             list.list.Dispatch(dwords.div_ceil(64), 1, 1);
-            list.list.ResourceBarrier(&[crate::host::uav_barrier()]);
+            crate::backend::HostCommands::uav_barrier(&list);
         }
         list.keep(&root);
         list.keep(&pso);
