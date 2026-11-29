@@ -6715,6 +6715,27 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
+/// Replaces the title image with a solid color to check the swap chain,
+/// command queue and window independently of the title's render output.
+#[cfg(feature = "diagnostics")]
+fn present_test_pattern() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = std::env::var("VICTORY_PRESENT_TEST").is_ok_and(|v| v == "1");
+        if enabled {
+            tracing::warn!(
+                "VICTORY_PRESENT_TEST is active: presenting solid magenta instead of the title image"
+            );
+        }
+        enabled
+    })
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn present_test_pattern() -> bool {
+    false
+}
+
 const BUFFERS: u32 = 2;
 
 #[derive(Default)]
@@ -7128,18 +7149,23 @@ impl Host {
             tracing::warn!(format = desc.Format.0, "cannot present this format");
             return None;
         };
+        let test_pattern = present_test_pattern();
         // The overlay with its view format, when it is to be blended in.
-        let overlay = overlay.filter(|_| crate::composite::wanted()).and_then(|(o, s)| {
-            // SAFETY: a live resource.
-            let f = swap_format(unsafe { o.GetDesc() }.Format)?;
-            Some((o, s, f))
-        });
+        let overlay = (!test_pattern)
+            .then_some(overlay)
+            .flatten()
+            .filter(|_| crate::composite::wanted())
+            .and_then(|(o, s)| {
+                // SAFETY: a live resource.
+                let f = swap_format(unsafe { o.GetDesc() }.Format)?;
+                Some((o, s, f))
+            });
         let native = (desc.Width as u32, desc.Height);
         let size = crate::composite::output_size(native.0, native.1);
         let can_sample = desc.SampleDesc.Count == 1
             && desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE == D3D12_RESOURCE_FLAG_NONE
             && (desc.Format == picture_format || crate::resource::family(desc.Format.0 as u32) == desc.Format.0 as u32);
-        let use_pass = overlay.is_some() || (size != native && can_sample);
+        let use_pass = !test_pattern && (overlay.is_some() || (size != native && can_sample));
         let (width, height) = if use_pass { size } else { native };
         let format = if use_pass { crate::composite::result_format(picture_format) } else { picture_format };
         let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
@@ -7213,6 +7239,7 @@ impl Host {
                 swap_format = format.0,
                 output_width = width,
                 output_height = height,
+                test_pattern,
                 "presenting a title texture"
             );
         }
@@ -7251,6 +7278,25 @@ impl Host {
             };
             p.copy.reset();
             let list = &p.copy.list;
+            if test_pattern {
+                list.ResourceBarrier(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                )]);
+                let rtv = self.rtv(&back, None);
+                list.ClearRenderTargetView(rtv, &[1.0, 0.0, 1.0, 1.0], None);
+                list.ResourceBarrier(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                )]);
+                p.copy.close();
+                self.execute(&[&p.copy]);
+                let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                p.meter.frame(p.hwnd);
+                return Some(false);
+            }
             const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             // What is copied to the back buffer: the blend or the picture,
             // and the state it returns to afterwards.

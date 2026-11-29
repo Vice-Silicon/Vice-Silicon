@@ -1956,7 +1956,9 @@ pub(crate) fn evict_due() -> bool {
 /// that the title has not used for [`IDLE_MS`], and past [`BUDGET_HIGH`] of
 /// the card's budget the least recently used ones until [`BUDGET_LOW`].
 /// Host copies of title memory nothing asked for in as long go too
-/// ([`crate::shadow::release_stale`]).
+/// ([`crate::shadow::release_stale`]). On unified memory, after texture
+/// eviction, any remaining pressure also releases idle host copies of title
+/// memory, which the card's budget does not account for.
 #[cfg(windows)]
 pub(crate) fn evict_unused() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1981,14 +1983,17 @@ pub(crate) fn evict_unused() {
     part.lap(EvictPart::ReadMarks);
     let candidates = candidates();
     part.lap(EvictPart::Candidates);
-    evict_among(&candidates, &read, frame, now_ms(), over.max(ram));
+    let pressure = over.max(ram);
+    let (_, texture_bytes) = evict_among(&candidates, &read, frame, now_ms(), pressure);
     drop(candidates);
     part.lap(EvictPart::GiveUp);
     empty_sparse_heap(frame);
     part.lap(EvictPart::SparseHeap);
-    // Host copies of title memory take the same memory and textures give
-    // back only part of it: the idle ones go too.
-    crate::shadow::release_idle(frame, ram);
+    // On unified memory these copies share the physical pool, but are not
+    // included in the card's usage. Count texture bytes already given up
+    // toward the pressure target and release eligible copies for the rest.
+    let copy_pressure = if unified() { remaining_pressure(pressure, texture_bytes) } else { 0 };
+    crate::shadow::release_idle(frame, copy_pressure);
     part.lap(EvictPart::IdleCopies);
     crate::shadow::release_stale(frame);
     part.lap(EvictPart::StaleCopies);
@@ -1996,6 +2001,11 @@ pub(crate) fn evict_unused() {
         crate::texback::trim_idle();
     }
     part.lap(EvictPart::Trim);
+}
+
+#[cfg(windows)]
+fn remaining_pressure(pressure: u64, texture_bytes: u64) -> u64 {
+    pressure.saturating_sub(texture_bytes)
 }
 
 #[cfg(windows)]
@@ -3552,6 +3562,13 @@ mod tests {
             ram_excess(0, 8 * gb, marks),
             (0.15 * (8 * gb) as f64) as u64
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn released_textures_cover_pressure_before_idle_copies() {
+        assert_eq!(remaining_pressure(1_000, 400), 600);
+        assert_eq!(remaining_pressure(400, 1_000), 0);
     }
 
     /// The macOS kernel's warning gives up a slice of the computer's memory

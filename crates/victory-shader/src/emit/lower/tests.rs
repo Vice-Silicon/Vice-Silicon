@@ -1691,6 +1691,92 @@ fn lowered_halves_lds(
     })
 }
 
+/// Lowers a wave64 compute program through the literal-wave path.
+fn lowered_literal(words: &[u32]) -> Result<Lowered, crate::ShaderError> {
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 256,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 2 << 1,
+            threads: [64, 1, 1],
+        }),
+        code,
+    };
+    let p = ir::build(&native.code, true, 256).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    super::lower_literal(
+        &Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+            view_marks: false,
+            atomic_locks: false,
+            atomic_lock_rounds: false,
+            atomic_umax: false,
+            racy_minmax: false,
+            bias_as_gradients: false,
+            host_wave32: true,
+            halves_rendezvous: false,
+            narrow_waves: false,
+            uav_size_level0: false,
+        },
+        None,
+        false,
+    )
+}
+
+/// A nested loop latch may branch either to its inner loop or back to the
+/// outer loop. Each back edge needs its own iteration counter and cap gate.
+#[test]
+fn a_literal_wave_branch_with_two_loop_back_edges_translates() {
+    let words = [
+        0xBE94_0380, // s_mov_b32 s20, 0
+        0xBF82_0003, // s_branch -> outer loop header
+        0x8015_8115, // s_add_u32 s21, s21, 1 (inner loop header)
+        0xBF0A_8415, // s_cmp_lt_u32 s21, 4
+        0xBF85_FFFD, // s_cbranch_scc1 -> inner loop header
+        S_ADD_S20_1, // outer loop header
+        S_CMP_LT_S20_4,
+        0xBF84_0002, // s_cbranch_scc0 -> s_endpgm
+        0xBE95_0380, // reset inner-loop count
+        0xBF82_FFF8, // s_branch -> inner loop header
+        S_ENDPGM,
+    ];
+
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&code, true, 256).expect("ir::build");
+    let order = ir::reverse_postorder(&p.blocks);
+    let mut rpo = vec![usize::MAX; p.blocks.len()];
+    for (n, &b) in order.iter().enumerate() {
+        rpo[b] = n;
+    }
+    assert!(
+        p.blocks.iter().enumerate().any(|(b, block)| match block.exit {
+            ir::Exit::Branch { taken, not_taken } => {
+                taken != not_taken && rpo[taken] <= rpo[b] && rpo[not_taken] <= rpo[b]
+            }
+            _ => false,
+        }),
+        "{:#?}",
+        p.blocks
+    );
+
+    let translated = lowered_literal(&words).expect("two-back-edge literal loop");
+    assert_eq!(translated.wave_size, Some(32));
+}
+
 /// A ballot read as data in a 1,024-thread wave64 program whose own LDS is
 /// the host's whole 32 KiB: the halves pass it through dwords borrowed from
 /// that LDS, saved and put back behind three more group barriers. Before,

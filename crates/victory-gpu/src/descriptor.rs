@@ -2086,10 +2086,11 @@ pub(crate) mod tests {
             let at = elsewhere.as_mut_ptr() as u64;
             create_sampler(std::ptr::null(), &[21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0], at);
             let slot = memory as u64 + 5 * 16;
+            // `sync_heaps` is global; another test may sync this record after the copy.
+            assert!(!host.made(5), "not made before the record is copied");
             // SAFETY: 16 bytes of each, ours; the heap's page is guarded
             // (our handler opens it).
             unsafe { std::ptr::copy_nonoverlapping(at as *const u8, slot as *mut u8, 16) };
-            assert!(!host.made(5));
             sync_heaps();
             assert!(host.made(5), "made at the sync");
         }
@@ -2134,9 +2135,10 @@ pub(crate) mod tests {
             let at = elsewhere.as_mut_ptr() as u64;
             create_sampler(std::ptr::null(), &[21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0], at);
             let slot1 = base as u64 + 16;
+            // `sync_heaps` is global; another test may sync this record after the copy.
+            assert!(!host.made(1), "not made before the record is copied");
             // SAFETY: 16 bytes inside the committed first 4 KiB.
             unsafe { std::ptr::copy_nonoverlapping(at as *const u8, slot1 as *mut u8, 16) };
-            assert!(!host.made(1));
             sync_heaps();
             assert!(host.made(1), "partial 64 KiB page / small heap must still sync");
         }

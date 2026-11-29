@@ -3275,7 +3275,7 @@ pub(crate) fn release_idle(frame: u64, want: u64) -> (usize, u64) {
             copies = count,
             mb = bytes / (1 << 20),
             made_again = remade,
-            "host copies of title memory given up while memory is low"
+            "host copies of title memory given up under memory pressure"
         );
     }
     // The copies' buffers go with the last layout naming them, on the
