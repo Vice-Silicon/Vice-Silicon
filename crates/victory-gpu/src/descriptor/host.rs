@@ -23,7 +23,7 @@ use super::{
     VIEW_TAG, View, ViewPin, view_at, view_gen_current, views_at_batch, views_current_into,
     views_forgot,
 };
-use crate::backend::{HostGpu, HostMemory};
+use crate::backend::{DescriptorHeapKind, HostDescriptors, HostGpu, HostMemory};
 use crate::host::host;
 
 const SYNC_BLOCK_SLOTS: u32 = 128;
@@ -366,7 +366,7 @@ struct StagingHeap {
     _heap: ID3D12DescriptorHeap,
     start: usize,
     step: u32,
-    kind: D3D12_DESCRIPTOR_HEAP_TYPE,
+    kind: DescriptorHeapKind,
     count: u32,
 }
 
@@ -374,22 +374,13 @@ impl StagingHeap {
     fn new(sampler: bool, step: u32) -> Option<Self> {
         let host = host()?;
         let kind = if sampler {
-            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+            DescriptorHeapKind::Sampler
         } else {
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+            DescriptorHeapKind::Resource
         };
-        // SAFETY: CPU-only staging descriptor heap; valid source for
-        // `CopyDescriptorsSimple` into shader-visible heaps.
-        let heap: ID3D12DescriptorHeap = unsafe {
-            host.device
-                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: kind,
-                    NumDescriptors: STAGING_TOTAL_SLOTS,
-                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
-                    NodeMask: 0,
-                })
-        }
-        .ok()?;
+        let heap = host
+            .create_descriptor_heap(kind, STAGING_TOTAL_SLOTS, false)
+            .ok()?;
         // SAFETY: live heap.
         let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
         let staging = Self {
@@ -739,22 +730,11 @@ impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
         let kind = if sampler {
-            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+            DescriptorHeapKind::Sampler
         } else {
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+            DescriptorHeapKind::Resource
         };
-        let make = |count: u32| -> windows::core::Result<ID3D12DescriptorHeap> {
-            // SAFETY: plain heap creation.
-            unsafe {
-                host.device
-                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                        Type: kind,
-                        NumDescriptors: count,
-                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                        NodeMask: 0,
-                    })
-            }
-        };
+        let make = |count: u32| host.create_descriptor_heap(kind, count, true);
         // Every slot a shader can index (title slots, also past a capped
         // heap, and dynamic ones): shaders read the table as a root view,
         // which has no bounds, at indices clamped below `HEAP_VIEWS`.
@@ -820,12 +800,8 @@ impl HostHeap {
             }
         };
         // SAFETY: a live heap.
-        let (cpu, step) = unsafe {
-            (
-                heap.GetCPUDescriptorHandleForHeapStart().ptr,
-                host.device.GetDescriptorHandleIncrementSize(kind),
-            )
-        };
+        let cpu = unsafe { heap.GetCPUDescriptorHandleForHeapStart().ptr };
+        let step = host.descriptor_increment(kind);
         tracing::debug!(count, sampler, "host descriptor heap");
         // SAFETY: a live shader-visible heap.
         let (gpu, total) = unsafe {
@@ -912,41 +888,31 @@ impl HostHeap {
 
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
     /// doubled by copies to a block, the block copied over the heap.
-    fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
+    fn fill_null(&self, kind: DescriptorHeapKind, total: u32) -> windows::core::Result<()> {
         const BLOCK: u32 = 1 << 16;
         let Some(host) = host() else { return Ok(()) };
-        // SAFETY: plain heap creation and copies inside live heaps.
-        unsafe {
-            let block: ID3D12DescriptorHeap =
-                host.device
-                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                        Type: kind,
-                        NumDescriptors: BLOCK,
-                        ..Default::default()
-                    })?;
-            let start = block.GetCPUDescriptorHandleForHeapStart();
-            let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: start.ptr + (i * self.step) as usize,
-            };
-            if self.sampler {
-                null_sampler(start);
-            } else {
-                null_view(start);
-            }
-            let mut filled = 1;
-            while filled < BLOCK {
-                let n = filled.min(BLOCK - filled);
-                host.device
-                    .CopyDescriptorsSimple(n, at(filled), start, kind);
-                filled += n;
-            }
-            let mut done = 0;
-            while done < total {
-                let n = BLOCK.min(total - done);
-                host.device
-                    .CopyDescriptorsSimple(n, self.cpu(done), start, kind);
-                done += n;
-            }
+        let block = host.create_descriptor_heap(kind, BLOCK, false)?;
+        // SAFETY: a live heap with capacity `BLOCK`.
+        let start = unsafe { block.GetCPUDescriptorHandleForHeapStart() };
+        let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: start.ptr + (i * self.step) as usize,
+        };
+        if self.sampler {
+            null_sampler(start);
+        } else {
+            null_view(start);
+        }
+        let mut filled = 1;
+        while filled < BLOCK {
+            let n = filled.min(BLOCK - filled);
+            host.copy_descriptors_simple(kind, n, at(filled), start);
+            filled += n;
+        }
+        let mut done = 0;
+        while done < total {
+            let n = BLOCK.min(total - done);
+            host.copy_descriptors_simple(kind, n, self.cpu(done), start);
+            done += n;
         }
         Ok(())
     }
@@ -960,18 +926,9 @@ impl HostHeap {
 
 /// A plain point sampler at `at`.
 fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let Some(host) = host() else { return };
-    let desc = D3D12_SAMPLER_DESC {
-        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
-        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-        MaxAnisotropy: 1,
-        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
-        ..Default::default()
-    };
-    // SAFETY: a slot of a sampler heap of ours.
-    unsafe { host.device.CreateSampler(&desc, at) };
+    if let Some(host) = host() {
+        host.create_null_sampler(at);
+    }
 }
 
 /// A sampler heap of our own, for the lists that set a root signature whose
@@ -1209,41 +1166,7 @@ impl HostHeap {
             // A null view still names its size.
             None => (0, 1),
         };
-        // SAFETY: a slot of our heap; the buffer is live (or none: a null view).
-        unsafe {
-            if uav {
-                let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                    Format: DXGI_FORMAT_R32_TYPELESS,
-                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                        Buffer: D3D12_BUFFER_UAV {
-                            FirstElement: first,
-                            NumElements: elements,
-                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                            ..Default::default()
-                        },
-                    },
-                };
-                host.device
-                    .CreateUnorderedAccessView(buffer, None, Some(&desc), self.cpu(index));
-            } else {
-                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: DXGI_FORMAT_R32_TYPELESS,
-                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Buffer: D3D12_BUFFER_SRV {
-                            FirstElement: first,
-                            NumElements: elements,
-                            StructureByteStride: 0,
-                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-                        },
-                    },
-                };
-                host.device
-                    .CreateShaderResourceView(buffer, Some(&desc), self.cpu(index));
-            }
-        }
+        host.create_raw_buffer_view(buffer, first, elements, uav, self.cpu(index));
         self.keep(index, buffer.map(|b| (b.clone(), None)));
         self.write_stride(index, 4);
         self.set_mark(index, None);
@@ -2402,22 +2325,7 @@ impl HostHeap {
             if !copy_dsts.is_empty()
                 && let (Some(h), Some(st)) = (host, staging)
             {
-                let count = copy_dsts.len() as u32;
-                // SAFETY: `copy_dsts` and `copy_srcs` have length `count`; each
-                // source handle lives in our CPU-only staging heap (already
-                // populated above) and each dest handle in our shader-visible
-                // heap; `None` range sizes specify 1 descriptor per range.
-                unsafe {
-                    h.device.CopyDescriptors(
-                        count,
-                        copy_dsts.as_ptr(),
-                        None,
-                        count,
-                        copy_srcs.as_ptr(),
-                        None,
-                        st.kind,
-                    );
-                }
+                h.copy_descriptors(st.kind, &copy_dsts, &copy_srcs);
             }
 
             sync_stat(S::CopyUs, copying.elapsed().as_micros() as u64);

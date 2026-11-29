@@ -5,6 +5,7 @@
 //! overlap them with per-submission fences once more than clears run.
 
 mod calls;
+mod descriptors;
 mod flight;
 #[cfg(test)]
 mod present_probe;

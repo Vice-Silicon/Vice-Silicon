@@ -20,6 +20,7 @@ The step 0 probe for that work, which needs no game files, is in issue #221.
 | `HostRenderTargets` | Output-merger render/depth target binding and render-target, depth-stencil, and unordered-access view clears | Done |
 | `HostExecution` | Descriptor heap binding, indirect command execution (`execute_indirect`), and MSAA subresource resolves (`resolve_subresource`) | Done |
 | `HostGraphicsBindings` | Graphics root signatures, constants, CBVs/SRVs/UAVs, and graphics/compute descriptor tables | Done |
+| `HostDescriptors` | Descriptor heap allocation, descriptor increments, batched/simple descriptor copies, null samplers, and raw buffer views | Partial (heap management, copies, and raw/null views in `descriptor/host.rs`; typed views next) |
 | `HostPresent` | Presenting rendered frames and optional composited overlays (`present`) | Partial (DXGI swap chain / compositor path behind trait; GPU texture detiling next) |
 | `HostBackend` / `BackendKind` | Host selection switch via `VICTORY_HOST` (`d3d12` default; `metal` planned) | Partial (selection & fallback switch wired; Metal implementation next) |
 

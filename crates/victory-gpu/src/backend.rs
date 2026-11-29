@@ -35,8 +35,10 @@
 //!   and MSAA subresource resolves.
 //! - [`HostGraphicsBindings`]: graphics root arguments (signatures, 32-bit
 //!   constants, root CBVs/SRVs/UAVs) and graphics/compute descriptor tables.
+//! - [`HostDescriptors`]: descriptor heap creation, descriptor copies, and
+//!   sampler / raw-buffer view creation (`docs/backend.md`, step 3).
 //!
-//! Not yet: descriptor heaps and views, graphics pipelines and archives, and GPU
+//! Not yet: typed/textured views, graphics pipelines and archives, and GPU
 //! texture detiling.
 //! `docs/backend.md` lists the order they are meant to follow in.
 
@@ -786,6 +788,74 @@ pub(crate) trait HostGraphicsBindings {
 
     /// Binds a descriptor table base handle on the compute pipeline.
     fn set_compute_descriptor_table(&self, slot: u32, base: &Self::GpuView);
+}
+
+/// Which kind of host descriptor heap is created or copied (`docs/backend.md`,
+/// step 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DescriptorHeapKind {
+    /// CBV, SRV, and UAV descriptors.
+    Resource,
+    /// Sampler descriptors.
+    Sampler,
+}
+
+/// Host descriptor heaps, descriptor copies, and raw/null descriptor writes
+/// (`docs/backend.md`, step 3).
+#[allow(dead_code)]
+pub(crate) trait HostDescriptors: Send + Sync {
+    /// A host buffer (`ID3D12Resource` under D3D12).
+    type Buffer;
+    /// A host descriptor heap (`ID3D12DescriptorHeap` under D3D12).
+    type DescriptorHeap;
+    /// A CPU-addressable descriptor handle (`D3D12_CPU_DESCRIPTOR_HANDLE` under D3D12).
+    type CpuDescriptor: Copy;
+    /// Why the host could not create a descriptor heap.
+    type DescriptorError;
+
+    /// Allocates a descriptor heap holding `count` slots of `kind`.
+    fn create_descriptor_heap(
+        &self,
+        kind: DescriptorHeapKind,
+        count: u32,
+        shader_visible: bool,
+    ) -> Result<Self::DescriptorHeap, Self::DescriptorError>;
+
+    /// Stride in bytes between consecutive descriptor slots of `kind`.
+    fn descriptor_increment(&self, kind: DescriptorHeapKind) -> u32;
+
+    /// Copies individual single-slot descriptors from `srcs` into `dsts`.
+    fn copy_descriptors(
+        &self,
+        kind: DescriptorHeapKind,
+        dsts: &[Self::CpuDescriptor],
+        srcs: &[Self::CpuDescriptor],
+    );
+
+    /// Copies `count` contiguous descriptor slots starting at `src_start` into
+    /// `dst_start`.
+    fn copy_descriptors_simple(
+        &self,
+        kind: DescriptorHeapKind,
+        count: u32,
+        dst_start: Self::CpuDescriptor,
+        src_start: Self::CpuDescriptor,
+    );
+
+    /// Writes a default point sampler at `at`.
+    fn create_null_sampler(&self, at: Self::CpuDescriptor);
+
+    /// Writes a raw (`R32_TYPELESS`) buffer SRV or UAV spanning `dwords` words
+    /// starting at `first_dword` (or a null raw buffer view when `buffer` is
+    /// `None`) at `at`.
+    fn create_raw_buffer_view(
+        &self,
+        buffer: Option<&Self::Buffer>,
+        first_dword: u64,
+        dwords: u32,
+        uav: bool,
+        at: Self::CpuDescriptor,
+    );
 }
 
 #[cfg(test)]
@@ -1762,5 +1832,150 @@ mod backend_switch_tests {
 
         assert_eq!(DummyHost(BackendKind::D3D12).name(), "d3d12");
         assert_eq!(DummyHost(BackendKind::Metal).name(), "metal");
+    }
+}
+
+#[cfg(test)]
+mod descriptor_tests {
+    use super::{DescriptorHeapKind, HostDescriptors};
+    use std::sync::Mutex;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Op {
+        CreateHeap(DescriptorHeapKind, u32, bool),
+        Increment(DescriptorHeapKind),
+        Copy(DescriptorHeapKind, Vec<usize>, Vec<usize>),
+        CopySimple(DescriptorHeapKind, u32, usize, usize),
+        NullSampler(usize),
+        RawView {
+            buffer: Option<u32>,
+            first_dword: u64,
+            dwords: u32,
+            uav: bool,
+            at: usize,
+        },
+    }
+
+    #[derive(Default)]
+    struct MockHost {
+        ops: Mutex<Vec<Op>>,
+    }
+
+    impl HostDescriptors for MockHost {
+        type Buffer = u32;
+        type DescriptorHeap = u32;
+        type CpuDescriptor = usize;
+        type DescriptorError = ();
+
+        fn create_descriptor_heap(
+            &self,
+            kind: DescriptorHeapKind,
+            count: u32,
+            shader_visible: bool,
+        ) -> Result<u32, ()> {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(Op::CreateHeap(kind, count, shader_visible));
+            Ok(count)
+        }
+
+        fn descriptor_increment(&self, kind: DescriptorHeapKind) -> u32 {
+            self.ops.lock().unwrap().push(Op::Increment(kind));
+            if kind == DescriptorHeapKind::Sampler {
+                16
+            } else {
+                32
+            }
+        }
+
+        fn copy_descriptors(&self, kind: DescriptorHeapKind, dsts: &[usize], srcs: &[usize]) {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(Op::Copy(kind, dsts.to_vec(), srcs.to_vec()));
+        }
+
+        fn copy_descriptors_simple(
+            &self,
+            kind: DescriptorHeapKind,
+            count: u32,
+            dst_start: usize,
+            src_start: usize,
+        ) {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(Op::CopySimple(kind, count, dst_start, src_start));
+        }
+
+        fn create_null_sampler(&self, at: usize) {
+            self.ops.lock().unwrap().push(Op::NullSampler(at));
+        }
+
+        fn create_raw_buffer_view(
+            &self,
+            buffer: Option<&u32>,
+            first_dword: u64,
+            dwords: u32,
+            uav: bool,
+            at: usize,
+        ) {
+            self.ops.lock().unwrap().push(Op::RawView {
+                buffer: buffer.copied(),
+                first_dword,
+                dwords,
+                uav,
+                at,
+            });
+        }
+    }
+
+    #[test]
+    fn host_descriptors_records_heaps_copies_and_views() {
+        let host = MockHost::default();
+        assert_eq!(
+            host.create_descriptor_heap(DescriptorHeapKind::Resource, 64, true),
+            Ok(64)
+        );
+        assert_eq!(host.descriptor_increment(DescriptorHeapKind::Resource), 32);
+        host.create_null_sampler(0x100);
+        host.create_raw_buffer_view(Some(&7), 16, 256, true, 0x200);
+        host.create_raw_buffer_view(None, 0, 1, false, 0x220);
+        host.copy_descriptors_simple(DescriptorHeapKind::Sampler, 8, 0x300, 0x100);
+        host.copy_descriptors(
+            DescriptorHeapKind::Resource,
+            &[0x400, 0x420],
+            &[0x200, 0x220],
+        );
+
+        assert_eq!(
+            &*host.ops.lock().unwrap(),
+            &[
+                Op::CreateHeap(DescriptorHeapKind::Resource, 64, true),
+                Op::Increment(DescriptorHeapKind::Resource),
+                Op::NullSampler(0x100),
+                Op::RawView {
+                    buffer: Some(7),
+                    first_dword: 16,
+                    dwords: 256,
+                    uav: true,
+                    at: 0x200,
+                },
+                Op::RawView {
+                    buffer: None,
+                    first_dword: 0,
+                    dwords: 1,
+                    uav: false,
+                    at: 0x220,
+                },
+                Op::CopySimple(DescriptorHeapKind::Sampler, 8, 0x300, 0x100),
+                Op::Copy(
+                    DescriptorHeapKind::Resource,
+                    vec![0x400, 0x420],
+                    vec![0x200, 0x220],
+                ),
+            ]
+        );
     }
 }
