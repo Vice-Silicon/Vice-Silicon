@@ -1729,6 +1729,7 @@ fn lowered_literal(words: &[u32]) -> Result<Lowered, crate::ShaderError> {
             bias_as_gradients: false,
             host_wave32: true,
             halves_rendezvous: false,
+            halves_first_meet: false,
             narrow_waves: false,
             uav_size_level0: false,
         },
