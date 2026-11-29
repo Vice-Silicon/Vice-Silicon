@@ -4618,6 +4618,7 @@ void main() { dst.Store4(0, asuint(src[0])); }
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
+        let _one = crate::memory::tests::gpu_test_lock();
         const MIB: u64 = 1 << 20;
         let (src, dst) = (buffer(4 * MIB), buffer(256));
         let (src_bytes, _) = crate::resource::buffer_bytes(src).unwrap();
@@ -7208,6 +7209,7 @@ void main() {
 
     #[test]
     fn shadow_refresh_preserves_gpu_writes_on_same_tracked_page() {
+        let _one = crate::memory::tests::gpu_test_lock();
         let len = crate::watch::PAGE;
         let p = crate::watch::tests::pool(1);
         run_shadow_preserve_gpu_write_repro(p, len);
@@ -7215,6 +7217,7 @@ void main() {
 
     #[test]
     fn shadow_refresh_preserves_gpu_writes_on_untracked_buffer() {
+        let _one = crate::memory::tests::gpu_test_lock();
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
         };
