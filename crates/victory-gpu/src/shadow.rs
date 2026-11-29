@@ -122,21 +122,113 @@ fn piece_hash(bytes: &[u8]) -> u64 {
 mod snapshot;
 use snapshot::Snapshot;
 
-fn merge_writeback(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
-    let mut changed = 0;
-    for ((title_byte, host_byte), old_byte) in title.iter_mut().zip(host).zip(old) {
-        let mask = 0u8.wrapping_sub(u8::from(*host_byte != *old_byte));
-        let delta = (*title_byte ^ *host_byte) & mask;
-        *title_byte ^= delta;
-        *host_byte = *title_byte;
-        changed |= delta;
+/// Merges GPU writes (`host` != `old`) into `title` and pulls non-GPU title
+/// updates into `host`, returning the tight `[first, last)` byte span where
+/// `title` changed (or `None` when `title` already had the merged bytes).
+fn merge_writeback_span(title: &mut [u8], host: &mut [u8], old: &[u8]) -> Option<(usize, usize)> {
+    let n = title.len().min(host.len()).min(old.len());
+    let mut first = usize::MAX;
+    let mut last = 0usize;
+    let mut off = 0usize;
+    while off + 8 <= n {
+        let h = u64::from_ne_bytes(host[off..off + 8].try_into().unwrap());
+        let o = u64::from_ne_bytes(old[off..off + 8].try_into().unwrap());
+        if h == o {
+            let t = u64::from_ne_bytes(title[off..off + 8].try_into().unwrap());
+            if h != t {
+                host[off..off + 8].copy_from_slice(&title[off..off + 8]);
+            }
+            off += 8;
+            continue;
+        }
+        for i in off..off + 8 {
+            if host[i] != old[i] {
+                if title[i] != host[i] {
+                    title[i] = host[i];
+                    first = first.min(i);
+                    last = i + 1;
+                }
+            } else {
+                host[i] = title[i];
+            }
+        }
+        off += 8;
     }
-    changed != 0
+    for i in off..n {
+        if host[i] != old[i] {
+            if title[i] != host[i] {
+                title[i] = host[i];
+                first = first.min(i);
+                last = i + 1;
+            }
+        } else {
+            host[i] = title[i];
+        }
+    }
+    (first < last).then_some((first, last))
+}
+
+#[cfg(test)]
+fn merge_writeback(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
+    merge_writeback_span(title, host, old).is_some()
+}
+
+/// Returns the tight `[first, last)` byte span where `a` and `b` differ,
+/// scanning 8 bytes at a time.
+fn diff_span(a: &[u8], b: &[u8]) -> Option<(usize, usize)> {
+    let n = a.len().min(b.len());
+    let mut off = 0usize;
+    while off + 8 <= n && a[off..off + 8] == b[off..off + 8] {
+        off += 8;
+    }
+    while off < n && a[off] == b[off] {
+        off += 1;
+    }
+    if off == n {
+        return None;
+    }
+    let first = off;
+    let mut end = n;
+    while end >= first + 8 && a[end - 8..end] == b[end - 8..end] {
+        end -= 8;
+    }
+    while end > first && a[end - 1] == b[end - 1] {
+        end -= 1;
+    }
+    Some((first, end))
+}
+
+/// Copies coalesced changed spans `[span_from, span_to)` from `data` back into
+/// title memory, holding one `watch::writing` guard per contiguous 64 KiB page run.
+///
+/// # Safety
+/// Every `(span_from, span_to)` must lie within `[start, start + shadow_len)`,
+/// and `data` must point to the live mapped host shadow starting at `start`.
+unsafe fn flush_writeback_spans(start: usize, data: *const u8, writes: &[(usize, usize)]) {
+    let mut idx = 0;
+    while idx < writes.len() {
+        let run_first_page = writes[idx].0 / PAGE;
+        let mut run_last_page = writes[idx].1.div_ceil(PAGE);
+        let mut end_idx = idx + 1;
+        while end_idx < writes.len() && writes[end_idx].0 / PAGE <= run_last_page {
+            run_last_page = run_last_page.max(writes[end_idx].1.div_ceil(PAGE));
+            end_idx += 1;
+        }
+        let guard_from = run_first_page * PAGE;
+        let guard_len = (run_last_page - run_first_page) * PAGE;
+        let _writing = crate::watch::writing(guard_from, guard_len);
+        for &(span_from, span_to) in &writes[idx..end_idx] {
+            // SAFETY: caller guarantees `[span_from, span_to)` is inside the shadow.
+            let src = unsafe { data.add(span_from - start) };
+            crate::host::write_mapped(span_from as *mut u8, src, span_to - span_from);
+        }
+        idx = end_idx;
+    }
 }
 
 #[test]
 fn writeback_merge_matches_bytewise_oracle() {
-    for len in [0, 1, 63, 64, 65, 193, 65_536] {
+    for len in [0, 1, 7, 8, 9, 63, 64, 65, 193, 65_536] {
         let old = vec![0x11; len];
         for stride in [1, 5, 67, len + 1] {
             let mut title = old.clone();
@@ -153,8 +245,13 @@ fn writeback_merge_matches_bytewise_oracle() {
                 .zip(&title)
                 .map(|((&gpu, &previous), &cpu)| if gpu == previous { cpu } else { gpu })
                 .collect();
-            let changed = expected != title;
-            assert_eq!(merge_writeback(&mut title, &mut host, &old), changed);
+            let first_diff = expected.iter().zip(&title).position(|(a, b)| a != b);
+            let last_diff = expected.iter().zip(&title).rposition(|(a, b)| a != b).map(|i| i + 1);
+            let expected_span = first_diff.zip(last_diff);
+            assert_eq!(diff_span(&expected, &title), expected_span);
+            let got_span = merge_writeback_span(&mut title, &mut host, &old);
+            assert_eq!(got_span, expected_span);
+            assert!(!merge_writeback(&mut title, &mut host, &old));
             assert_eq!(title, expected);
             assert_eq!(host, expected);
         }
@@ -857,6 +954,7 @@ impl Shadow {
             const PIECE: usize = 64 << 10;
             let mut title = vec![0u8; PIECE];
             let mut scratch = Vec::new();
+            let mut writes: crate::watch::Runs = Vec::new();
             let mut synced = Vec::new();
             let mut at = from;
             while at < to {
@@ -879,9 +977,12 @@ impl Shadow {
                 {
                     // Title memory with the GPU's bytes put in; the copy
                     // takes the title's bytes in turn.
-                    if merge_writeback(title, host, old) {
-                        let _writing = crate::watch::writing(start + at, n);
-                        crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
+                    if let Some((lo, hi)) = merge_writeback_span(title, host, old) {
+                        let (span_from, span_to) = (start + at + lo, start + at + hi);
+                        match writes.last_mut() {
+                            Some((_, end)) if *end == span_from => *end = span_to,
+                            _ => writes.push((span_from, span_to)),
+                        }
                         written += n;
                     }
                     self.sync_sums_from_host(start + at, start + at + n);
@@ -895,6 +996,10 @@ impl Shadow {
                     self.refresh_widened(start + at, start + at + n);
                 }
                 at += n;
+            }
+            if !writes.is_empty() {
+                // SAFETY: every span lies inside `[start, start + len)`.
+                unsafe { flush_writeback_spans(start, self.data, &writes) };
             }
             // Pages made equal to title memory are current in the copy, so
             // our own write is not taken for the title's; others keep what
@@ -976,6 +1081,7 @@ impl Shadow {
         let mut writes: crate::watch::Runs = Vec::new();
         let mut taken = Vec::new();
         let mut title = Vec::new();
+        let mut written = 0usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
         for &page in pages {
             let (from, to) = (page.max(start), (page + PAGE).min(end));
@@ -997,20 +1103,23 @@ impl Shadow {
             if !crate::host::read_into(from as *const u8, &mut title) {
                 continue;
             }
-            let differs = match &saved {
+            let changed_span = match &saved {
                 // The title's bytes are the copy's from before: what differs
                 // is the shaders'.
-                None => *host != title[..],
+                None => diff_span(host, &title),
                 Some(before) => {
                     let before = &before[from - page..to - page];
-                    merge_writeback(&mut title, host, before)
+                    merge_writeback_span(&mut title, host, before)
                 }
             };
-            if differs {
+            if let Some((lo, hi)) = changed_span {
+                let (span_from, span_to) = (from + lo, from + hi);
                 match writes.last_mut() {
-                    Some((_, end)) if *end == from => *end = to,
-                    _ => writes.push((from, to)),
+                    Some((_, end)) if *end == span_from => *end = span_to,
+                    _ => writes.push((span_from, span_to)),
                 }
+                self.sync_sums_from_host(from, to);
+                written += n;
             } else if saved.is_some() {
                 self.sync_sums_from_host(from, to);
             }
@@ -1027,16 +1136,9 @@ impl Shadow {
             }
         }
         drop(before);
-        let mut written = 0;
-        for (from, to) in writes {
-            let len = to - from;
-            let _writing = crate::watch::writing(from, len);
-            // SAFETY: this run is inside the shadow. The GPU is done and
-            // widened_source keeps the merged bytes stable until the write.
-            let src = unsafe { self.data.add(from - start) };
-            crate::host::write_mapped(from as *mut u8, src, len);
-            self.sync_sums_from_host(from, to);
-            written += len;
+        if !writes.is_empty() {
+            // SAFETY: every span lies inside `[start, end)`.
+            unsafe { flush_writeback_spans(start, self.data, &writes) };
         }
         if !taken.is_empty() {
             t.taken(&taken);
@@ -3917,6 +4019,37 @@ pub(crate) mod tests {
         assert_eq!([title(p + 20), title(p + 21), title(p + 22), title(p + PAGE + 5)], [1, 2, 3, 9]);
         assert_eq!(bytes(&copy), 0, "the snapshot goes with the last range");
         unregister(p, p as u64);
+    }
+
+    #[test]
+    fn copy_back_batches_multi_page_writes_and_preserves_untouched_bytes() {
+        let p = crate::watch::tests::pool(4);
+        let len = 4 * PAGE;
+        register(p, p as u64, len as u64);
+        let Some(copy) = find(p as u64, len as u64) else {
+            unregister(p, p as u64);
+            crate::watch::tests::free(p);
+            return;
+        };
+        copy.update(p, len);
+        copy.writing(p, len, false);
+        for page in 0..4 {
+            copy.write_host((p + page * PAGE + 128) as u64, &[0xA0 + page as u8, 0xB0]);
+            // SAFETY: distinct offset inside our pool page.
+            unsafe { ((p + page * PAGE + 4096) as *mut u8).write_volatile(0x50 + page as u8) };
+        }
+        assert_eq!(copy.copy_back(p, len), len);
+        for page in 0..4 {
+            // SAFETY: inside our pool page.
+            unsafe {
+                assert_eq!(((p + page * PAGE + 128) as *const u8).read_volatile(), 0xA0 + page as u8);
+                assert_eq!(((p + page * PAGE + 129) as *const u8).read_volatile(), 0xB0);
+                assert_eq!(((p + page * PAGE + 4096) as *const u8).read_volatile(), 0x50 + page as u8);
+            }
+        }
+        unregister(p, p as u64);
+        drop(copy);
+        crate::watch::tests::free(p);
     }
 
     /// Publishing a widened view cannot miss a source update that runs while
