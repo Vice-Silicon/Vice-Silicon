@@ -747,6 +747,7 @@ pub(crate) fn log_frame(frames: f64) {
     let ahead_wait = AHEAD_WAIT_US
         .each_ref()
         .map(|a| a.swap(0, Ordering::Relaxed));
+    crate::back_split::log(frames);
     if flights == 0 {
         return;
     }
@@ -1554,6 +1555,8 @@ impl Host {
             crate::fence::let_go(fence as This);
         }
         state.landing = false;
+        drop(state);
+        crate::back_split::landing_done(gpu_done);
     }
 }
 
