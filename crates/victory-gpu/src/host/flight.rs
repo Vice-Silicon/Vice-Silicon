@@ -1263,6 +1263,7 @@ impl Host {
         add_step(Step::Preparing, launched - landed);
         add_step(Step::Launching, sent - launched);
         FLIGHTS.fetch_add(1, Ordering::Relaxed);
+        crate::watch::causes::flight();
 
         let quiet = prep.uploads.is_none() && segments.iter().all(|s| s.quiet_at_landing());
         let writes = (!quiet && prep_ranges_enabled())

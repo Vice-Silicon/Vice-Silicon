@@ -1290,6 +1290,7 @@ pub(crate) fn read_back(list: &crate::host::HostList, dst: &CopyLocation, at: [u
     list.defer_footprint_readback(move || {
         for &(at, n) in &rows {
             let (at, n) = (at as usize, n as usize);
+            let _own = crate::watch::own_write(crate::watch::Own::ReadBack);
             let _writing = crate::watch::writing(title + at, n);
             crate::host::write_mapped((title + at) as *mut u8, (data + at) as *const u8, n);
         }

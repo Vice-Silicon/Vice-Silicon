@@ -7100,6 +7100,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         return;
     }
     // The kernel writes the destination: it must not be guarded meanwhile.
+    let _own = crate::watch::own_write_untold(crate::watch::Own::CopyMapped);
     let _writing = title_dst.then(|| crate::watch::writing(dst as usize, len));
     #[cfg(feature = "diagnostics")]
     let moved = std::time::Instant::now();
@@ -7182,6 +7183,7 @@ pub(crate) fn copy_mapped_fallbacks() -> u64 {
 /// Moves bytes between overlapping title ranges when both are committed.
 fn move_mapped(dst: *mut u8, src: *const u8, len: usize) {
     if crate::texture::committed(src, len) && crate::texture::committed(dst, len) {
+        let _own = crate::watch::own_write_untold(crate::watch::Own::CopyMapped);
         let _writing = crate::watch::writing(dst as usize, len);
         // SAFETY: both ranges name committed title memory. The copy
         // preserves the source bytes when the ranges overlap.
@@ -8518,6 +8520,9 @@ impl Meter {
                  compute/frame",
                 making = crate::pipeline::making()
             );
+            if let Some(line) = crate::watch::causes::report(report_frames) {
+                tracing::info!("{line}");
+            }
             tracing::info!(
                 "title commands per frame: {}",
                 crate::draw::kinds_line(report_frames)
