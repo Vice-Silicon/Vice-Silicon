@@ -648,9 +648,11 @@ fn note_sync(at: &'static std::panic::Location<'static>, waited: std::time::Dura
 }
 
 /// The frame report's line of what drained the queued work, per frame over
-/// `frames`: nothing unless something did.
+/// `frames`: nothing unless something did; before it, that of the presents
+/// queued instead ([`log_queued_presents`]).
 #[cfg(windows)]
 pub(crate) fn log_drains(frames: f64) {
+    log_queued_presents(frames);
     let [present, at_once, queued] = DRAINS.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
     let mut syncs = std::mem::take(&mut *SYNCS.lock().unwrap_or_else(|e| e.into_inner()));
     if present + at_once + queued == 0 && syncs.is_empty() {
@@ -1048,11 +1050,17 @@ fn account() -> std::sync::MutexGuard<'static, Account> {
 /// The frame line of held work: what waited, how long and what released it,
 /// and what is still held at the present, with the waits that do not hold.
 #[cfg(windows)]
-fn account_frame(frame: u64) {
+fn account_frame(frame: u64, drained: bool) {
     let (cuts, early) = crate::list::take_cuts();
     let (fence_waits, fence_waited) = crate::fence::take_waited();
     let a = std::mem::take(&mut *account());
-    let blocked = held().blocked(&read_value);
+    // A present queued behind its frame's work runs while the title queues
+    // the next frame's: what is held then was not held at the present.
+    let blocked = if drained {
+        held().blocked(&read_value)
+    } else {
+        Vec::new()
+    };
     if a.released.is_empty() && blocked.is_empty() && a.forced == 0 && a.unknown == 0 && a.mappings == 0 {
         return;
     }
@@ -1400,13 +1408,161 @@ fn pick_plane(want: Option<usize>, areas: &[u64]) -> usize {
     areas.iter().position(|&a| a > 0).unwrap_or(0)
 }
 
+/// Whether PresentX queues the present behind its frame's work for the
+/// submit worker instead of waiting for all queued work
+/// (`VICTORY_PRESENT_QUEUED=1`, with `VICTORY_ASYNC_SUBMIT=1`).
+#[cfg(windows)]
+fn present_queued() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = crate::switch::on("VICTORY_PRESENT_QUEUED");
+        let on = asked && crate::host::async_submit_enabled();
+        if on {
+            tracing::info!(
+                "presents queued behind their frame's work (VICTORY_PRESENT_QUEUED=1): PresentX returns at once and \
+                 victory-submit shows the frame once the work before it ran"
+            );
+        } else if asked {
+            tracing::warn!("VICTORY_PRESENT_QUEUED=1 needs VICTORY_ASYNC_SUBMIT=1: presents wait for the queued work");
+        }
+        on
+    })
+}
+
+/// Presents queued for the submit worker ([`queue_present_with`]): how many
+/// were queued and how many of them shown, and the condition the title's
+/// thread waits on for one to be shown.
+#[cfg(windows)]
+static PRESENTS: (std::sync::Mutex<[u64; 2]>, std::sync::Condvar) =
+    (std::sync::Mutex::new([0, 0]), std::sync::Condvar::new());
+
+/// Since the last frame report: presents queued, microseconds the title's
+/// thread waited for the one before to be shown, times it went on with that
+/// one still held behind waits, and microseconds from PresentX to shown.
+#[cfg(windows)]
+static QUEUED_PRESENTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Queues `show` on `queue` behind the work the queue holds: the submit
+/// worker runs it once everything before it on the queue went to the host
+/// GPU and landed ([`Item::Action`]), as PresentX is a queue operation on the
+/// console, and the title's thread goes on with its next frame meanwhile.
+/// First it waits for the presents queued before to be shown, so the title
+/// is at most a frame ahead of what is on the screen ([`wait_for_shown`]).
+#[cfg(windows)]
+fn queue_present_with(queue: This, show: impl FnOnce() + Send + 'static) {
+    let before = PRESENTS.0.lock().unwrap_or_else(|e| e.into_inner())[0];
+    wait_for_shown(before);
+    PRESENTS.0.lock().unwrap_or_else(|e| e.into_inner())[0] += 1;
+    QUEUED_PRESENTS[0].fetch_add(1, Ordering::Relaxed);
+    let queued_at = std::time::Instant::now();
+    held_for(Why::Present).push(
+        queue as usize,
+        Item::Action(Box::new(move || {
+            show();
+            QUEUED_PRESENTS[3].fetch_add(queued_at.elapsed().as_micros() as u64, Ordering::Relaxed);
+            PRESENTS.0.lock().unwrap_or_else(|e| e.into_inner())[1] += 1;
+            PRESENTS.1.notify_all();
+        })),
+    );
+    ensure_submit_worker();
+    wake_submit();
+}
+
+/// Waits until `count` queued presents have been shown, counting the time as
+/// the presents' wait for the queues ([`BLOCKED_US`]). A present can be held
+/// behind work that waits for something not done yet, such as a value the
+/// title writes after this returns: once the submit worker has been idle for
+/// a few of its timer's ticks, with nothing on the host GPU and the present
+/// still queued, the title goes on, as PresentX did when its queue held such
+/// work, and the present is shown when that work runs.
+#[cfg(windows)]
+fn wait_for_shown(count: u64) {
+    const TICK: std::time::Duration = std::time::Duration::from_millis(2);
+    const IDLE_TICKS: u32 = 3;
+    let started = std::time::Instant::now();
+    let mut idle = 0;
+    let shown = loop {
+        {
+            let presents = PRESENTS.0.lock().unwrap_or_else(|e| e.into_inner());
+            if presents[1] >= count {
+                break true;
+            }
+            let (presents, _) = PRESENTS
+                .1
+                .wait_timeout(presents, TICK)
+                .unwrap_or_else(|e| e.into_inner());
+            if presents[1] >= count {
+                break true;
+            }
+        }
+        idle = if submit_worker_idle() { idle + 1 } else { 0 };
+        if idle >= IDLE_TICKS {
+            break false;
+        }
+    };
+    let waited = started.elapsed().as_micros() as u64;
+    BLOCKED_US[Why::Present as usize][0].fetch_add(waited, Ordering::Relaxed);
+    QUEUED_PRESENTS[1].fetch_add(waited, Ordering::Relaxed);
+    if !shown {
+        QUEUED_PRESENTS[2].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether nothing runs queued work now: no thread pumps it, the submit
+/// worker is not woken, and no host submission is in the air.
+#[cfg(windows)]
+fn submit_worker_idle() -> bool {
+    let _drain = match SUBMIT_DRAIN.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    !*SUBMIT_WORK.0.lock().unwrap_or_else(|e| e.into_inner())
+        && !crate::host::host().is_some_and(crate::host::Host::has_in_flight)
+}
+
+/// The frame report's line for [`QUEUED_PRESENTS`]: nothing unless presents
+/// were queued.
+#[cfg(windows)]
+fn log_queued_presents(frames: f64) {
+    let [queued, waited, went_on, latency] = QUEUED_PRESENTS
+        .each_ref()
+        .map(|a| a.swap(0, Ordering::Relaxed));
+    if queued == 0 {
+        return;
+    }
+    tracing::info!(
+        "presents queued behind their frame's work per frame: {:.1}; ms per frame the title's thread waited for the \
+         one before to be shown {:.1}, times it went on with that one held behind waits {went_on}; ms from PresentX \
+         to shown {:.1}",
+        queued as f64 / frames,
+        waited as f64 / 1e3 / frames,
+        latency as f64 / 1e3 / queued as f64,
+    );
+}
+
+/// [`queue_present_with`] for tests: queues `show` on `queue`.
+#[cfg(all(windows, test))]
+pub(crate) fn queue_present_for_test(queue: This, show: impl FnOnce() + Send + 'static) {
+    queue_present_with(queue, show);
+}
+
+/// [`wait_for_shown`] for tests: waits for the presents queued so far, and
+/// says whether they were shown (else the worker went idle with one held).
+#[cfg(all(windows, test))]
+pub(crate) fn wait_for_presents_for_test() -> bool {
+    let count = PRESENTS.0.lock().unwrap_or_else(|e| e.into_inner())[0];
+    wait_for_shown(count);
+    PRESENTS.0.lock().unwrap_or_else(|e| e.into_inner())[1] >= count
+}
+
 /// Shows the first resource of one plane in our window (the first plane
 /// unless `VICTORY_PRESENT_PLANE` picks another).
 ///
 /// shortcut: one plane, no scaling or placement, the source expected in
 /// the common state.
 extern "system" fn present(
-    _: This,
+    this: This,
     planes: u32,
     plane_parameters: *const Plane,
     _parameters: *const u8,
@@ -1414,6 +1570,34 @@ extern "system" fn present(
     // The title's own time starts when this returns (`TitleGap`).
     #[cfg(windows)]
     let _returning = PresentReturning;
+    #[cfg(feature = "diagnostics")]
+    crate::frame::presented();
+    // With `VICTORY_PRESENT_QUEUED=1`, after the first frame (whose present
+    // makes the swap chain on the title's thread): the planes are read now,
+    // as the title may reuse their description once this returns, and their
+    // resources held until shown, as it may release them.
+    #[cfg(windows)]
+    if present_queued() && FRAMES.load(Ordering::Relaxed) > 0 && crate::host::host().is_some() {
+        let found = plane_resources(planes, plane_parameters);
+        for &r in found.iter().flatten() {
+            object::add_ref(r);
+        }
+        let found: Vec<Vec<usize>> = found
+            .iter()
+            .map(|p| p.iter().map(|&r| r as usize).collect())
+            .collect();
+        queue_present_with(this, move || {
+            let found: Vec<Vec<This>> = found
+                .iter()
+                .map(|p| p.iter().map(|&r| r as This).collect())
+                .collect();
+            show(planes, &found, false);
+            for &r in found.iter().flatten() {
+                object::release_ref(r);
+            }
+        });
+        return S_OK;
+    }
     // What may run before the frame is shown does.
     // shortcut: PresentX does not wait behind work the queue still holds (it
     // shows the frame as far as it ran); the frame line names such work.
@@ -1426,13 +1610,31 @@ extern "system" fn present(
     }
     #[cfg(not(windows))]
     pump_held(Why::Present);
+    #[cfg(windows)]
+    let found = plane_resources(planes, plane_parameters);
+    #[cfg(not(windows))]
+    let found: Vec<Vec<This>> = {
+        let _ = (this, plane_parameters);
+        Vec::new()
+    };
+    show(planes, &found, true);
+    S_OK
+}
+
+/// PresentX's work once the frame's work before it ran: counts the frame,
+/// and shows the first resource of the shown plane of `found` (each plane's
+/// resources, of the `planes` the title passed). Run on the title's thread
+/// once it `drained` the queued work, or else on the submit worker in its
+/// queue's order (`VICTORY_PRESENT_QUEUED=1`), where what queues hold then
+/// says nothing of the present and is not reported.
+fn show(planes: u32, found: &[Vec<This>], drained: bool) {
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(windows)]
-    account_frame(frame);
+    account_frame(frame, drained);
+    #[cfg(not(windows))]
+    let _ = (planes, found, drained);
     #[cfg(windows)]
     crate::shadow::trim_pool();
-    #[cfg(feature = "diagnostics")]
-    crate::frame::presented();
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
@@ -1483,11 +1685,9 @@ extern "system" fn present(
     #[cfg(not(windows))]
     let black_frame = false;
     #[cfg(windows)]
-    let found = plane_resources(planes, plane_parameters);
+    let shown = shown_plane(found);
     #[cfg(windows)]
-    let shown = shown_plane(&found);
-    #[cfg(windows)]
-    log_planes(frame, planes, &found, shown);
+    log_planes(frame, planes, found, shown);
     #[cfg(windows)]
     if let Some(&resource) = found.get(shown).and_then(|p| p.first())
         && let Some(texture) = crate::resource::host_resource(resource)
@@ -1524,10 +1724,7 @@ extern "system" fn present(
     } else {
         crate::replay::record::present(frame, None, drawn);
     }
-    #[cfg(not(windows))]
-    let _ = (planes, plane_parameters);
     crate::bench::on_present(drawn, black_frame);
-    S_OK
 }
 /// Diagnostics: logs a presented frame that is black after one that was
 /// not, with what was presented and how many draws ran since.

@@ -1991,6 +1991,76 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert!(flights >= 1, "the flight was not counted");
     }
 
+    /// With `VICTORY_PRESENT_QUEUED=1` PresentX queues the present behind
+    /// the work its queue holds: the submit worker runs it once that work ran,
+    /// its bottom-of-pipe write included, and not on the title's thread. While
+    /// that work waits for a value nobody has written yet (the title may write
+    /// it after PresentX returns), the title's next present does not wait for
+    /// the one held: it goes on once the worker is idle.
+    #[test]
+    fn a_queued_present_runs_behind_its_queues_work_and_never_holds_the_title_behind_a_wait() {
+        let Some(_) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::new(true, true);
+        const GREATER_EQUAL: u32 = 7;
+        // Leaked: a failing run may leave the work and the present queued.
+        let flag: &'static std::sync::atomic::AtomicU64 =
+            Box::leak(Box::new(std::sync::atomic::AtomicU64::new(0)));
+        let word: &'static mut u64 = Box::leak(Box::new(0));
+        let word_at = std::ptr::from_mut(word) as usize;
+
+        let (q, _f) = make_queue_and_fence();
+        let (_alloc, list) = make_title_list();
+        crate::list::wait64(list, std::ptr::from_ref(flag) as u64, GREATER_EQUAL, 1, 0);
+        crate::list::host_list(list)
+            .expect("host list")
+            .defer_write(word_at as *mut u8, Written::Value(0x5eed), 8);
+        close_title_list(list);
+        queue_execute(q, &[list]);
+
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let s = seen.clone();
+        crate::queue::queue_present_for_test(q, move || {
+            // SAFETY: a leaked word, written by the work before the present.
+            let w = unsafe { (word_at as *const u64).read_volatile() };
+            *s.lock().unwrap() = Some((w, std::thread::current().id()));
+        });
+        // The title's next present waits for this one on another thread, so
+        // that a wait that never ends fails the test rather than hangs it.
+        let wait_for_presents = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(crate::queue::wait_for_presents_for_test()));
+            rx.recv_timeout(Duration::from_secs(20))
+                .expect("the title's thread was held behind a present that could not run")
+        };
+
+        assert!(
+            !wait_for_presents(),
+            "the present ran before the work it was queued behind"
+        );
+        assert!(
+            seen.lock().unwrap().is_none(),
+            "the present ran before the work it was queued behind"
+        );
+
+        flag.store(1, Ordering::Release);
+        let start = Instant::now();
+        while !wait_for_presents() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the present did not run once its queue's work could"
+            );
+        }
+        let (w, thread) = seen.lock().unwrap().expect("the present ran");
+        assert_eq!(w, 0x5eed, "the present ran before its queue's work landed");
+        assert_ne!(
+            thread,
+            std::thread::current().id(),
+            "the present ran on the title's thread"
+        );
+    }
+
     /// Under `VICTORY_ASYNC_SUBMIT=1` a queue that waits for another
     /// queue's fence completes only after that queue's work: whenever the
     /// title reads the waiting queue's fence as reached, the other fence and
