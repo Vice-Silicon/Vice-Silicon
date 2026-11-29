@@ -18,11 +18,6 @@ It is built on <a href="https://github.com/Marvisak/VIctory">VIctory</a>, which 
 If you want to see GTA VI on a Mac, please star the repo and read <a href="CONTRIBUTING.md">CONTRIBUTING.md</a>. Help is welcome at every level.
 </p>
 
-> [!WARNING]
-> **A note from the maintainer.** I am a student, and I run this project with Claude on a free Claude Pro plan from Anthropic. Reviewing pull requests, answering issues and fixing bugs today used up half of my weekly Claude limit in a single day. My limit resets on Saturday, 28 November, so until then I will be slower to review, reply and merge. Thank you for your patience, and please keep sending reports and pull requests in the meantime.
->
-> If you would like to help, a sponsored Claude Pro or Max subscription or some Anthropic API credits would let me keep up with the project at its current pace. I would be very grateful for either. Please reach out on email if you can help: pragyaangaur12@gmail.com
-
 > [!IMPORTANT]
 > **The game is not playable yet, on the Mac or anywhere else.** On testers' Macs the game starts, plays its intro and audio, loads into the world and, since 27 November, gives the player control in the prologue cell on several Macs, from a 16 GB M1 Pro to an M5 Max (#50, #513, #632). It is still far too slow and wrong-looking to play. On current main a world frame takes about 0.2 to 1 s on most Macs, and the best tester numbers are about 6 fps on a 24 GB M5 Pro and an M1 Max with the memory switch set (#664, #662). Lighting is still partly missing, some surfaces flash white and some geometry is missing, mostly because a few dozen of the game's compute shaders still do not translate for Apple's 32-lane waves (#413, #553). Macs with 32 GB or less should start with `VICTORY_SET=16gb` (#454, #662). This project makes the whole VIctory platform run on a Mac, so the Mac moves forward as VIctory does. No game files are included here or ever will be. You need your own copy of the game.
 
