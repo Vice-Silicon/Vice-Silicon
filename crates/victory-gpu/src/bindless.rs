@@ -1170,14 +1170,31 @@ fn left_kind(view: &View) -> (usize, u64, u64) {
 /// brought up to date, those whose title memory changed copied into their
 /// host textures by a list of ours, which the submission runs first (and
 /// leaves them readable by shaders): each at most once.
+#[cfg(test)]
 pub(crate) fn uploads(
     heaps: &[Arc<Viewed>],
     textures: &[(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)],
 ) -> Option<Uploads> {
-    static LIST: Mutex<Holder> = Mutex::new(Holder(None, false));
+    uploads_for_slot(0, heaps, textures)
+}
+
+/// [`uploads`] using upload slot `slot & 1` so `VICTORY_PREP_AHEAD=ranges`
+/// keeps Flight N+1's upload command list and staging buffers isolated from
+/// Flight N while Flight N is still executing on the GPU.
+pub(crate) fn uploads_for_slot(
+    slot: usize,
+    heaps: &[Arc<Viewed>],
+    textures: &[(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)],
+) -> Option<Uploads> {
+    static LIST: [Mutex<Holder>; 2] = [
+        Mutex::new(Holder(None, false)),
+        Mutex::new(Holder(None, false)),
+    ];
+    let slot = slot & 1;
+    let pool = &LIST[slot];
     let list = {
-        let mut guard = LIST.lock().unwrap_or_else(|e| e.into_inner());
-        crate::texture::recycle();
+        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        crate::texture::recycle_slot(slot);
         // Nothing to bring up, and the list holds nothing of the last
         // submission to let go of: it stays as it is.
         if heaps.is_empty() && textures.is_empty() && !guard.1 && !crate::heap_worker::has_ready() {
@@ -1202,7 +1219,7 @@ pub(crate) fn uploads(
     let mut uploads = Uploads {
         list: Some(list),
         dirty: true,
-        pool: &LIST,
+        pool,
         worker: Mutex::new(None),
     };
     let list = uploads.list();
