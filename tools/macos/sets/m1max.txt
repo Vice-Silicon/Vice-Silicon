@@ -24,3 +24,8 @@ VICTORY_STEP_OVER=pool
 # Main leaves the ray-tracing structures unbuilt unless VICTORY_BVH_BUILDER=1;
 # on this Mac running them cost about 100 ms a frame (820 against 716 ms).
 VICTORY_AMBIENT=1
+# Quick heap sync (#689). On a 32 GB M1 Max in the prison cell, 4 runs each:
+# 459-475 ms a frame against 487-514, preparing 124-127 against 143-148 ms.
+VICTORY_QUICK_SYNC=1
+VICTORY_DISJOINT_SPANS=1
+VICTORY_CENSUS_FAST=1
