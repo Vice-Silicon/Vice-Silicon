@@ -144,6 +144,8 @@ secondary display, it leaves the game window hidden. With more than one extra di
 `VICTORY_WINDOW_MAX=WIDTHxHEIGHT`
 can further limit the window size without changing the render target.
 
+For fullscreen on an external display, see [how to update or select the patched Wine build](docs/macos.md#fullscreen-on-external-displays).
+
 ## Running the tests
 
 These commands are useful for anyone who works on the code. The first runs the tests natively on the Mac, and the second runs them as Windows programs on Wine with D3DMetal, which includes the GPU tests.

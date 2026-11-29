@@ -124,9 +124,31 @@ Run `./setup.sh` from the top of the repository. It checks the Mac, installs the
 
 On an M5 Pro with 20,000 live views, the `wine_views` benchmark from #159 took 105 to 124 µs per remap pair on CrossOver's server and 30 to 32 µs on the patched one (six rounds each). The whole Wine suite passed with the patched server: 843 passed, 0 failed, 9 ignored. #155 has the numbers from the game itself.
 
-The other, `ntdll-skip-host-mappings.patch`, is for thread creation. To find room for a new thread's stack, Wine's `try_map_free_area` tries an address and, if something is mapped there already, moves on by one 64 KiB granule. Memory that the host maps outside Wine, such as Metal's, looks free to Wine, so the search stepped through gigabytes of it one granule at a time, with `virtual_mutex` held. Every page fault, `VirtualQuery`, `VirtualProtect` and `GetWriteWatch` of the other threads waits for that lock. On an M3 Max with the Series S profile (`--console series-s`), each thread the title made took about 2.5 s, and the intro ran at 0.1 fps with frames of 7.6 s (#50, runs 65 to 68). Stack dumps showed one thread in `NtCreateThreadEx` → `virtual_alloc_thread_stack` → `map_view` → `try_map_free_area` → `mach_vm_map` in all twelve dumps, and the others waiting for `virtual_mutex`. With the patch, a failed address asks `mach_vm_region` for the mapping in the way and moves past it. Every address it skips overlaps that mapping, so no free area is missed. The same intro then ran at 20 to 30 fps, and the longest wait for the lock fell from 2.5 to 7 s to 27 ms (run 69). World frames with the Series X profile were unchanged (run 70): the title does not make threads there at that rate.
+Another, `ntdll-skip-host-mappings.patch`, is for thread creation. To find room for a new thread's stack, Wine's `try_map_free_area` tries an address and, if something is mapped there already, moves on by one 64 KiB granule. Memory that the host maps outside Wine, such as Metal's, looks free to Wine, so the search stepped through gigabytes of it one granule at a time, with `virtual_mutex` held. Every page fault, `VirtualQuery`, `VirtualProtect` and `GetWriteWatch` of the other threads waits for that lock. On an M3 Max with the Series S profile (`--console series-s`), each thread the title made took about 2.5 s, and the intro ran at 0.1 fps with frames of 7.6 s (#50, runs 65 to 68). Stack dumps showed one thread in `NtCreateThreadEx` → `virtual_alloc_thread_stack` → `map_view` → `try_map_free_area` → `mach_vm_map` in all twelve dumps, and the others waiting for `virtual_mutex`. With the patch, a failed address asks `mach_vm_region` for the mapping in the way and moves past it. Every address it skips overlaps that mapping, so no free area is missed. The same intro then ran at 20 to 30 fps, and the longest wait for the lock fell from 2.5 to 7 s to 27 ms (run 69). World frames with the Series X profile were unchanged (run 70): the title does not make threads there at that rate.
 
 `./setup.sh` compares the selected CrossOver release and patch stamp with `target/wine-cx/.victory-patches`. A release change or an old stamp without a release triggers a full install and reapplies D3DMetal. Within the same release, changes limited to `server/` and `dlls/ntdll/unix/` rebuild just the server, `ntdll.so` and `winebus.so`, preserving the existing D3DMetal overlay. Patches outside those paths trigger a full install.
+
+### Fullscreen on external displays
+
+The [fullscreen mask patch](../tools/macos/patches/winemac-fullscreen-mask-origin.patch)
+keeps Wine's black bars aligned with the window on displays offset from the
+primary display. After updating this checkout, run `./setup.sh` to rebuild
+Wine with the patch. The normal `tools/macos/victory.sh` launch uses that
+build at `target/wine-cx/bin/wine`.
+
+To use a separate Wine build that already includes the patch and D3DMetal,
+set `WINE` to its executable. This example runs from the repository root
+and uses a test build in `target/wine-cx-fullscreen`.
+
+```sh
+WINE="$PWD/target/wine-cx-fullscreen/bin/wine" \
+  tools/macos/victory.sh run --execute "/path/to/game_scarlett_master.exe"
+```
+
+Replace the executable path with your own. If you split your launch command
+across more lines, leave a space before each continuation backslash and keep
+the backslash at the end of the line. Paste the command as one block without
+blank lines.
 
 ## Game controllers
 
