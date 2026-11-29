@@ -8,9 +8,10 @@ impl Lower<'_> {
     /// host's active lanes: the console's result with console lanes; on
     /// another wave size, what the HLSL wave operation the console compiler
     /// expanded gives on that wave.
-    pub(super) fn shape(&mut self, shape: super::super::wave::Shape) -> Result<V, Why> {
+    /// `w`: the value the section leaves it in, where the halves may meet
+    /// on its partials ([`Lower::reduce_partials`]).
+    pub(super) fn shape(&mut self, shape: super::super::wave::Shape, w: Value) -> Result<V, Why> {
         use super::super::wave::{Op, Shape};
-        use halves::REDUCTION_ACROSS as ACROSS;
         let (op, src, mask, ident, prefix) = match shape {
             Shape::K(k) => return Ok(self.s.m.i32(k)),
             Shape::Value(v) => return self.i32_of(v),
@@ -31,8 +32,10 @@ impl Lower<'_> {
             Shape::Prefix(op, src, mask, ident, inclusive) => {
                 (op, src, mask, ident, Some(inclusive))
             }
-            Shape::Half(_, src, mask, ident, hi) => return self.reduce_half(src, mask, ident, hi),
-            Shape::CountF64Hi(mask) => return self.count_f64_hi(mask),
+            Shape::Half(_, src, mask, ident, hi) => {
+                return self.reduce_half(src, mask, ident, hi, w);
+            }
+            Shape::CountF64Hi(mask) => return self.count_f64_hi(mask, w),
         };
         // A mesh program's lanes are numbered as the console's, its host
         // waves are not the console's: only a minimum or maximum (the loop
@@ -51,9 +54,14 @@ impl Lower<'_> {
         // only identities and the host wave holds the console wave's lanes in
         // order. Otherwise the halves pass each other their results.
         let across = self.halves && !self.one_host_wave();
-        if across && !self.across_here() {
-            return Err(ACROSS);
-        }
+        let how = if across {
+            match self.reduce_partials(Some(w), 1)? {
+                meet::Partials::Later => return Ok(self.s.m.i32(0)),
+                how => Some(how),
+            }
+        } else {
+            None
+        };
         let c = self.cur;
         let &m = self
             .x
@@ -121,7 +129,7 @@ impl Lower<'_> {
                 )
             }
         };
-        let r = if across {
+        let r = if let Some(how) = how {
             // A prefix's half total: the sum of the half's lanes.
             let total = match prefix {
                 None => r,
@@ -137,7 +145,7 @@ impl Lower<'_> {
                     )
                 }
             };
-            self.reduce_across(op, r, total, prefix.is_some(), ident)?
+            self.reduce_across(op, r, total, prefix.is_some(), ident, how)?
         } else {
             r
         };

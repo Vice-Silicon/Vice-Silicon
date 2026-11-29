@@ -242,6 +242,12 @@ pub(crate) struct Parts<'a> {
     /// With [`Lower::halves_rendezvous`]: first-lane reads meet too
     /// ([`Options::halves_first_meet`](super::Options)).
     pub halves_first_meet: bool,
+    /// With [`Lower::halves_rendezvous`]: whole-wave reductions meet too
+    /// ([`Options::halves_reduce_meet`](super::Options)).
+    pub halves_reduce_meet: bool,
+    /// With [`Lower::halves_rendezvous`]: sites downstream of a region's
+    /// cycles meet too ([`Options::halves_wide_meet`](super::Options)).
+    pub halves_wide_meet: bool,
     /// See [`Options::narrow_waves`](super::Options).
     pub narrow_waves: bool,
     /// A size query on a writable image asks for level 0, not an undefined
@@ -985,7 +991,7 @@ impl<'a> Lower<'a> {
         let (step, cap_escaped, group_scalars) = step_and_cap(p, x.st, halves);
         let one_host_wave = s.threads.is_some_and(|t| t.iter().product::<u32>() <= 32);
         let meet = (halves && !one_host_wave && x.halves_rendezvous)
-            .then(|| meet::meet_regions(p, x.st, &step, x.halves_first_meet));
+            .then(|| meet::meet_regions(p, x.st, &step, x.halves_first_meet, x.halves_wide_meet));
         let mut l = Lower {
             s,
             x,
@@ -1565,7 +1571,7 @@ impl<'a> Lower<'a> {
         for &(_, w) in &inst.writes {
             let val = if self.section_out.contains(&w) {
                 let shape = self.sections[&b][&start].shapes.get(&w).copied();
-                match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh)) {
+                match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh, w)) {
                     Ok(x) => Val::I32(x),
                     Err(why) => Val::Missing(why),
                 }
@@ -6138,7 +6144,14 @@ impl<'a> Lower<'a> {
             }
             return r;
         }
-        if self.x.st.literal && name == "v_readfirstlane_b32" {
+        // A waterfall loop's read is each lane's own (`resource::Waterfall`),
+        // in literal halves too: `valu_op`.
+        let waterfall_read = || {
+            inst.writes
+                .first()
+                .is_some_and(|w| self.waterfall_reads.contains(&w.1))
+        };
+        if self.x.st.literal && name == "v_readfirstlane_b32" && !waterfall_read() {
             if !self.across_here() {
                 return Err(halves::FIRST_ACROSS);
             }

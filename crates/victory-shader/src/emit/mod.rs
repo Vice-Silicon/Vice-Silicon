@@ -680,6 +680,21 @@ pub struct Options {
     /// half has lanes there, else the upper half's. Without it such a read
     /// is refused. The translation differs, so the shader cache keys on it.
     pub halves_first_meet: bool,
+    /// With [`Options::halves_rendezvous`]: a whole-wave reduction or
+    /// prefix (the console compiler's expansion of a wave operation) over
+    /// both halves, in divergent code, meets the other half too
+    /// (`lower::meet`): each half reduces its own lanes and they pass each
+    /// other the result, a half with no lane there giving the identity.
+    /// Without it such a reduction is refused. The translation differs, so
+    /// the shader cache keys on it.
+    pub halves_reduce_meet: bool,
+    /// With [`Options::halves_rendezvous`]: a divergent region with cycles
+    /// meets in every block on none of them, those downstream of a cycle
+    /// too (`lower::meet`, "Wide meets"), where without it such a region
+    /// meets only before its cycles (with [`Options::halves_first_meet`])
+    /// or not at all. The translation differs, so the shader cache keys on
+    /// it.
+    pub halves_wide_meet: bool,
     /// A compute program of one dimension reads
     /// [`USER_DISPATCH_THREADS_X`]: the console never starts the lanes past
     /// a dispatch's count of threads. They leave at once where no lane
@@ -1201,6 +1216,8 @@ fn emit_pruned(
         uav_size_level0: options.uav_size_level0,
         halves_rendezvous: options.halves_rendezvous,
         halves_first_meet: options.halves_first_meet,
+        halves_reduce_meet: options.halves_reduce_meet,
+        halves_wide_meet: options.halves_wide_meet,
     };
     let (literal, limits) = (!options.disable_literal_halves, options.thread_limits);
     let (l, heap_index_sources) = match lower::lower_limited(

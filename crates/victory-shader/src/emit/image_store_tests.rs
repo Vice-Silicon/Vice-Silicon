@@ -140,6 +140,8 @@ fn lower(native: &NativeProgram) -> Result<HostShader, ShaderError> {
     let lowered = lower::lower(&lower::Parts {
         halves_rendezvous: false,
         halves_first_meet: false,
+        halves_reduce_meet: false,
+        halves_wide_meet: false,
         native,
         p: &p,
         st: &st,

@@ -16,8 +16,9 @@
 //!
 //! # Where
 //!
-//! A site is an exchange (a lane mask's ballot, [`MeetSite::Mask`], or a
-//! first-lane read's two words, [`MeetSite::First`]) in a
+//! A site is an exchange (a lane mask's ballot, [`MeetSite::Mask`], a
+//! first-lane read's two words, [`MeetSite::First`], or a whole-wave
+//! reduction's partials, [`MeetSite::Reduce`]) in a
 //! block that is not [`in_step`]. Its region `R` is that of the outermost
 //! divergent branch around it whose branch block `B` is in step
 //! ([`meet_regions`]): the blocks only the lanes taking one side of `B`'s
@@ -93,6 +94,46 @@
 //! divergent code already relies on (the host runs a block once with the
 //! lanes reaching it); a host that ran the halves' divergent paths in
 //! different orders could make both wait out [`MEET_SPINS`].
+//!
+//! # Wide meets
+//!
+//! With `Options::halves_wide_meet` ([`meet_regions`]'s `wide`) two more
+//! shapes meet. A region with cycles holds sites in every block on none
+//! of them (its cycles' downstream blocks among them), not only before
+//! them; and a block in two regions (one inside the other: an in-step
+//! branch block inside a region whose branch every lane of the group takes
+//! alike) holds the innermost one's. The lanes leaving any block of a
+//! region with sites count them ([`Lower::meet_leave`]), its cycles' blocks
+//! and the blocks of the regions inside it among them.
+//!
+//! Counting stays exact: a lane counts a site once it runs it or once the
+//! site cannot be reached from where it goes. What a lane can reach only
+//! shrinks along its path, cycles or not; a site is on no cycle of its
+//! region, so a lane that ran it cannot reach it again within the epoch;
+//! so each lane counts each site of each region it entered once.
+//!
+//! The deadlock argument above holds with "the blocks of `R` in one
+//! topological order" read over `R`'s condensation: each cycle of `R`
+//! taken as one node, every other block by itself. Assume, as the
+//! single-wave lowering of a ballot after a divergent loop does (it is
+//! the console's only if every lane leaving the loop runs the next block
+//! together), that a host wave runs a cycle until all its lanes have left
+//! it before it runs a block the cycle reaches, and runs those nodes in
+//! one topological order, the same for both halves. A half inside a cycle
+//! waits at no site there and leaves it (capped loops end); case (b) then
+//! goes through with "after `q`" for any node after `q`'s: none of them
+//! reaches `q`. With regions inside regions the argument is the same over
+//! all sites at once: when `A` waits at `k` and `H` at `q`, the one that
+//! ran past the other's site is past it in the common order, and every
+//! lane of it is at a node after it, from which that site is unreached,
+//! whichever region the site counts in, so it counted it there. A lane
+//! that leaves the program through a capped loop's limit (the console runs
+//! the loop on) counts no site after the loop: the other half waits out
+//! [`MEET_SPINS`] there and reads it as absent.
+//!
+//! A reduction's site ([`MeetSite::Reduce`]) is a site like the others:
+//! each half reduces the lanes it has there, and the other half's result
+//! is its identity where that half has none ([`Lower::reduce_partials`]).
 
 use super::*;
 
@@ -110,6 +151,11 @@ pub(crate) enum MeetSite {
     /// word 0 whether the half has an active lane there, word 1 its first
     /// active lane's value (`Options::halves_first_meet`).
     First(Value, u8),
+    /// A whole-wave reduction or prefix a section leaves in this value, at
+    /// the instruction writing it: exchange `k` of its partials, each half's
+    /// over its own lanes (`Options::halves_reduce_meet`,
+    /// [`Lower::reduce_partials`]).
+    Reduce(Value, u8),
 }
 
 /// A divergent region whose branch block is in step ([`meet_regions`]).
@@ -127,12 +173,30 @@ pub(super) struct MeetRegion {
     pub reach: Map<usize, Vec<bool>>,
 }
 
+/// How a whole-wave reduction in halves passes its halves' partials
+/// ([`Lower::reduce_partials`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Partials {
+    /// Between group barriers ([`Lower::exchange_halves`]).
+    Exchange,
+    /// At the rendezvous sites `MeetSite::Reduce(w, k)`.
+    Meet(Value),
+    /// The sites are noted for the next pass: a stand-in now.
+    Later,
+}
+
 /// The regions where the halves can meet in a program, and which region
 /// each block is in.
 #[derive(Default)]
 pub(super) struct Meet {
     pub regions: Vec<MeetRegion>,
+    /// The region whose sites a block may hold.
     pub region_of: Vec<Option<usize>>,
+    /// The regions whose sites the lanes leaving a block count
+    /// ([`Lower::meet_leave`]): `region_of`'s, or with wide meets
+    /// (`Options::halves_wide_meet`) every region the block is in, its
+    /// cycles' blocks among them.
+    pub counted_in: Vec<Vec<usize>>,
 }
 
 /// Each divergent branch whose block is in step (`step`, [`in_step`]) and
@@ -147,11 +211,28 @@ pub(super) struct Meet {
 /// so a lane that takes an edge into it is done with every site (counted on
 /// that edge, [`Lower::meet_leave`]), and the sites' order stays the one
 /// topological order the deadlock argument needs.
-pub(super) fn meet_regions(p: &Program, st: &Structured, step: &[bool], tails: bool) -> Meet {
+///
+/// With `wide` (`Options::halves_wide_meet`) a region with cycles counts
+/// too, and a block that gets no region's sites by the rules above (one
+/// downstream of a cycle, or in two regions) holds those of the innermost
+/// region it is on no cycle of (one a lane runs at most once per epoch of
+/// that region): the one inside every other such region. The lanes
+/// leaving any block of a region with sites count them, its cycles'
+/// blocks and blocks inside other regions among them (`counted_in`); see
+/// "Wide meets" in the module notes. A block that has a region's sites
+/// without `wide` keeps them.
+pub(super) fn meet_regions(
+    p: &Program,
+    st: &Structured,
+    step: &[bool],
+    tails: bool,
+    wide: bool,
+) -> Meet {
     let n = st.exits.len();
     let mut meet = Meet {
         regions: Vec::new(),
         region_of: vec![None; n],
+        counted_in: vec![Vec::new(); n],
     };
     let Some(regions) = halves::branch_regions(p, st) else {
         return meet;
@@ -172,6 +253,8 @@ pub(super) fn meet_regions(p: &Program, st: &Structured, step: &[bool], tails: b
         }
     }
     let mut conflict = vec![false; n];
+    // Per block, the regions it is in and on no cycle of (with `wide`).
+    let mut wide_sites: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (d, region) in regions {
         if !step.get(d).copied().unwrap_or(false) || region[d] {
             continue;
@@ -219,9 +302,13 @@ pub(super) fn meet_regions(p: &Program, st: &Structured, step: &[bool], tails: b
                 }
             }
         }
-        if sorted != blocks.len() && !tails {
+        // Without `tails` only `wide` takes a region with cycles, and then
+        // for its wide sites alone.
+        let acyclic = sorted == blocks.len();
+        if !acyclic && !tails && !wide {
             continue;
         }
+        let base = acyclic || tails;
         // The blocks downstream of a cycle: never a site's.
         let tail: Vec<usize> = blocks.iter().copied().filter(|&b| ins[b] > 0).collect();
         // The branch block in a cycle: reached again from its successors.
@@ -248,11 +335,24 @@ pub(super) fn meet_regions(p: &Program, st: &Structured, step: &[bool], tails: b
             reach.insert(u, r);
         }
         let k = meet.regions.len();
-        for &b in blocks.iter().filter(|b| !tail.contains(b)) {
-            if meet.region_of[b].is_some() {
-                conflict[b] = true;
+        if base {
+            for &b in blocks.iter().filter(|b| !tail.contains(b)) {
+                if meet.region_of[b].is_some() {
+                    conflict[b] = true;
+                }
+                meet.region_of[b] = Some(k);
             }
-            meet.region_of[b] = Some(k);
+        }
+        if wide {
+            for &b in &blocks {
+                meet.counted_in[b].push(k);
+                // On no cycle of the region: never reached again from
+                // itself within it.
+                let on_cycle = reach.get(&b).is_some_and(|r| r[b]);
+                if !on_cycle {
+                    wide_sites[b].push(k);
+                }
+            }
         }
         meet.regions.push(MeetRegion {
             branch: d,
@@ -267,6 +367,30 @@ pub(super) fn meet_regions(p: &Program, st: &Structured, step: &[bool], tails: b
         if *c {
             meet.region_of[b] = None;
         }
+    }
+    if !wide {
+        for b in 0..n {
+            meet.counted_in[b].extend(meet.region_of[b]);
+        }
+        return meet;
+    }
+    // Wide sites: a block that has no region's sites by the rules above
+    // takes those of the innermost region it is on no cycle of: one inside
+    // every other such region (its blocks among theirs), none if there is
+    // no such one.
+    let inside = |a: usize, o: usize| {
+        let (a, o) = (&meet.regions[a].blocks, &meet.regions[o].blocks);
+        (0..n).all(|b| !a[b] || o[b])
+    };
+    for (b, rs) in wide_sites.iter().enumerate() {
+        if meet.region_of[b].is_some() {
+            continue;
+        }
+        let innermost = rs.iter().copied().find(|&a| {
+            rs.iter()
+                .all(|&o| o == a || (inside(a, o) && !inside(o, a)))
+        });
+        meet.region_of[b] = innermost;
     }
     meet
 }
@@ -319,8 +443,9 @@ impl Lower<'_> {
         for &site in self.meet_plan {
             let (lo, after) = match site {
                 MeetSite::Mask(lo) => (lo, 1),
-                // At the read itself, which writes it.
-                MeetSite::First(w, _) => (w, 0),
+                // At the read itself, which writes it; a reduction at the
+                // instruction its section leaves it in.
+                MeetSite::First(w, _) | MeetSite::Reduce(w, _) => (w, 0),
             };
             let Some(&b) = self.def_block.get(&lo) else {
                 continue;
@@ -472,7 +597,8 @@ impl Lower<'_> {
             .count();
         let due: Vec<MeetSite> = list.drain(..n).map(|(_, s)| s).collect();
         for site in due {
-            // A first-lane read meets where it is lowered (`first_meet`).
+            // A first-lane read meets where it is lowered (`first_meet`), a
+            // reduction too (`reduce_partials`).
             let MeetSite::Mask(lo) = site else {
                 continue;
             };
@@ -517,11 +643,11 @@ impl Lower<'_> {
             self.meet_start(r);
             self.meet_leave(r, b)?;
         }
-        let r = self.meet.as_ref().expect("laid out").region_of[b];
-        if let Some(r) = r
-            && !self.meet_layout.region_sites[r].is_empty()
-        {
-            self.meet_leave(r, b)?;
+        let rs = self.meet.as_ref().expect("laid out").counted_in[b].clone();
+        for r in rs {
+            if !self.meet_layout.region_sites[r].is_empty() {
+                self.meet_leave(r, b)?;
+            }
         }
         Ok(())
     }
@@ -690,6 +816,51 @@ impl Lower<'_> {
             Ok(self.s.m.select(c, lower, lo, hi))
         })();
         Some(r)
+    }
+
+    /// How a whole-wave reduction a section leaves in `w`, in halves of a
+    /// group of more than one host wave, passes its halves' partials (its
+    /// exchanges `0..sites`): between group barriers where every lane of the
+    /// group runs it together ([`Lower::across_here`]); in divergent code,
+    /// with `Options::halves_reduce_meet`, at a rendezvous
+    /// ([`Partials::Meet`]; in a first pass the sites are noted and a
+    /// stand-in is due, [`Partials::Later`]); refused elsewhere.
+    pub(super) fn reduce_partials(&mut self, w: Option<Value>, sites: u8) -> Result<Partials, Why> {
+        if self.across_here() {
+            return Ok(Partials::Exchange);
+        }
+        let Some(w) = w.filter(|_| self.x.halves_reduce_meet) else {
+            return Err(halves::REDUCTION_ACROSS);
+        };
+        let laid = (0..sites).all(|k| self.meet_layout.slots.contains_key(&MeetSite::Reduce(w, k)));
+        if laid {
+            return Ok(Partials::Meet(w));
+        }
+        let b = self.cur_ir;
+        if (0..sites).all(|k| self.meet_later(MeetSite::Reduce(w, k), b)) {
+            return Ok(Partials::Later);
+        }
+        Err(halves::REDUCTION_ACROSS)
+    }
+
+    /// Exchange `k` of a reduction's partials (`how`, from
+    /// [`Lower::reduce_partials`]): (lower half's, upper half's) `own`, the
+    /// other's `missing` where it has no lane (an identity). Lowered at
+    /// [`Lower::cur`], which a rendezvous moves past its wait.
+    pub(super) fn partials(
+        &mut self,
+        how: Partials,
+        k: u8,
+        own: V,
+        missing: V,
+    ) -> Result<(V, V), Why> {
+        match how {
+            Partials::Meet(w) => self.meet_halves(MeetSite::Reduce(w, k), own, missing),
+            _ => {
+                let c = self.cur;
+                self.exchange_halves(own, missing, c)
+            }
+        }
     }
 
     /// What each half of this lane's console wave gives as `own` at the

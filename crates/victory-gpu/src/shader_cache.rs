@@ -216,6 +216,21 @@ fn halves_first_meet() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_HALVES_FIRST_MEET"))
 }
 
+/// `VICTORY_HALVES_REDUCE_MEET=1`: whole-wave reductions in divergent code
+/// meet between the halves too
+/// (`victory_shader::emit::Options::halves_reduce_meet`).
+fn halves_reduce_meet() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_HALVES_REDUCE_MEET"))
+}
+
+/// `VICTORY_HALVES_WIDE_MEET=1`: the halves meet downstream of a divergent
+/// region's cycles too (`victory_shader::emit::Options::halves_wide_meet`).
+fn halves_wide_meet() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_HALVES_WIDE_MEET"))
+}
+
 /// Whether 64-thread wave64 shaders keep only the per-lane translation.
 fn literal_halves_disabled() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
@@ -318,6 +333,9 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     let root_bounds = victory_shader::emit::root_bounds();
     let limits = options.thread_limits;
     let first_meet = options.host_wave32 && options.halves_rendezvous && options.halves_first_meet;
+    let reduce_meet =
+        options.host_wave32 && options.halves_rendezvous && options.halves_reduce_meet;
+    let wide_meet = options.host_wave32 && options.halves_rendezvous && options.halves_wide_meet;
     if !locks
         && !bias
         && !narrow
@@ -328,10 +346,12 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         && !root_bounds
         && !limits
         && !first_meet
+        && !reduce_meet
+        && !wide_meet
     {
         return build();
     }
-    static BUILDS: [OnceLock<[u8; 32]>; 8192] = [const { OnceLock::new() }; 8192];
+    static BUILDS: [OnceLock<[u8; 32]>; 32768] = [const { OnceLock::new() }; 32768];
     let n = usize::from(locks)
         | usize::from(bias) << 1
         | usize::from(narrow) << 2
@@ -344,7 +364,9 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         | usize::from(limits) << 9
         | usize::from(racy) << 10
         | usize::from(first_meet) << 11
-        | usize::from(root_bounds) << 12;
+        | usize::from(root_bounds) << 12
+        | usize::from(reduce_meet) << 13
+        | usize::from(wide_meet) << 14;
     BUILDS[n].get_or_init(|| {
         let mut h = blake3::Hasher::new();
         h.update(build());
@@ -377,6 +399,12 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         }
         if first_meet {
             h.update(b"halves first-lane meets");
+        }
+        if reduce_meet {
+            h.update(b"halves reduction meets");
+        }
+        if wide_meet {
+            h.update(b"halves wide meets");
         }
         if cap_barriers {
             h.update(b"cap barriers refused");
@@ -411,6 +439,8 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         uav_size_level0: uav_size_level0(),
         halves_rendezvous: halves_rendezvous(),
         halves_first_meet: halves_first_meet(),
+        halves_reduce_meet: halves_reduce_meet(),
+        halves_wide_meet: halves_wide_meet(),
         // Only for the pipelines a dispatch counted in threads needs it
         // for (`crate::pipeline::thread_limited`).
         thread_limits: false,
@@ -1070,6 +1100,37 @@ mod tests {
         };
         assert_eq!(translation_build(plain), build());
         assert_ne!(translation_build(meet), build());
+    }
+
+    /// Reduction and wide meets between the halves
+    /// (`VICTORY_HALVES_REDUCE_MEET`, `VICTORY_HALVES_WIDE_MEET`) have cache
+    /// entries of their own, each, also when no other workaround is on.
+    #[test]
+    fn the_reduce_and_wide_meet_switches_key_the_cache() {
+        let plain = victory_shader::emit::Options {
+            host_wave32: true,
+            halves_rendezvous: true,
+            ..Default::default()
+        };
+        let reduce = victory_shader::emit::Options {
+            halves_reduce_meet: true,
+            ..plain
+        };
+        let wide = victory_shader::emit::Options {
+            halves_wide_meet: true,
+            ..plain
+        };
+        let both = victory_shader::emit::Options {
+            halves_reduce_meet: true,
+            ..wide
+        };
+        let keys = [plain, reduce, wide, both].map(|o| *translation_build(o));
+        for (i, a) in keys.iter().enumerate() {
+            for b in &keys[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert_eq!(&keys[0], build());
     }
 
     #[test]
