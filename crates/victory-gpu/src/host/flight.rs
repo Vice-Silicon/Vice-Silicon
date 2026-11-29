@@ -344,6 +344,7 @@ pub(crate) enum Early {
     /// Unordered views are made again.
     Remake,
     /// The shared UAV barrier lists are needed.
+    #[allow(dead_code)]
     Barriers,
     /// A shader-visible heap is made and filled (`Host::quiet`).
     Quiet,
@@ -463,8 +464,12 @@ impl Writes {
     fn behind(&self) -> Self {
         let mut w = self.clone();
         if w.marks {
-            for (copy, from, len) in crate::shadow::mark_owner_extents() {
-                w.whole(copy, from, from + len);
+            for (copy, from, len, aliased_only) in crate::shadow::mark_owner_extents() {
+                if aliased_only {
+                    w.span(from, from + len);
+                } else {
+                    w.whole(copy, from, from + len);
+                }
             }
         }
         w.seal();
@@ -472,30 +477,43 @@ impl Writes {
     }
 }
 
+/// Whether refreshing any range in `ranges` of copy `copy` conflicts with the
+/// flight currently in the air (`AHEAD_OF`).
+pub(crate) fn conflicts_refresh(copy: usize, ranges: &[(usize, usize)]) -> bool {
+    AHEAD_OF.with(|w| {
+        w.borrow().as_ref().is_some_and(|w| {
+            w.whole.contains(&copy)
+                || ranges.iter().any(|&(from, to)| w.overlaps(from, to))
+        })
+    })
+}
+
+/// Whether declaring a GPU write on `[address, address + len)` of copy `copy`
+/// conflicts with the flight currently in the air (`AHEAD_OF`).
+pub(crate) fn conflicts_gpu_write(copy: usize, address: usize, len: usize) -> bool {
+    AHEAD_OF.with(|w| {
+        w.borrow().as_ref().is_some_and(|w| {
+            w.whole.contains(&copy)
+                || w.written.contains(&copy)
+                || w.overlaps(address, address.saturating_add(len))
+        })
+    })
+}
+
 /// Before a preparation refreshes `[address, address + len)` of copy
 /// `copy`: lands the flight in the air first if it writes there.
+#[allow(dead_code)]
 pub(crate) fn before_refresh(copy: usize, address: usize, len: usize) {
-    let hit = AHEAD_OF.with(|w| {
-        w.borrow().as_ref().is_some_and(|w| {
-            w.whole.contains(&copy) || w.overlaps(address, address.saturating_add(len))
-        })
-    });
-    if hit {
+    if conflicts_refresh(copy, &[(address, address.saturating_add(len))]) {
         land_ahead(Early::Overlap);
     }
 }
 
 /// Before a preparation declares that its shaders write
 /// `[address, address + len)` of copy `copy` (`Shadow::writing`).
+#[allow(dead_code)]
 pub(crate) fn before_gpu_write(copy: usize, address: usize, len: usize) {
-    let hit = AHEAD_OF.with(|w| {
-        w.borrow().as_ref().is_some_and(|w| {
-            w.whole.contains(&copy)
-                || w.written.contains(&copy)
-                || w.overlaps(address, address.saturating_add(len))
-        })
-    });
-    if hit {
+    if conflicts_gpu_write(copy, address, len) {
         land_ahead(Early::Overlap);
     }
 }
@@ -881,7 +899,13 @@ fn overlaps(a: &mut [(usize, usize)], b: &mut [(usize, usize)]) -> bool {
 fn probe_compare(landed: &Landed, asked: &[(usize, usize, usize)]) {
     use NotQuiet as N;
     let bit = |r: N| landed.reasons & (1 << r as u8) != 0;
-    let ranges_only = landed.reasons & !((1 << N::Declared as u8) | (1 << N::Marks as u8) | (1 << N::BottomOfPipe as u8)) == 0;
+    let ranges_only = landed.reasons
+        & !((1 << N::Declared as u8)
+            | (1 << N::Marks as u8)
+            | (1 << N::BottomOfPipe as u8)
+            | (1 << N::Textures as u8)
+            | (1 << N::Uploads as u8))
+        == 0;
     let mut refreshed: Vec<(usize, usize)> = asked.iter().map(|&(_, a, n)| (a, n)).collect();
     let clean_known = !overlaps(&mut refreshed, &mut landed.wrote.clone());
     let mut actual: Vec<(usize, usize)> = landed.wrote.iter().chain(&landed.marked).copied().collect();
@@ -1161,7 +1185,7 @@ impl Host {
         FLIGHTS.fetch_add(1, Ordering::Relaxed);
 
         let quiet = prep.uploads.is_none() && segments.iter().all(|s| s.quiet_at_landing());
-        let writes = (!quiet && prep.uploads.is_none() && prep_ranges_enabled())
+        let writes = (!quiet && prep_ranges_enabled())
             .then(|| {
                 let mut w = Writes::default();
                 segments.iter().all(|s| s.ahead_writes(&mut w)).then_some(w)
@@ -2939,6 +2963,179 @@ void main() {
             host.finish_flight_now();
             // SAFETY: both flights landed.
             assert_eq!(unsafe { out_a_ptr.cast::<u32>().read_volatile() }, 0x1111_0001);
+        });
+    }
+
+    #[test]
+    fn prep_ranges_overlaps_behind_flight_with_coalesced_barriers() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        until_taken(|| {
+            crate::resource::evict_unused();
+            let (a_ptr, a, a_copy) = title_page();
+            let (b_ptr, b, b_copy) = title_page();
+            let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
+            let before = ahead_counts();
+            let barriers_idx = 2 + Early::Barriers as usize;
+
+            TEST_PAUSE_LANDING.store(true, Ordering::Release);
+            host.execute_flight1(vec![writes_back(host, &a_copy, a, 0xCAFE_BABE)], vec![false]);
+            // SAFETY: valid title memory.
+            unsafe { b_ptr.cast::<u32>().write_volatile(0x4444_0004) };
+            let seg2a = Arc::new(host.new_list().expect("list 2a"));
+            seg2a.close();
+            let seg2b = reads(host, &b_copy, b, &out);
+            host.execute_flight1(vec![seg2a, seg2b], vec![false, true]);
+            let after = ahead_counts();
+            let taken = after[0] - before[0] == 1
+                && after[1] - before[1] == 1
+                && after[barriers_idx] == before[barriers_idx]
+                && flights_in_air(host) == 2;
+
+            TEST_PAUSE_LANDING.store(false, Ordering::Release);
+            host.finish_flight_now();
+            // SAFETY: both flights have landed.
+            unsafe {
+                assert_eq!(a_ptr.cast::<u32>().read_volatile(), 0xCAFE_BABE);
+                assert_eq!(out_ptr.cast::<u32>().read_volatile(), 0x4444_0004);
+            }
+            taken
+        });
+    }
+
+    #[test]
+    fn prep_ranges_flushes_safe_shadows_before_landing_on_conflict() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        until_taken(|| {
+            crate::resource::evict_unused();
+            let (a_ptr, a, a_copy) = title_page();
+            let (b_ptr, b, b_copy) = title_page();
+            let (out_a, out_a_ptr) = host.mapped_buffer(64, true).expect("out_a");
+            let (out_b, out_b_ptr) = host.mapped_buffer(64, true).expect("out_b");
+            let before = ahead_counts();
+            let overlap = 2 + Early::Overlap as usize;
+
+            TEST_PAUSE_LANDING.store(true, Ordering::Release);
+            host.execute_flight1(vec![writes_back(host, &a_copy, a, 0xCAFE_BABE)], vec![]);
+            // SAFETY: valid title memory.
+            unsafe { b_ptr.cast::<u32>().write_volatile(0x5555_0005) };
+            let seg = Arc::new(host.new_list().expect("list"));
+            b_copy.refresh(&seg, b, 4);
+            a_copy.refresh(&seg, a, 4);
+            let copy = |dst: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+                        shadow: &crate::shadow::Shadow,
+                        addr: u64| {
+                // SAFETY: valid mapped host buffers.
+                unsafe {
+                    seg.list.CopyBufferRegion(
+                        dst,
+                        0,
+                        &shadow.buffer,
+                        shadow.offset(addr),
+                        4,
+                    );
+                }
+            };
+            copy(&out_b, &b_copy, b);
+            copy(&out_a, &a_copy, a);
+            seg.close();
+            host.execute_flight1(vec![seg], vec![]);
+
+            let after = ahead_counts();
+            let taken = after[0] - before[0] == 1 && after[overlap] - before[overlap] == 1;
+            TEST_PAUSE_LANDING.store(false, Ordering::Release);
+            host.finish_flight_now();
+            // SAFETY: both flights have landed.
+            unsafe {
+                assert_eq!(a_ptr.cast::<u32>().read_volatile(), 0xCAFE_BABE);
+                assert_eq!(out_a_ptr.cast::<u32>().read_volatile(), 0xCAFE_BABE);
+                assert_eq!(out_b_ptr.cast::<u32>().read_volatile(), 0x5555_0005);
+            }
+            taken
+        });
+    }
+
+    #[test]
+    fn prep_ranges_overlaps_behind_flight_with_texture_uploads() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        until_taken(|| {
+            crate::resource::evict_unused();
+            let (a_ptr, a, a_copy) = title_page();
+            let (b_ptr, b, b_copy) = title_page();
+            let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
+            let before = ahead_counts();
+
+            let make_tex = || {
+                let mut desc = [0u32; 14];
+                desc[0] = 3; // 2D
+                desc[4] = 4;
+                desc[6] = 4;
+                desc[7] = 1 | (1 << 16);
+                desc[8] = 28; // R8G8B8A8_UNORM
+                desc[9] = 1;
+                desc[11] = 1; // linear
+                let props = [1u32, 0, 0, 0, 0];
+                let mut res = std::ptr::null();
+                let iid = crate::object::guid(
+                    0x696442be,
+                    0xa72e,
+                    0x4059,
+                    [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+                );
+                assert_eq!(
+                    crate::resource::create_committed(
+                        std::ptr::null(),
+                        props.as_ptr().cast(),
+                        0,
+                        desc.as_ptr().cast(),
+                        0,
+                        std::ptr::null(),
+                        &iid,
+                        &mut res,
+                    ),
+                    crate::object::S_OK
+                );
+                let copy = crate::resource::host_copy(res).expect("host texture");
+                (res, copy)
+            };
+
+            let (ra, ca) = make_tex();
+            let (rb, cb) = make_tex();
+
+            TEST_PAUSE_LANDING.store(true, Ordering::Release);
+            let seg1 = writes_back(host, &a_copy, a, 0xCAFE_BABE);
+            crate::texture::upload(&seg1, ra, &ca.texture);
+            host.execute_flight1(vec![seg1], vec![]);
+
+            // SAFETY: valid title memory.
+            unsafe { b_ptr.cast::<u32>().write_volatile(0x6666_0006) };
+            let seg2 = reads(host, &b_copy, b, &out);
+            crate::texture::upload(&seg2, rb, &cb.texture);
+            host.execute_flight1(vec![seg2], vec![]);
+
+            let after = ahead_counts();
+            let taken = after[0] - before[0] == 1
+                && after[1] - before[1] == 1
+                && flights_in_air(host) == 2;
+
+            TEST_PAUSE_LANDING.store(false, Ordering::Release);
+            host.finish_flight_now();
+            // SAFETY: both flights have landed.
+            unsafe {
+                assert_eq!(a_ptr.cast::<u32>().read_volatile(), 0xCAFE_BABE);
+                assert_eq!(out_ptr.cast::<u32>().read_volatile(), 0x6666_0006);
+            }
+            crate::object::release(ra);
+            crate::object::release(rb);
+            taken
         });
     }
 }

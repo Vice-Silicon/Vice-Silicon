@@ -150,8 +150,10 @@ pub(crate) struct Host {
     mark_even: OnceLock<Option<Mark>>,
     /// Extra marks for native calls before the final call of a split submission.
     split_marks: Mutex<Option<Vec<Mark>>>,
-    /// Reusable global UAV barrier lists inserted between coalesced queue pieces.
-    barrier_lists: Mutex<Option<Vec<BarrierList>>>,
+    /// Reusable global UAV barrier lists inserted between coalesced queue pieces
+    /// (two slots so `VICTORY_PREP_AHEAD=ranges` keeps Flight N+1's barrier
+    /// lists separate from Flight N).
+    barrier_lists: [Mutex<Option<Vec<BarrierList>>>; 2],
     event: HANDLE,
     /// Separate fence event waited on exclusively by `victory-flight` outside
     /// `Host::submitted`.
@@ -643,7 +645,7 @@ fn create() -> windows::core::Result<Host> {
             mark: OnceLock::new(),
             mark_even: OnceLock::new(),
             split_marks: Mutex::new(Some(Vec::new())),
-            barrier_lists: Mutex::new(Some(Vec::new())),
+            barrier_lists: [Mutex::new(Some(Vec::new())), Mutex::new(Some(Vec::new()))],
             event,
             flight_event,
             flight: Mutex::new(flight::FlightState::default()),
@@ -3163,9 +3165,14 @@ impl Host {
         if flight::before_texture_uploads(!heaps.is_empty(), &textures) {
             clock.lap(Phase::LandingEarly);
         }
+        let flight_slot = if flight::prep_ahead_enabled() {
+            ((submitted + 1) as usize) & 1
+        } else {
+            0
+        };
         #[cfg(feature = "diagnostics")]
         let uploading = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::UploadsUs);
-        let uploads = crate::bindless::uploads(&heaps, &textures);
+        let uploads = crate::bindless::uploads_for_slot(flight_slot, &heaps, &textures);
         #[cfg(feature = "diagnostics")]
         drop(uploading);
         clock.lap(Phase::Uploads);
@@ -3198,14 +3205,9 @@ impl Host {
         }
         let split_preludes = !gpu_timing && split_uav_srv_prelude();
         let needed_barriers = barrier_before.iter().copied().filter(|&b| b).count();
-        // The barrier lists are shared: one submission runs them at a time.
-        if needed_barriers > 0 {
-            clock.lap(Phase::Other);
-            flight::land_ahead(flight::Early::Barriers);
-            clock.lap(Phase::LandingEarly);
-        }
+        // Two barrier-list slots keep Flight N+1's barrier lists isolated from Flight N.
         let mut barrier_pool = (needed_barriers > 0)
-            .then(|| self.barrier_lists.lock().unwrap_or_else(|e| e.into_inner()));
+            .then(|| self.barrier_lists[flight_slot].lock().unwrap_or_else(|e| e.into_inner()));
         if let Some(pool) = barrier_pool.as_deref_mut()
             && let Some(barriers) = pool.as_mut()
             && let Err(error) = (barriers.len()..needed_barriers).try_for_each(|_| {
@@ -3267,6 +3269,7 @@ impl Host {
         }
         drop(barrier_pool);
         batch.flush();
+        batch.finish_gpu_writes();
         clock.lap(Phase::Refreshes);
         #[cfg(feature = "diagnostics")]
         batch.log_refreshes(submitted + 1, runs.len());
@@ -5321,7 +5324,10 @@ impl HostList {
     /// bytes until a refresh).
     pub(crate) fn ahead_writes(&self, w: &mut flight::Writes) -> bool {
         use flight::NotQuiet as N;
-        let known = (1 << N::Declared as u8) | (1 << N::Marks as u8) | (1 << N::BottomOfPipe as u8);
+        let known = (1 << N::Declared as u8)
+            | (1 << N::Marks as u8)
+            | (1 << N::BottomOfPipe as u8)
+            | (1 << N::Textures as u8);
         if self.not_quiet_reasons() & !known != 0 {
             return false;
         }
@@ -5338,7 +5344,13 @@ impl HostList {
         for step in &d.copies {
             if let Step::GpuWrite(shadow, address, len, marked, _) = step {
                 let (copy, (start, size)) = (std::sync::Arc::as_ptr(shadow) as usize, shadow.range());
-                if *marked {
+                if shadow.is_aliased() && !shadow.has_widened() {
+                    if *marked {
+                        w.span(start as usize, (start + size) as usize);
+                    } else {
+                        w.span(*address, address.saturating_add(*len));
+                    }
+                } else if *marked {
                     w.whole(copy, start as usize, (start + size) as usize);
                 } else {
                     w.declared(copy, *address, address.saturating_add(*len));
@@ -5786,6 +5798,7 @@ impl HostList {
                 }
                 Step::Host(work) => {
                     flight::before_cpu_read(None);
+                    batch.finish_gpu_writes();
                     work();
                     #[cfg(feature = "diagnostics")]
                     {
@@ -5797,13 +5810,30 @@ impl HostList {
                 Step::GpuWrite(shadow, address, len, marked, _) => {
                     // The shaders start from the title's data, which a
                     // snapshot must hold (marked ranges keep none).
-                    flight::before_gpu_write(
-                        std::sync::Arc::as_ptr(shadow) as usize,
-                        *address,
-                        *len,
-                    );
+                    let key = std::sync::Arc::as_ptr(shadow) as usize;
+                    // With `VICTORY_PREP_AHEAD=ranges` the write waits only
+                    // for a flight that touches it and flushes only its own
+                    // copy. Otherwise it is as before: the flight lands
+                    // first and every pending refresh is done.
+                    let overlap = flight::prep_ranges_enabled();
+                    if overlap && shadow.is_aliased() {
+                        continue;
+                    }
+                    if overlap && flight::conflicts_gpu_write(key, *address, *len) {
+                        batch
+                            .deferred_gpu_writes
+                            .push((shadow.clone(), *address, *len, *marked));
+                        continue;
+                    }
+                    if !overlap {
+                        flight::before_gpu_write(key, *address, *len);
+                    }
                     if !marked {
-                        batch.flush();
+                        if overlap {
+                            batch.flush_shadow(shadow);
+                        } else {
+                            batch.flush();
+                        }
                     }
                     shadow.writing(*address, *len, *marked);
                     // Constants among these bytes are the shaders' from
@@ -5999,6 +6029,7 @@ struct BatchBuffers {
     heaps_seen: Vec<(usize, u64)>,
     memories_seen: Vec<(usize, u64)>,
     slots_seen: SlotSet,
+    deferred_gpu_writes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool)>,
 }
 
 static BATCH_POOL: Mutex<Vec<BatchBuffers>> = Mutex::new(Vec::new());
@@ -6036,6 +6067,9 @@ struct Batch {
     /// The constant ranges the submission's passes read through tables so
     /// far: a title copy into one reaches passes recorded before it.
     constants: crate::rewritten::Reads,
+    /// Declared `Step::GpuWrite` snapshots deferred until after safe refreshes
+    /// finish and any conflicting in-flight submission lands.
+    deferred_gpu_writes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool)>,
 }
 
 /// How far apart a copy's pending ranges may be and still be done as one,
@@ -6054,6 +6088,7 @@ impl Drop for Batch {
         self.heaps_seen.clear();
         self.memories_seen.clear();
         self.slots_seen.clear();
+        self.deferred_gpu_writes.clear();
         if self.current.capacity() == 0
             && self.pending.capacity() == 0
             && self.heaps_seen.capacity() == 0
@@ -6072,6 +6107,7 @@ impl Drop for Batch {
                 heaps_seen: std::mem::take(&mut self.heaps_seen),
                 memories_seen: std::mem::take(&mut self.memories_seen),
                 slots_seen: std::mem::take(&mut self.slots_seen),
+                deferred_gpu_writes: std::mem::take(&mut self.deferred_gpu_writes),
             });
         }
     }
@@ -6094,6 +6130,7 @@ impl Batch {
             memories_seen: buffers.memories_seen,
             slots_seen: buffers.slots_seen,
             constants: Default::default(),
+            deferred_gpu_writes: buffers.deferred_gpu_writes,
         }
     }
 
@@ -6150,7 +6187,12 @@ impl Batch {
         }
         let (key, end) = (std::sync::Arc::as_ptr(shadow) as usize, address + len);
         flight::probe_refresh(key, address, len);
-        flight::before_refresh(key, address, len);
+        // With `VICTORY_PREP_AHEAD=ranges` a refresh that meets the flight
+        // lands it when the batch is flushed (`flush_work`); otherwise here,
+        // as before.
+        if !flight::prep_ranges_enabled() {
+            flight::before_refresh(key, address, len);
+        }
         // Only what is not current: most lists ask for a copy whole, after
         // a title copy took a few bytes of it.
         let empty = crate::ranges::Ranges::default();
@@ -6186,6 +6228,7 @@ impl Batch {
     /// Before a step that may write any title memory: pending refreshes are
     /// done first, and copies are checked again after it.
     fn title_written(&mut self) {
+        self.finish_gpu_writes();
         self.flush();
         self.current.clear();
         self.extents.clear();
@@ -6265,6 +6308,35 @@ impl Batch {
         }
     }
 
+    /// Flushes only `shadow`'s pending refreshes (if any) without disturbing
+    /// other queued shadows.
+    fn flush_shadow(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> usize {
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let Some(i) = self.pending.remove(&key) else {
+            return 0;
+        };
+        let entry = self.refreshes.swap_remove(i);
+        if let Some((moved, _)) = self.refreshes.get(i) {
+            self.pending
+                .insert(std::sync::Arc::as_ptr(moved) as usize, i);
+        }
+        self.flush_work(vec![entry])
+    }
+
+    /// Lands any conflicting in-flight submission, flushes any remaining
+    /// refreshes, and runs deferred `Step::GpuWrite` snapshots.
+    fn finish_gpu_writes(&mut self) {
+        let writes = std::mem::take(&mut self.deferred_gpu_writes);
+        if writes.is_empty() {
+            return;
+        }
+        flight::land_ahead(flight::Early::Overlap);
+        self.flush();
+        for (shadow, address, len, marked) in writes {
+            shadow.writing(address, len, marked);
+        }
+    }
+
     /// Does the refreshes; returns the bytes copied.
     fn flush(&mut self) -> usize {
         self.pending.clear();
@@ -6273,9 +6345,36 @@ impl Batch {
         self.flush_work(work)
     }
 
+    /// Runs `work` refreshes in two phases: non-conflicting copies first
+    /// while Flight N is still on the GPU, then landing Flight N once before
+    /// any conflicting copies.
+    fn flush_work(
+        &mut self,
+        work: Vec<(std::sync::Arc<crate::shadow::Shadow>, crate::ranges::Ranges)>,
+    ) -> usize {
+        if work.is_empty() {
+            return 0;
+        }
+        let (mut safe, mut conflicting) = (Vec::new(), Vec::new());
+        for item in work {
+            let key = std::sync::Arc::as_ptr(&item.0) as usize;
+            if flight::conflicts_refresh(key, item.1.as_slice()) {
+                conflicting.push(item);
+            } else {
+                safe.push(item);
+            }
+        }
+        let mut total = self.flush_work_now(safe);
+        if !conflicting.is_empty() {
+            flight::land_ahead(flight::Early::Overlap);
+            total += self.flush_work_now(conflicting);
+        }
+        total
+    }
+
     /// Runs `work` refreshes, recording their covered ranges into `current`
     /// and `extents`; returns the bytes copied.
-    fn flush_work(
+    fn flush_work_now(
         &mut self,
         work: Vec<(std::sync::Arc<crate::shadow::Shadow>, crate::ranges::Ranges)>,
     ) -> usize {
@@ -8928,6 +9027,31 @@ mod batch {
         batch.add(&a, pa, 4 * PAGE);
         batch.add(&b, pb, 4 * PAGE);
         assert_eq!(batch.flush(), 0, "both copies are now current");
+        done(pa, Some(a));
+        done(pb, Some(b));
+    }
+
+    #[test]
+    fn step_gpu_write_flushes_only_its_own_shadow() {
+        // Only with `VICTORY_PREP_AHEAD=ranges`; otherwise a write flushes all.
+        let _mode = super::flight::ModeGuard::with_prep_ranges();
+        let Some((pa, a)) = plain(2) else {
+            return; // no host GPU here
+        };
+        let (pb, b) = plain(2).expect("second host buffer");
+        fill(pa, 2 * PAGE, 0x21);
+        fill(pb, 2 * PAGE, 0x43);
+        let mut batch = Batch::default();
+        batch.add(&a, pa, 2 * PAGE);
+        batch.add(&b, pb, 2 * PAGE);
+        let list = super::host().unwrap().new_list().unwrap();
+        list.defer_gpu_write(&a, pa, 64, false);
+        list.run_deferred(&mut batch, 0);
+        assert_eq!(batch.refreshes.len(), 1, "only shadow b remains pending");
+        assert_eq!(a.read_host(pa as u64, 1)[0], 0x2121_2121);
+        assert_eq!(batch.flush(), 2 * PAGE, "disjoint shadow b flushes at end");
+        assert_eq!(b.read_host(pb as u64, 1)[0], 0x4343_4343);
+        let _ = a.copy_back(pa, 64);
         done(pa, Some(a));
         done(pb, Some(b));
     }

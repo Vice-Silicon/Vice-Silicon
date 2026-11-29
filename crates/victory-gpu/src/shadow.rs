@@ -845,9 +845,12 @@ impl Shadow {
         shadow
     }
 
-    #[cfg(test)]
     pub(crate) fn is_aliased(&self) -> bool {
         self.aliased
+    }
+
+    pub(crate) fn has_widened(&self) -> bool {
+        self.has_widened.load(Ordering::Acquire)
     }
 
     /// The view-mark entry (`victory_shader::emit`, "Write marks") of a
@@ -1744,14 +1747,21 @@ pub(crate) fn mark_owners() -> std::collections::HashSet<usize> {
 /// [`mark_owners`], each with its memory (start, bytes):
 /// `VICTORY_PREP_AHEAD=ranges` keeps a preparation off all of it while a
 /// flight marking its writes is in the air.
-pub(crate) fn mark_owner_extents() -> Vec<(usize, usize, usize)> {
+pub(crate) fn mark_owner_extents() -> Vec<(usize, usize, usize, bool)> {
     let mut seen = std::collections::HashSet::new();
     marks()
         .owners
         .values()
         .filter_map(std::sync::Weak::upgrade)
         .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
-        .map(|s| (Arc::as_ptr(&s) as usize, s.start as usize, s.len as usize))
+        .map(|s| {
+            (
+                Arc::as_ptr(&s) as usize,
+                s.start as usize,
+                s.len as usize,
+                s.is_aliased() && !s.has_widened(),
+            )
+        })
         .collect()
 }
 
