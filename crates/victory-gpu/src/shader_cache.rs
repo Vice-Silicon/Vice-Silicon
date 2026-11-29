@@ -311,6 +311,7 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     let apart = options.host_wave32 && !options.halves_rendezvous;
     let cap_barriers = victory_shader::emit::cap_barriers_refused();
     let limits = options.thread_limits;
+    let first_meet = options.host_wave32 && options.halves_rendezvous && options.halves_first_meet;
     if !locks
         && !bias
         && !narrow
@@ -319,10 +320,11 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         && !apart
         && !cap_barriers
         && !limits
+        && !first_meet
     {
         return build();
     }
-    static BUILDS: [OnceLock<[u8; 32]>; 2048] = [const { OnceLock::new() }; 2048];
+    static BUILDS: [OnceLock<[u8; 32]>; 4096] = [const { OnceLock::new() }; 4096];
     let n = usize::from(locks)
         | usize::from(bias) << 1
         | usize::from(narrow) << 2
@@ -333,7 +335,8 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         | usize::from(apart) << 7
         | usize::from(cap_barriers) << 8
         | usize::from(limits) << 9
-        | usize::from(racy) << 10;
+        | usize::from(racy) << 10
+        | usize::from(first_meet) << 11;
     BUILDS[n].get_or_init(|| {
         let mut h = blake3::Hasher::new();
         h.update(build());
@@ -364,7 +367,7 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         if apart {
             h.update(b"no halves rendezvous");
         }
-        if options.host_wave32 && options.halves_rendezvous && options.halves_first_meet {
+        if first_meet {
             h.update(b"halves first-lane meets");
         }
         if cap_barriers {
@@ -928,6 +931,23 @@ mod tests {
         };
         assert_eq!(translation_build(plain), build());
         assert_ne!(translation_build(level0), build());
+    }
+
+    /// First-lane meets between the halves (`VICTORY_HALVES_FIRST_MEET`)
+    /// have cache entries of their own, also when no other workaround is on.
+    #[test]
+    fn the_first_meet_switch_keys_the_cache() {
+        let plain = victory_shader::emit::Options {
+            host_wave32: true,
+            halves_rendezvous: true,
+            ..Default::default()
+        };
+        let meet = victory_shader::emit::Options {
+            halves_first_meet: true,
+            ..plain
+        };
+        assert_eq!(translation_build(plain), build());
+        assert_ne!(translation_build(meet), build());
     }
 
     #[test]
