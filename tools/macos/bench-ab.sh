@@ -12,7 +12,7 @@
 #       --a "VICTORY_TWIN_UAV_READS=0" --b "VICTORY_TWIN_UAV_READS=1" \
 #       [--runs 4] [--frames 300] [--warmup 120] [--replay <jsonl>] [--out <dir>]
 #
-# Then: cargo xtask bench-compare <out dir>
+# Then: cargo xtask bench-compare <out dir> --frames <measured frames>
 set -eu
 cd "$(dirname "$0")/../.."
 root="$PWD"
@@ -60,4 +60,4 @@ while [ "$i" -le "$runs" ]; do
     i=$((i + 1))
 done
 echo "reports in $out"
-cargo xtask bench-compare "$out"
+cargo xtask bench-compare "$out" --frames "$frames"

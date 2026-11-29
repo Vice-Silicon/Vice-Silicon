@@ -83,7 +83,7 @@ fn interval(a: &[f64], b: &[f64], rounds: usize) -> (f64, f64) {
 }
 
 /// The runs of side `side` (`A` or `B`) in `dir`, in name order.
-fn side(dir: &Path, side: char) -> Result<Vec<Run>> {
+fn side(dir: &Path, side: char, expected_frames: Option<u64>) -> Result<Vec<Run>> {
     let mut paths: Vec<_> = std::fs::read_dir(dir)
         .with_context(|| format!("reading {}", dir.display()))?
         .flatten()
@@ -105,19 +105,30 @@ fn side(dir: &Path, side: char) -> Result<Vec<Run>> {
             .to_owned();
         let text =
             std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
-        match parse(&name, &text) {
-            Some(r) => runs.push(r),
-            None => println!("  {name}: device removed or no frame times, left out"),
+        let Some(run) = parse(&name, &text) else {
+            println!("  {name}: device removed or no frame times, left out");
+            continue;
+        };
+        if let Some(expected) = expected_frames
+            && run.frames != expected
+        {
+            let actual = run.frames;
+            println!("  {name}: {actual} frames, expected {expected}, left out");
+            continue;
         }
+        runs.push(run);
     }
     Ok(runs)
 }
 
-pub fn run(dir: &Path) -> Result<()> {
+pub fn run(dir: &Path, expected_frames: Option<u64>) -> Result<()> {
     if let Ok(sets) = std::fs::read_to_string(dir.join("sets.txt")) {
         println!("{}", sets.trim_end());
     }
-    let (a, b) = (side(dir, 'A')?, side(dir, 'B')?);
+    let (a, b) = (
+        side(dir, 'A', expected_frames)?,
+        side(dir, 'B', expected_frames)?,
+    );
     for r in a.iter().chain(&b) {
         println!(
             "  {}: median {:7.1} ms, p95 {:7.1} ms, {} frames",
@@ -178,25 +189,38 @@ mod tests {
     fn compares_a_folder_of_reports() {
         let dir = std::env::temp_dir().join(format!("xtask-bench-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for (name, m) in [
-            ("A1", 343.0),
-            ("A2", 346.0),
-            ("B1", 304.0),
-            ("B2", 308.0),
-            ("warm", 500.0),
+        for (name, m, frames) in [
+            ("A1", 343.0, 300),
+            ("A2", 346.0, 300),
+            ("A3", 12.0, 30),
+            ("B1", 304.0, 300),
+            ("B2", 308.0, 300),
+            ("B3", 500.0, 450),
+            ("warm", 500.0, 300),
         ] {
             std::fs::write(
                 dir.join(format!("{name}.json")),
-                REPORT.replace("338.500", &m.to_string()),
+                REPORT.replace("338.500", &m.to_string()).replace(
+                    "\"world_frames\": 300",
+                    &format!("\"world_frames\": {frames}"),
+                ),
             )
             .unwrap();
         }
-        let a = side(&dir, 'A').unwrap();
+        let a = side(&dir, 'A', Some(300)).unwrap();
         assert_eq!(
             a.iter().map(|r| r.median).collect::<Vec<_>>(),
             [343.0, 346.0]
         );
-        assert!(run(&dir).is_ok());
+        let b = side(&dir, 'B', Some(300)).unwrap();
+        assert_eq!(
+            b.iter().map(|r| r.median).collect::<Vec<_>>(),
+            [304.0, 308.0]
+        );
+        assert_eq!(side(&dir, 'A', None).unwrap().len(), 3);
+        assert!(run(&dir, Some(300)).is_ok());
+        std::fs::remove_file(dir.join("A2.json")).unwrap();
+        assert!(run(&dir, Some(300)).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

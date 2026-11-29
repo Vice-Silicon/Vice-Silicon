@@ -4,6 +4,7 @@ mod bench_compare;
 mod policy;
 mod wide_stores;
 
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -49,6 +50,9 @@ enum Cmd {
     BenchCompare {
         /// The folder of `A<n>.json` and `B<n>.json` reports.
         dir: PathBuf,
+        /// Keep only runs with this many measured frames.
+        #[arg(long)]
+        frames: Option<NonZeroU64>,
     },
 }
 
@@ -65,7 +69,7 @@ fn main() -> Result<()> {
             (Some(image), None) => wide_stores::run(&image),
             (None, None) => unreachable!("clap requires one"),
         },
-        Cmd::BenchCompare { dir } => bench_compare::run(&dir),
+        Cmd::BenchCompare { dir, frames } => bench_compare::run(&dir, frames.map(NonZeroU64::get)),
         Cmd::InstallHooks => {
             let status = Command::new("git")
                 .args(["config", "core.hooksPath", ".githooks"])
