@@ -1,0 +1,25 @@
+# Switches an M5 Pro (64 GB, macOS 27.3) ran the world fastest with on
+# 28 November 2026, measured in docs/m5-pro.md: a median of 265-282 ms a
+# frame standing in the prologue cell, against 292-298 ms without the three
+# heap-sync switches below.
+#
+# Use it with VICTORY_SET=m5pro tools/macos/victory.sh run ... A variable
+# already set in the environment wins over its line here. One NAME=value a
+# line; lines starting with # are skipped.
+
+# Store rewriting and fault tracking, which world runs on main need (README).
+VICTORY_PATCH_MASKED=all
+VICTORY_FAULT_TRACKING=1
+# World loads outlast the title's hang watchdog (#135).
+VICTORY_NO_HANG_WATCHDOG=1
+# Wine's sync objects on Mach semaphores, and the title's queues on a submit
+# thread: together 2.7 % faster a frame on a quiet Mac and about 20 % with
+# another app busy on the CPU.
+WINEMSYNC=1
+VICTORY_ASYNC_SUBMIT=1
+# Heap sync with fast maps, per-page view resolution, disjoint refresh spans
+# and the cached unordered-view census: heap sync 38.5 -> 33 ms and list
+# steps 35.5 -> 28.5 ms a frame, the frame 5.4 % faster (two pairs of runs).
+VICTORY_QUICK_SYNC=1
+VICTORY_DISJOINT_SPANS=1
+VICTORY_CENSUS_FAST=1

@@ -1,0 +1,73 @@
+# Grand Theft Auto VI on an M5 Pro, 28 November 2026
+
+What one tester measured in an evening of runs on an M5 Pro: what stopped the first runs, which switches make a world frame faster, how the benchmark had to change to tell, and where a frame's time goes. Every run is in [`tools/perf/results/m5pro-world-20261128.json`](../tools/perf/results/m5pro-world-20261128.json), with its switches, its settled-scene medians and its report.
+
+The Mac: a MacBook Pro (Mac17,12) with an M5 Pro (18 cores) and 64 GB, on macOS 27.3, with the CrossOver 26.3 Wine that `setup.sh` builds and D3DMetal 4.0 beta 3, on main `2738044`. The game ran with the Series X profile.
+
+Where it ended up: standing still in the prologue cell, a median of 265 to 282 ms a frame (3.5 to 3.8 fps) in five runs, 95th percentile within 8 % of that, at about 4,950 draws a frame, against 292 to 298 ms without the three heap-sync switches below. The switches are collected in `tools/macos/sets/m5pro.txt` (`VICTORY_SET=m5pro`).
+
+## The first runs ended with no crash report
+
+With `VICTORY_FAULT_TRACKING=1` the first runs reached the menus, went black and ended a few minutes later, with no macOS crash report. The log named the cause near its start, among hundreds of other lines:
+
+```
+WARN victory_loader::wide: no list of this image's 256-bit stores: with fault tracking on, Rosetta stops if one of them writes across into a guarded page.
+```
+
+The executable and three title DLLs had no wide-store list in the cache. After `cargo xtask wide-stores --cache <cache>` (117,413 + 122 + 326 + 58 sites, under two minutes), the same switches stayed in the world for over 15 minutes. #721 makes `tools/macos/victory.sh` make missing lists before a fault-tracked run.
+
+## How the runs were measured
+
+As in [m1-max.md](m1-max.md): `VICTORY_KEYS='10-300/5:Enter'` passes the title screen and menus, `VICTORY_INPUT_REPLAY=tools/macos/bench/stand-still.json` keeps the character still, and `VICTORY_BENCH_WARMUP` / `VICTORY_BENCH_EXIT_FRAMES` / `VICTORY_BENCH_OUT` measure and exit. The shader caches were warm. Runs to compare alternated within a round.
+
+### A warm-up counted in frames measures a cheaper scene on the faster side
+
+The first comparisons used `bench-ab.sh` with its 120-frame warm-up. The same switches then gave medians of 340 to 478 ms, and the 95th percentile was about 1.4 times the median. One faster run measured 3,164 draws a frame against the other side's 4,362: its 120 frames ended sooner, while the cell was still streaming in. Frame time follows the draws, so the faster side looked faster still. An A/B that reported `WINEMSYNC=1 VICTORY_ASYNC_SUBMIT=1` as 20 % faster had compared 3,891 against 4,284 draws a frame.
+
+With a warm-up of 450 frames every run measured the settled cell (4,920 to 4,970 draws a frame on average), medians of the same switches were 292 to 298 ms, and the 95th percentile was within 7 % of the median, so a 5 % change shows in two runs a side. #729 makes 450 the default and has `bench-compare` print each run's draws and warn when the sides' differ by more than 5 %. `world_reports_settled` in the results file are medians of the frame-rate lines with at least 4,700 draws a frame.
+
+### Other apps on the CPU slow a frame by up to 40 %
+
+Rounds C2 and D ran while the Spotify app's renderer process took 110 to 125 % of a core. The same switches then took 301 and 383 ms against 266 ms in the round before. Close such apps before measuring (`ps -Ao pcpu,comm -r | head`), and compare only runs from the same round.
+
+## Switches
+
+Medians of single runs (the bench report's `frame_ms.median`), on top of `VICTORY_FAULT_TRACKING=1 VICTORY_PATCH_MASKED=all VICTORY_NO_HANG_WATCHDOG=1 WINEMSYNC=1 VICTORY_ASYNC_SUBMIT=1`:
+
+| Round | Switches | Runs | Frame (ms) | Of it: heap sync, list steps (ms) |
+| --- | --- | --- | --- | --- |
+| A | none | 297.6, 292.5 | | 38.5, 35.5 |
+| A | `VICTORY_QUICK_SYNC=1 VICTORY_DISJOINT_SPANS=1 VICTORY_CENSUS_FAST=1` (Q) | 281.9, 276.5 | **-5.4 %** | 33.2, 28.5 |
+| B | Q | 272.6, 265.1 | | 31.5, 27.4 |
+| B | Q + `VICTORY_SLOT_ONCE=1` | 276.0, 267.6 | +1.1 % | 32.2, **32.0** |
+| B | Q + `VICTORY_SYNC_EARLY=1 VICTORY_PREP_AHEAD=1` | 266.6, 270.4 | -0.1 % | 27.6, 28.7 |
+| C1 | Q | 266.4 | | 31.1, 27.4 |
+| C1 | Q + `VICTORY_HEAP_WALK_CACHE=1 VICTORY_STALE_LEFT=1` | 291.7 | **+9.5 %** | 22.6, 32.7 |
+| C1 | Q + `VICTORY_SYNC_EARLY=1 VICTORY_PREP_AHEAD=ranges` | 278.2 | +4.4 % | 28.2, 30.1 |
+| C1 | Q with `WINEMSYNC=0 VICTORY_ASYNC_SUBMIT=0` | 273.7 (p95 318) | +2.7 % | 32.8, 25.1 |
+| C2 | Q, the same four, with another app on the CPU | 300.8, 380.4, 343.3, 363.7 | | |
+| D | Q against Q + `VICTORY_MAPDATA_BUDGET=40` | 383.1, 383.0 | +0.0 % | |
+
+- **The three heap-sync switches together are the one clear gain**: 5.4 % in both pairs of round A, from shorter heap syncs (the slots' "noting it" step goes from 18.8 to 14.7 ms, their loop from 8.7 to 7.0 ms) and shorter list steps. Draws a frame, dropped draws and warnings were the same as without them (one "slow host submission" in one of six runs, early in the world), and no run had a black or zero-draw frame or lost its device. They had been measured only on synthetic workloads (#689).
+- `VICTORY_SLOT_ONCE=1` makes list steps longer here (27.4 to 32.0 ms): the slots it remembers cost more than the asks they save once the maps are fast. This is the in-game run #695 asked for.
+- `VICTORY_SYNC_EARLY=1` with `VICTORY_PREP_AHEAD=1` moves 4 ms of heap sync but not the frame; `PREP_AHEAD=ranges` and the heap-walk cache with stale-left views are slower.
+- `WINEMSYNC=1` and `VICTORY_ASYNC_SUBMIT=1` help most when the CPU is shared: 2.7 % on a quiet Mac, 21 % with another app busy (round C2).
+
+## Where a frame goes
+
+The frame report of a run with Q (`quick2`, 280 ms a frame): the host GPU works about 96 ms and idles 173 ms, 104 of them while the next submission is prepared and 70 with nothing to run. Preparing takes 97 ms, of it heap sync 33, list steps 28, refreshes 12 and uploads 10. The title's thread waits 84 ms in each `PresentX` for the submit worker to drain (`presents 83.6 + 24.5`).
+
+A 15-second profile of the settled cell (`sample <pid> 15`, 1,300 samples a thread) says the same from the threads' side:
+
+- The `victory-submit` worker is idle most of the time: 68 % of its samples wait on a lock or condition variable and 7 % on a GPU fence. 6 % are in other Wine system calls, half of them reading title memory through the kernel (`NtReadVirtualMemory`), 11 % run VIctory's code and 8 % other code (Wine's and D3DMetal's Windows side).
+- The busiest title thread is 80 % busy: 68 % of its samples are in the title's executable and 4 % in VIctory's code, most of that decoding audio (`silk_decode_frame`, `quant_band`). Five title threads that record command lists are about 35 % busy each, a third of that in VIctory's code, spread over many functions.
+- Of that busiest thread's time in the title's code, 54 % is in `+0x4d9e000` to `+0x4da1000`, near the streaming engine's getter at `+0x4d9eda0` ([m1-max.md](m1-max.md)). The largest part is `+0x4da0750`: for each of a list of points it reads a precomputed triangle index and weights and adds weighted values to three vertices, and where either precomputed array is null it calls `+0x4da09d0`, which tests the point against every triangle of the mesh. With `VICTORY_MAPDATA_BUDGET=40` the share stays 49 %, so a starved streaming budget is not what leaves those arrays null.
+
+So with these switches a world frame is mostly the title's main thread (about 190 ms of its own work) plus its wait in `PresentX` for our preparation (up to about 85 ms). What would gain most from here:
+
+- **Not draining at `PresentX`**: letting the title start its next frame while the worker still prepares the last one. The title paces itself by the flip event (`frame.rs`) and its own fences; VIctory's frame clock ticks once an interval, so when frames take longer than one its flip wait holds the title back less than an interval. The present's own work (transitions, the copy to the window, the black-frame check) would have to run on the worker in queue order.
+- **Why `+0x4da0750` takes the search**: whether a console run has those arrays and something here leaves them null (a refused program, a read-back, a stream not loaded).
+
+### Profiling a Rosetta process
+
+`sample <pid of victory.exe> 15 -file profile.txt` works on the running game, and `tools/perf/sample-report.sh profile.txt [thread ...]` sums it per thread: waiting, in a Wine system call, in VIctory's code (by function) and in other code. Frames in `victory.exe` (loaded at its preferred base, 0x140000000) are named with `llvm-symbolizer` from the release build's line tables. Translated code has no x86 frame of its own, so its samples count for the nearest x86 frame above it. The walk repeats `__wine_syscall_dispatcher` instead of crossing into the Windows side of a system call, and stops above Rust frames, which keep no frame pointers, so only self time is known, not callers. Title code shows as `???` at its mapped address; `image mapped base=` in the log gives the executable's base.
