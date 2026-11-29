@@ -1088,6 +1088,34 @@ impl HostHeap {
         self.note_address(index, Some(view));
     }
 
+    /// Makes slot `index` (a dynamic one) again from `record`, which the
+    /// title wrote at the slot's place in its own table after the slot was
+    /// made, and returns the view recorded. As [`HostHeap::mirror`] makes a
+    /// title slot when it is written and no draw reads it yet: a view of a
+    /// texture the title placed itself stays null, and nothing the view
+    /// needs is made for it. `half`: the shader the slot was made for moves
+    /// halves through it, so a 16-bit float or signed buffer view is made
+    /// as its unsigned twin ([`half_view`]), as when the table was made.
+    pub(crate) fn remake_at(&self, index: u32, record: [u32; 3], half: bool) -> Option<ViewPin> {
+        let [tag, i, generation] = record;
+        let Some(view) = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten() else {
+            self.make_null(index);
+            return None;
+        };
+        if is_placed_texture(&view) {
+            null_for(&view, self.cpu(index));
+            self.keep(index, None);
+            self.set_stride(index, Some(&view));
+            self.set_mark(index, None);
+            self.note_address(index, Some(&view));
+        } else if let Some(twin) = half.then(|| half_view(&view)).flatten() {
+            self.make_at(index, &twin);
+        } else {
+            self.make_at(index, &view);
+        }
+        Some(view)
+    }
+
     /// Makes slot `index` (a dynamic one) a raw view, shader resource or
     /// unordered access (`uav`), of `bytes` of `buffer` from byte `first`
     /// (both multiples of 4), which it holds; a null one for no buffer, or

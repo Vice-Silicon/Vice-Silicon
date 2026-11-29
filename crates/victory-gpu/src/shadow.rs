@@ -666,11 +666,12 @@ impl Shadow {
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
-    /// and keeps the copy alive until the list is reset.
-    pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+    /// and keeps the copy alive until the list is reset. Whether the list
+    /// had not asked for them since its last title copy.
+    pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) -> bool {
         self.touch();
         let len = len.min(self.start + self.len - address);
-        list.defer_refresh(self, address as usize, len as usize);
+        list.defer_refresh(self, address as usize, len as usize)
     }
 
     /// A view or a list asks for the copy in this frame. The refresh of

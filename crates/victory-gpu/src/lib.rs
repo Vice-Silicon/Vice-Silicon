@@ -60,6 +60,9 @@ pub mod dxgi;
 pub mod external;
 pub mod fence;
 pub mod frame;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod fresh;
 #[cfg(windows)]
 mod heap_worker;
 #[cfg(any(windows, test))]
@@ -97,6 +100,9 @@ mod recent;
 // The capture format is plain std: read, and tested, everywhere.
 pub mod replay;
 pub mod resource;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod rewritten;
 pub mod root;
 #[cfg(windows)]
 mod sampler;

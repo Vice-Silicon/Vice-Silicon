@@ -78,7 +78,8 @@ impl ValueWait {
 pub(crate) struct BatchFlags {
     /// Writes into title CPU memory during deferred prep (`Step::Copy`, `Step::Move`).
     pub(crate) has_title_copy: bool,
-    /// Reads CPU title memory during deferred prep (`Step::Copy`, `Step::Move`, `Step::Fill`).
+    /// Reads CPU title memory during deferred prep (`Step::Copy`, `Step::Move`, `Step::Fill`,
+    /// `Step::Snapshot`).
     pub(crate) has_cpu_read: bool,
     /// Records GPU shader writes to a shadow buffer (`Step::GpuWrite`).
     pub(crate) has_gpu_write: bool,
@@ -220,6 +221,43 @@ impl<S> Held<S> {
 /// Predicate checking whether a ready segment can join the in-progress coalesced piece.
 pub(crate) type CanJoin<'a, S> = &'a dyn Fn(&[(S, bool)], &S) -> bool;
 
+/// The segments the per-queue pump ran as one piece from the head of
+/// `items`, a segment: it, then each segment after it with no waits, across
+/// fence Waits that already hold, up to the queue's next Signal, segment with
+/// waits, or Wait that does not hold.
+fn run_from_head<'a, S>(
+    items: &'a Fifo<S>,
+    fence: &'a dyn Fn(usize) -> u64,
+) -> impl Iterator<Item = &'a S> + 'a {
+    items
+        .iter()
+        .enumerate()
+        .map_while(move |(i, (item, ..))| match item {
+            Item::Segment(s, waits) if i == 0 || waits.is_empty() => Some(Some(s)),
+            Item::FenceWait(f, v) if i > 0 && fence(*f) >= *v => Some(None),
+            _ => None,
+        })
+        .flatten()
+}
+
+/// Whether the run from the head of `items` ([`run_from_head`]) may join
+/// `piece`, `can_join` asked of each of its segments against the piece as
+/// it is (not of one another, which the per-queue pump ran together): the
+/// count of its segments if so.
+fn run_joins<S>(
+    items: &Fifo<S>,
+    fence: &dyn Fn(usize) -> u64,
+    piece: &[(S, bool)],
+    can_join: CanJoin<'_, S>,
+) -> Option<usize> {
+    let mut segments = 0;
+    let joins = run_from_head(items, fence).all(|s| {
+        segments += 1;
+        can_join(piece, s)
+    });
+    joins.then_some(segments)
+}
+
 /// What the pump needs from the outside world.
 pub(crate) struct World<'a, S> {
     /// A memory value (address, bytes).
@@ -343,6 +381,11 @@ impl<S> Held<S> {
     /// earlier segment's deferred bottom-of-pipe write in the same piece to
     /// join behind a global UAV barrier (subject to `can_join`), and deferring
     /// mid-piece `Item::Signal`s until immediately after the piece completes.
+    /// Where the per-queue pump ran the piece first (before a segment with
+    /// waits, and before a Signal, deferred here) or the piece holds another
+    /// queue's work, `can_join` is asked of the whole run the per-queue pump
+    /// kept together from there ([`run_from_head`]): it joins whole or starts
+    /// the next piece whole.
     fn pump_coalesced(&mut self, w: &mut World<S>) -> Pumped {
         enum Decision {
             Blocked,
@@ -372,14 +415,22 @@ impl<S> Held<S> {
         let mut piece: Vec<(S, bool)> = Vec::new();
         let mut pending_signals: Vec<(usize, u64)> = Vec::new();
         let mut last_queue: Option<usize> = None;
+        // The queues a Signal of which waits behind the piece: the per-queue
+        // pump ran the work before a queue's Signal first, so each later
+        // segment of that queue is a join boundary until the piece runs, but
+        // for the run asked whole at the first of them.
+        let mut signalled: Vec<usize> = Vec::new();
         loop {
             let mut moved = false;
             for (queue, items) in &mut self.queues {
                 let mut pending_fence_barrier = false;
+                // Segments of a run asked whole at its first that are still
+                // to be taken, with no question.
+                let mut asked = 0usize;
                 loop {
                     let decision = match items.front_mut() {
                         None => Decision::Blocked,
-                        Some((Item::Segment(seg, waits), since, fresh)) => {
+                        Some((Item::Segment(_, waits), since, fresh)) => {
                             let mut ok = true;
                             let mut via_bop = 0u32;
                             let mut unknown = 0u32;
@@ -396,28 +447,47 @@ impl<S> Held<S> {
                                     None => unknown += 1,
                                 }
                             }
-                            // Only check `can_join` when crossing a join boundary (another queue,
-                            // a BoP-satisfied wait, or a deferred-signal fence wait). Consecutive
-                            // ready segments on the same queue already ran together in one host
-                            // submission in legacy mode and must never be shredded by `can_join`.
-                            let is_join_boundary = !piece.is_empty()
+                            // Only check `can_join` when crossing a join boundary: another
+                            // queue, a segment with waits (held already or by a BoP write of
+                            // the piece), a deferred-signal fence wait, or a deferred Signal of
+                            // this queue. The per-queue pump ran the piece first at each of
+                            // them but the first. It is asked of the whole run that pump kept
+                            // together from there, whose later segments are then taken with no
+                            // question: consecutive ready segments on the same queue with
+                            // neither a Signal nor a wait between already ran together in one
+                            // host submission in legacy mode and must never be shredded by
+                            // `can_join`.
+                            let is_join_boundary = asked == 0
+                                && !piece.is_empty()
                                 && (last_queue != Some(*queue)
-                                    || via_bop > 0
-                                    || pending_fence_barrier);
+                                    || !waits.is_empty()
+                                    || pending_fence_barrier
+                                    || signalled.contains(queue));
                             if !ok {
                                 *fresh = false;
                                 done.unknown += unknown;
                                 Decision::Blocked
-                            } else if is_join_boundary && !(w.can_join)(&piece, seg) {
-                                Decision::FlushFirst
                             } else {
-                                if !*fresh {
-                                    done.waited.push((*queue, since.elapsed()));
+                                let waited = (!*fresh).then(|| since.elapsed());
+                                let run = if is_join_boundary {
+                                    run_joins(items, w.fence, &piece, w.can_join)
+                                } else {
+                                    Some(asked)
+                                };
+                                match run {
+                                    None => Decision::FlushFirst,
+                                    Some(run) => {
+                                        asked = run.saturating_sub(1);
+                                        if let Some(waited) = waited {
+                                            done.waited.push((*queue, waited));
+                                        }
+                                        done.unknown += unknown;
+                                        done.coalesced_bop_waits += via_bop;
+                                        let barrier = via_bop > 0
+                                            || std::mem::take(&mut pending_fence_barrier);
+                                        Decision::TakeSegment(barrier)
+                                    }
                                 }
-                                done.unknown += unknown;
-                                done.coalesced_bop_waits += via_bop;
-                                let barrier = via_bop > 0 || std::mem::take(&mut pending_fence_barrier);
-                                Decision::TakeSegment(barrier)
                             }
                         }
                         Some((Item::Signal(..), ..)) => Decision::TakeSignal,
@@ -441,6 +511,7 @@ impl<S> Held<S> {
                         Decision::FlushFirst => {
                             done.hazard_splits += 1;
                             flush(&mut piece, &mut pending_signals, &mut last_queue, w, &mut done);
+                            signalled.clear();
                             pending_fence_barrier = false;
                             moved = true;
                             continue;
@@ -460,6 +531,9 @@ impl<S> Held<S> {
                                     (w.signal)(fence, value);
                                 } else {
                                     pending_signals.push((fence, value));
+                                    if !signalled.contains(queue) {
+                                        signalled.push(*queue);
+                                    }
                                 }
                             }
                         }
@@ -475,6 +549,7 @@ impl<S> Held<S> {
                             // signals included; nothing joins across it.
                             moved = true;
                             flush(&mut piece, &mut pending_signals, &mut last_queue, w, &mut done);
+                            signalled.clear();
                             pending_fence_barrier = false;
                             if let Some((Item::Action(act), ..)) = items.pop_front() {
                                 act();
@@ -488,6 +563,7 @@ impl<S> Held<S> {
                     break;
                 }
                 flush(&mut piece, &mut pending_signals, &mut last_queue, w, &mut done);
+                signalled.clear();
             }
         }
         self.queues.retain(|(_, items)| !items.is_empty());
@@ -515,7 +591,9 @@ impl<S> Held<S> {
     /// When `coalesce` is `true`, accumulates ready segments across all
     /// non-running queues (including segments whose memory waits are satisfied
     /// by an earlier segment's deferred bottom-of-pipe writes via `will_write`,
-    /// gated at cross-queue / BoP / fence-wait boundaries by `can_join`) and
+    /// gated at cross-queue / waits / fence-wait boundaries, and after a
+    /// deferred Signal of the segment's own queue, by `can_join` asked of the
+    /// whole run the per-queue pump kept together from there) and
     /// defers mid-batch `Item::Signal`s into `Ready::Segments::signals`.
     /// When [`Ready::Segments`] is returned, the caller must call
     /// [`Self::finish_running`] with `queues` once the submission call returns.
@@ -540,6 +618,9 @@ impl<S> Held<S> {
         let mut hazard_splits = 0u32;
         let mut last_queue: Option<usize> = None;
         let mut split_now = false;
+        // As in `pump_coalesced`: the queues a Signal of which waits behind
+        // the piece, each later segment of which is a join boundary.
+        let mut signalled: Vec<usize> = Vec::new();
 
         let mark_touched = |touched: &mut Vec<usize>, q: usize| {
             if !touched.contains(&q) {
@@ -555,6 +636,9 @@ impl<S> Held<S> {
                 }
                 let mut pending_fence_barrier = false;
                 let mut popped_pending_waits: Vec<(Item<S>, Instant, bool)> = Vec::new();
+                // As in `pump_coalesced`: segments of a run asked whole at its
+                // first that are still to be taken.
+                let mut asked = 0usize;
                 loop {
                     match items.front_mut() {
                         None => break,
@@ -601,11 +685,14 @@ impl<S> Held<S> {
                             if let Some((Item::Signal(f, v), ..)) = items.pop_front() {
                                 popped_pending_waits.clear();
                                 signals.push((f, v));
+                                if !signalled.contains(queue) {
+                                    signalled.push(*queue);
+                                }
                                 mark_touched(&mut queues_touched, *queue);
                                 moved = true;
                             }
                         }
-                        Some((Item::Segment(seg, waits), since, fresh)) => {
+                        Some((Item::Segment(_, waits), since, fresh)) => {
                             let mut ok = true;
                             let mut via_bop = 0u32;
                             let mut seg_unknown = 0u32;
@@ -626,10 +713,12 @@ impl<S> Held<S> {
                                     None => seg_unknown += 1,
                                 }
                             }
-                            let is_join_boundary = !piece.is_empty()
+                            let is_join_boundary = asked == 0
+                                && !piece.is_empty()
                                 && (last_queue != Some(*queue)
-                                    || via_bop > 0
-                                    || pending_fence_barrier);
+                                    || !waits.is_empty()
+                                    || pending_fence_barrier
+                                    || signalled.contains(queue));
                             if !ok {
                                 *fresh = false;
                                 unknown += seg_unknown;
@@ -638,16 +727,23 @@ impl<S> Held<S> {
                                 }
                                 break;
                             }
-                            if is_join_boundary && !can_join(&piece, seg) {
+                            let waited_for = (!*fresh).then(|| since.elapsed());
+                            let run = if is_join_boundary {
+                                run_joins(items, fence, &piece, can_join)
+                            } else {
+                                Some(asked)
+                            };
+                            let Some(run) = run else {
                                 hazard_splits += 1;
                                 split_now = true;
                                 for entry in popped_pending_waits.drain(..).rev() {
                                     items.push_front(entry);
                                 }
                                 break;
-                            }
-                            if !*fresh {
-                                waited.push((*queue, since.elapsed()));
+                            };
+                            asked = run.saturating_sub(1);
+                            if let Some(waited_for) = waited_for {
+                                waited.push((*queue, waited_for));
                             }
                             unknown += seg_unknown;
                             coalesced_bop_waits += via_bop;
@@ -1498,5 +1594,438 @@ mod tests {
         }
         held.finish_running(&[3]);
         assert!(held.is_empty());
+    }
+
+    /// Two submissions of one queue, the title's Signal between them, both
+    /// held and ready together. The first holds a shader's writes
+    /// (`has_gpu_write`); the second reads title memory when its steps run
+    /// (`has_cpu_read`: a copy or a fill). The
+    /// per-queue pump runs the first, signals, then runs the second: what
+    /// the shader wrote is in title memory when the second is prepared. The
+    /// coalesced pump defers the Signal; the second then joins the first's
+    /// piece only where `can_join` lets it, which it does not here, so it
+    /// is prepared after the first's shaders ran, as before #419.
+    #[test]
+    fn a_later_submission_of_a_queue_reading_title_memory_is_not_joined_behind_a_shaders_writes() {
+        let flags = |fake: &RefCell<Fake>| {
+            let mut f = fake.borrow_mut();
+            f.flags.insert(
+                "writer",
+                BatchFlags {
+                    has_gpu_write: true,
+                    ..Default::default()
+                },
+            );
+            f.flags.insert(
+                "fill",
+                BatchFlags {
+                    has_cpu_read: true,
+                    ..Default::default()
+                },
+            );
+        };
+        let submissions = |held: &mut Held<&'static str>| {
+            held.push(1, Item::Segment("writer", vec![]));
+            held.push(1, Item::Signal(5, 1));
+            held.push(1, Item::Segment("fill", vec![]));
+            held.push(1, Item::Signal(5, 2));
+        };
+        let apart = ["run: writer", "signal 5 1", "run: fill", "signal 5 2"];
+
+        // As before #419 (`VICTORY_COALESCE_PIECES=0`): two pieces.
+        let fake = RefCell::new(Fake::default());
+        flags(&fake);
+        let mut held = Held::default();
+        submissions(&mut held);
+        let p = pump(&mut held, &fake);
+        assert_eq!(fake.borrow().log, apart, "the per-queue pump");
+        assert_eq!(p.pieces, 2);
+
+        // Coalesced: the same two pieces are expected, the second's read of
+        // title memory coming after the first's shaders ran.
+        let fake = RefCell::new(Fake::default());
+        flags(&fake);
+        let mut held = Held::default();
+        submissions(&mut held);
+        let p = pump_coalesced(&mut held, &fake);
+        assert_eq!(
+            fake.borrow().log,
+            apart,
+            "the coalesced pump: one piece, and no join asked ({} hazard splits)",
+            p.hazard_splits
+        );
+        assert_eq!((p.pieces, p.hazard_splits), (2, 1));
+    }
+
+    /// Flags of the segments of [`a_later_submissions_lists_behind_a_signal_each_ask_the_join`]
+    /// and its kin: one whose shaders write, one with neither a read of title
+    /// memory nor a write, and one that reads title memory when its steps run.
+    fn writer_plain_reader(fake: &RefCell<Fake>) {
+        let mut f = fake.borrow_mut();
+        let flags = [
+            (
+                "writer",
+                BatchFlags {
+                    has_gpu_write: true,
+                    ..Default::default()
+                },
+            ),
+            ("plain", BatchFlags::default()),
+            (
+                "reader",
+                BatchFlags {
+                    has_cpu_read: true,
+                    ..Default::default()
+                },
+            ),
+        ];
+        f.flags.extend(flags);
+    }
+
+    /// The same where the later submission's first list neither reads title
+    /// memory nor writes, and a later list of it reads title memory (a list
+    /// that copies is rarely a submission's first). The join is asked
+    /// of every list of the queue's run behind its deferred Signal, not the
+    /// first alone, and the run joins or not whole: the reader and the list
+    /// before it start a piece after the writer's, as the per-queue pump ran
+    /// them.
+    #[test]
+    fn a_later_submissions_lists_behind_a_signal_each_ask_the_join() {
+        let fake = RefCell::new(Fake::default());
+        writer_plain_reader(&fake);
+        let mut held = Held::default();
+        held.push(1, Item::Segment("writer", vec![]));
+        held.push(1, Item::Signal(5, 1));
+        held.push(1, Item::Segment("plain", vec![]));
+        held.push(1, Item::Segment("reader", vec![]));
+        held.push(1, Item::Signal(5, 2));
+        let p = pump_coalesced(&mut held, &fake);
+        assert_eq!(
+            fake.borrow().log,
+            [
+                "run: writer",
+                "signal 5 1",
+                "run: plain reader",
+                "signal 5 2"
+            ]
+        );
+        assert_eq!((p.pieces, p.hazard_splits), (2, 1));
+
+        // Without a Signal between them the two are one submission of the
+        // title's as far as the pump knows: never split, as before #419.
+        let fake = RefCell::new(Fake::default());
+        writer_plain_reader(&fake);
+        let mut held = Held::default();
+        for s in ["writer", "plain", "reader"] {
+            held.push(1, Item::Segment(s, vec![]));
+        }
+        let p = pump_coalesced(&mut held, &fake);
+        assert_eq!(fake.borrow().log, ["run: writer plain reader"]);
+        assert_eq!((p.pieces, p.hazard_splits), (1, 0));
+    }
+
+    /// `take_ready_with`, which the submission worker pumps with (#447),
+    /// asks the join behind a deferred Signal of the same queue as the pump
+    /// does: the writer goes with the Signal, and the two lists after it are
+    /// the next batch, together.
+    #[test]
+    fn take_ready_asks_the_join_behind_a_signal_of_the_same_queue() {
+        let fake = RefCell::new(Fake::default());
+        writer_plain_reader(&fake);
+        let f = fake.borrow();
+        let mut held = Held::default();
+        held.push(1, Item::Segment("writer", vec![]));
+        held.push(1, Item::Signal(5, 1));
+        held.push(1, Item::Segment("plain", vec![]));
+        held.push(1, Item::Segment("reader", vec![]));
+        held.push(1, Item::Signal(5, 2));
+        let read = |_: u64, _| Some(0u64);
+        let fence = |_: usize| 0u64;
+        let no_write = |_: &&str, _: &ValueWait| false;
+        let can_join = |piece: &[(&str, bool)], next: &&str| {
+            let existing = piece
+                .iter()
+                .fold(BatchFlags::default(), |acc, (s, _)| acc.merge(f.flags[s]));
+            can_join_batch(existing, f.flags[next], piece.len(), 64)
+        };
+        let mut batches = Vec::new();
+        while let Some(ready) = held.take_ready_with(&read, &fence, &no_write, &can_join, true) {
+            match ready {
+                Ready::Segments {
+                    queues,
+                    segments,
+                    signals,
+                    hazard_splits,
+                    ..
+                } => {
+                    batches.push((segments, signals, hazard_splits));
+                    held.finish_running(&queues);
+                }
+                Ready::Signal { .. } => panic!("no signal stands alone here"),
+                Ready::Action(_) => panic!("no action here"),
+            }
+        }
+        assert_eq!(
+            batches,
+            [
+                (vec![("writer", false)], vec![(5, 1)], 1),
+                (vec![("plain", false), ("reader", false)], vec![(5, 2)], 0),
+            ]
+        );
+        assert!(held.is_empty());
+    }
+
+    /// Whether, in a log of `Fake`, the piece holding `reader` runs after the
+    /// piece holding `writer` (what the shaders wrote is then in title memory
+    /// when the reader's steps run).
+    fn runs_after(log: &[String], writer: &str, reader: &str) -> bool {
+        let piece = |name: &str| {
+            log.iter().position(|l| {
+                l.strip_prefix("run: ").is_some_and(|names| {
+                    names.split(' ').any(|s| s.trim_start_matches('|') == name)
+                })
+            })
+        };
+        matches!((piece(writer), piece(reader)), (Some(w), Some(r)) if w < r)
+    }
+
+    /// Two lists of one queue, no Signal between them; the second starts with
+    /// a wait whose value is already in memory (the title's compute lists
+    /// start with one). The per-queue pump runs the work before a segment
+    /// with waits first, so the second is prepared after the first's shaders
+    /// ran. The coalesced pump and `take_ready_with` took it into the first's
+    /// piece with no `can_join` asked, as neither another queue, nor a wait
+    /// held by the piece, nor a deferred Signal is between them; a segment
+    /// with waits is now a join boundary in both, as it was a place where
+    /// the per-queue pump ran the piece first.
+    #[test]
+    fn a_later_list_of_a_queue_behind_a_wait_that_holds_is_not_joined_behind_a_shaders_writes() {
+        let setup = || {
+            let fake = RefCell::new(Fake::default());
+            {
+                let mut f = fake.borrow_mut();
+                f.memory.insert(0x100, 1);
+                f.flags.insert(
+                    "writer",
+                    BatchFlags {
+                        has_gpu_write: true,
+                        ..Default::default()
+                    },
+                );
+                f.flags.insert(
+                    "reader",
+                    BatchFlags {
+                        has_cpu_read: true,
+                        ..Default::default()
+                    },
+                );
+            }
+            let mut held = Held::default();
+            held.push(1, Item::Segment("writer", vec![]));
+            held.push(1, Item::Segment("reader", vec![ge(0x100, 1)]));
+            (fake, held)
+        };
+
+        // The per-queue pump: two pieces.
+        let (fake, mut held) = setup();
+        let p = pump(&mut held, &fake);
+        assert_eq!(
+            fake.borrow().log,
+            ["run: writer", "run: reader"],
+            "the per-queue pump"
+        );
+        assert_eq!(p.pieces, 2);
+
+        // `take_ready_with`, coalescing (the submission worker, and the pump
+        // under VICTORY_FLIGHT1).
+        let (fake, mut held) = setup();
+        let mut batches: Vec<Vec<(&str, bool)>> = Vec::new();
+        {
+            let f = fake.borrow();
+            let read = |a: u64, _| Some(*f.memory.get(&a).unwrap_or(&0));
+            let fence = |_: usize| 0u64;
+            let no_write = |_: &&str, _: &ValueWait| false;
+            let can_join = |piece: &[(&str, bool)], next: &&str| {
+                let existing = piece
+                    .iter()
+                    .fold(BatchFlags::default(), |acc, (s, _)| acc.merge(f.flags[s]));
+                can_join_batch(existing, f.flags[next], piece.len(), 64)
+            };
+            while let Some(ready) = held.take_ready_with(&read, &fence, &no_write, &can_join, true)
+            {
+                if let Ready::Segments {
+                    queues, segments, ..
+                } = ready
+                {
+                    batches.push(segments);
+                    held.finish_running(&queues);
+                }
+            }
+        }
+
+        // The coalesced pump.
+        let (fake, mut held) = setup();
+        let p = pump_coalesced(&mut held, &fake);
+        let log = fake.borrow().log.clone();
+        assert!(
+            runs_after(&log, "writer", "reader") && batches.len() == 2,
+            "the coalesced pump: {log:?}, {} hazard splits; take_ready_with: {batches:?}",
+            p.hazard_splits
+        );
+    }
+
+    /// A queue waits for a fence that another queue signals behind a segment
+    /// whose shaders write; the waiting queue's second list reads title
+    /// memory when its steps run. The per-queue pump runs the writer, gives
+    /// the Signal, then runs both lists of the waiting queue. The coalesced
+    /// pump asked `can_join` of the waiting queue's first list only (another
+    /// queue, a fence wait held by a deferred Signal) and took the second
+    /// into the piece with no question; it now asks it of both, the run the
+    /// per-queue pump kept together.
+    #[test]
+    fn a_later_list_waiting_on_a_deferred_signal_is_not_joined_behind_a_shaders_writes() {
+        let setup = || {
+            let fake = RefCell::new(Fake::default());
+            writer_plain_reader(&fake);
+            let mut held = Held::default();
+            held.push(2, Item::FenceWait(5, 1));
+            held.push(2, Item::Segment("plain", vec![]));
+            held.push(2, Item::Segment("reader", vec![]));
+            held.push(1, Item::Segment("writer", vec![]));
+            held.push(1, Item::Signal(5, 1));
+            (fake, held)
+        };
+        let (fake, mut held) = setup();
+        pump(&mut held, &fake);
+        assert_eq!(
+            fake.borrow().log,
+            ["run: writer", "signal 5 1", "run: plain reader"],
+            "the per-queue pump"
+        );
+
+        let (fake, mut held) = setup();
+        let p = pump_coalesced(&mut held, &fake);
+        let log = fake.borrow().log.clone();
+        assert!(
+            runs_after(&log, "writer", "reader"),
+            "the coalesced pump: {log:?}, {} hazard splits",
+            p.hazard_splits
+        );
+    }
+
+    /// The hardest shape for the join, and the title's: a compute queue whose
+    /// lists start with a wait, ready behind another queue's list whose
+    /// shaders write. Its first list waits for the value that list writes at
+    /// its end and joins it behind a barrier, as before. Its second starts
+    /// with a wait that already holds and its shaders write; its third has no
+    /// wait and reads title memory (a list that copies). The per-queue
+    /// pump ran "g", "c0", then "c1 c2" together. Asking the segment with the
+    /// wait alone lets "c2" in behind "g" with no question; asking "c1" and
+    /// "c2" each as it comes splits "c1 c2", which that pump kept together.
+    /// The run is asked whole at "c1" and starts the next piece whole.
+    ///
+    /// And where a run asked whole may join, its later lists are not asked
+    /// again behind the earlier ones: "c1 c2" behind a Signal joins "a".
+    #[test]
+    fn a_run_the_per_queue_pump_kept_together_joins_whole_or_starts_the_next_piece_whole() {
+        let write = BatchFlags {
+            has_gpu_write: true,
+            ..Default::default()
+        };
+        let read = BatchFlags {
+            has_cpu_read: true,
+            ..Default::default()
+        };
+        let setup = || {
+            let fake = RefCell::new(Fake::default());
+            {
+                let mut f = fake.borrow_mut();
+                f.memory.insert(0x200, 1);
+                f.writes.insert("g", vec![(0x100, 1)]);
+                f.flags.extend([("g", write), ("c1", write), ("c2", read)]);
+            }
+            let mut held = Held::default();
+            held.push(1, Item::Segment("g", vec![]));
+            held.push(2, Item::Segment("c0", vec![ge(0x100, 1)]));
+            held.push(2, Item::Segment("c1", vec![ge(0x200, 1)]));
+            held.push(2, Item::Segment("c2", vec![]));
+            (fake, held)
+        };
+
+        let (fake, mut held) = setup();
+        let p = pump(&mut held, &fake);
+        assert_eq!(
+            fake.borrow().log,
+            ["run: g", "run: c0", "run: c1 c2"],
+            "the per-queue pump"
+        );
+        assert_eq!(p.pieces, 3);
+
+        let (fake, mut held) = setup();
+        let p = pump_coalesced(&mut held, &fake);
+        assert_eq!(
+            fake.borrow().log,
+            ["run: g |c0", "run: c1 c2"],
+            "the coalesced pump"
+        );
+        assert_eq!(
+            (p.pieces, p.hazard_splits, p.coalesced_bop_waits),
+            (2, 1, 1)
+        );
+
+        let (fake, mut held) = setup();
+        let mut batches = Vec::new();
+        {
+            let f = fake.borrow();
+            let read = |a: u64, _| Some(*f.memory.get(&a).unwrap_or(&0));
+            let fence = |_: usize| 0u64;
+            let will_write = |s: &&str, w: &ValueWait| *s == "g" && w.address == 0x100;
+            let can_join = |piece: &[(&str, bool)], next: &&str| {
+                let flags = |s: &str| f.flags.get(s).copied().unwrap_or_default();
+                let existing = piece
+                    .iter()
+                    .fold(BatchFlags::default(), |acc, (s, _)| acc.merge(flags(s)));
+                can_join_batch(existing, flags(next), piece.len(), 64)
+            };
+            while let Some(ready) =
+                held.take_ready_with(&read, &fence, &will_write, &can_join, true)
+            {
+                if let Ready::Segments {
+                    queues,
+                    segments,
+                    hazard_splits,
+                    ..
+                } = ready
+                {
+                    batches.push((segments, hazard_splits));
+                    held.finish_running(&queues);
+                }
+            }
+        }
+        assert_eq!(
+            batches,
+            [
+                (vec![("g", false), ("c0", true)], 1),
+                (vec![("c1", false), ("c2", false)], 0)
+            ],
+            "take_ready_with"
+        );
+
+        let fake = RefCell::new(Fake::default());
+        fake.borrow_mut()
+            .flags
+            .extend([("c1", write), ("c2", read)]);
+        let mut held = Held::default();
+        held.push(1, Item::Segment("a", vec![]));
+        held.push(1, Item::Signal(5, 1));
+        held.push(1, Item::Segment("c1", vec![]));
+        held.push(1, Item::Segment("c2", vec![]));
+        held.push(1, Item::Signal(5, 2));
+        let p = pump_coalesced(&mut held, &fake);
+        assert_eq!(
+            fake.borrow().log,
+            ["run: a c1 c2", "signal 5 1", "signal 5 2"]
+        );
+        assert_eq!((p.pieces, p.hazard_splits), (1, 0));
     }
 }

@@ -86,6 +86,11 @@ pub(crate) fn coalesce_intervals(
 pub(crate) struct Ranges(SmallVec<[(usize, usize); 1]>);
 
 impl Ranges {
+    /// No ranges (for a static).
+    pub(crate) const fn new() -> Self {
+        Ranges(SmallVec::new_const())
+    }
+
     /// The ranges, in order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.0.iter().copied()
@@ -94,6 +99,12 @@ impl Ranges {
     /// The ranges as a slice, for a caller that hands them to one call.
     pub(crate) fn as_slice(&self) -> &[(usize, usize)] {
         &self.0
+    }
+
+    /// Whether the set holds any byte of `[from, to)`.
+    pub(crate) fn overlaps(&self, from: usize, to: usize) -> bool {
+        let first = self.0.partition_point(|&(_, end)| end <= from);
+        from < to && self.0.get(first).is_some_and(|&(start, _)| start < to)
     }
 
     /// Adds `[from, to)`, joined with the ranges that overlap it or lie
@@ -377,6 +388,17 @@ mod tests {
             Ranges::default().missing(3, 9).collect::<Vec<_>>(),
             [(3, 9)]
         );
+    }
+
+    #[test]
+    fn overlapping_is_sharing_a_byte() {
+        let r = set(&[(10, 20), (30, 40)]);
+        assert!(r.overlaps(19, 25) && r.overlaps(0, 11) && r.overlaps(35, 36));
+        assert!(r.overlaps(0, 100), "around both");
+        assert!(!r.overlaps(20, 30), "between them, touching both");
+        assert!(!r.overlaps(0, 10) && !r.overlaps(40, 50));
+        assert!(!r.overlaps(15, 15), "no bytes asked for");
+        assert!(!Ranges::new().overlaps(0, usize::MAX));
     }
 
     /// Every operation against a bitmap, on a long run of random ones.

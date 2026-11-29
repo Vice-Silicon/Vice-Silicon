@@ -1701,6 +1701,71 @@ pub(crate) mod tests {
         host.execute_with_barriers(&[&producer, &consumer], &[false, true]);
         assert_eq!(word, 9);
     }
+
+    /// A list holding a snapshot of constants (`crate::rewritten`) reads
+    /// title memory when its steps run, as one holding a fill does: where
+    /// held pieces are joined (#419) it does not follow, across a wait, a
+    /// segment whose shaders write, whose writes are in title memory only
+    /// once that segment has run. A list that reads its constants in place,
+    /// or whose table follows the title's slots, holds no such copy.
+    #[test]
+    fn a_list_with_a_snapshot_of_constants_joins_no_piece_after_a_shaders_writes() {
+        use crate::hold::{BatchFlags, can_join_batch};
+        let Some(host) = host() else { return };
+        let (Ok(writer), Ok(in_place), Ok(snapshot)) =
+            (host.new_list(), host.new_list(), host.new_list())
+        else {
+            return;
+        };
+        let p = crate::watch::tests::pool(1);
+        crate::shadow::register(p, p as u64, crate::watch::PAGE as u64);
+        let shadow = crate::shadow::find(p as u64, crate::watch::PAGE as u64).expect("shadow");
+
+        writer.defer_gpu_write(&shadow, p, 256, false);
+        let wrote = writer.batch_flags();
+        assert_eq!(
+            wrote,
+            BatchFlags {
+                has_gpu_write: true,
+                ..Default::default()
+            }
+        );
+
+        in_place.defer_constant(p, 32);
+        in_place.defer_table(|_| {});
+        assert_eq!(in_place.deferred_steps(), 2);
+        assert_eq!(
+            in_place.batch_flags(),
+            BatchFlags::default(),
+            "no copy of title memory"
+        );
+        assert!(can_join_batch(wrote, in_place.batch_flags(), 1, 64));
+
+        assert!(
+            snapshot.snapshot(p as u64, 32).is_some(),
+            "scratch for a snapshot"
+        );
+        let read = snapshot.batch_flags();
+        assert_eq!(
+            read,
+            BatchFlags {
+                has_cpu_read: true,
+                ..Default::default()
+            },
+            "as a fill"
+        );
+        assert!(
+            !can_join_batch(wrote, read, 1, 64),
+            "not after a shader's writes"
+        );
+        assert!(can_join_batch(read, wrote, 1, 64), "a writer may follow it");
+        assert!(can_join_batch(in_place.batch_flags(), read, 1, 64));
+
+        for list in [&writer, &in_place, &snapshot] {
+            list.close();
+        }
+        crate::shadow::unregister(p, p as u64);
+    }
 }
 
 /// Monotonic command-list mutation epoch shared across all [`HostList`]s so
@@ -2348,12 +2413,26 @@ enum Step {
     Move(usize, usize, usize),
     /// A copy of title memory into the list's own upload memory.
     Fill(usize, usize, usize),
+    /// As `Fill`, of constants a view in a table reads in place of its
+    /// buffer's host copy, which a later copy of the submission rewrites
+    /// (`crate::rewritten`).
+    Snapshot(usize, usize, usize),
+    /// A constant view in a table reads a range (address, bytes) in its
+    /// buffer's host copy: a title copy into it later in the submission
+    /// reaches its pass (`crate::rewritten`).
+    Constant(usize, usize),
     /// Brings a range (address, bytes) of a buffer's host copy up to date:
     /// once per submission, whichever lists ask, until a copy into it.
     Refresh(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
     /// Brings the current buffer view of a table slot up to date: the title
     /// may have rewritten the slot since the draw was recorded.
     Slot(std::sync::Arc<crate::bindless::Viewed>, u32),
+    /// The same of a table made afresh for a snapshot, whose slots are
+    /// made when its pass is recorded: those the title rewrote since are
+    /// made again (`crate::draw`, `remake_table`), and the buffer ranges
+    /// their views read, which it names through its argument (host copy,
+    /// address, bytes), brought up to date.
+    Table(Remake),
     /// Work that writes host memory only.
     Host(Box<dyn Fn() + Send>),
     /// Shaders write a range (address, bytes) of a buffer's host copy;
@@ -2372,6 +2451,10 @@ enum Step {
     /// brought up to date.
     Memory(usize),
 }
+
+/// What a [`Step::Table`] runs.
+type Remake =
+    Box<dyn Fn(&mut dyn FnMut(&std::sync::Arc<crate::shadow::Shadow>, usize, usize)) + Send>;
 
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
@@ -2392,6 +2475,14 @@ struct Deferred {
     /// Unaligned root-CBV scratch copies (`(source, bytes)` → host GPU address)
     /// valid until the next title copy or list reset.
     filled_scratch: std::collections::HashMap<(usize, usize), u64>,
+    /// Snapshots of constants for views in tables (`(source, bytes)` → the
+    /// scratch buffer and the offset in it), valid as `filled_scratch` is.
+    snapshots: std::collections::HashMap<(usize, usize), (ID3D12Resource, u64)>,
+    /// The title memory the list's shaders were declared to write so far
+    /// (`Step::GpuWrite`) and no title copy of the list has written since,
+    /// kept while constants get snapshots: none is taken of bytes among
+    /// these (`crate::rewritten`).
+    written: crate::ranges::Ranges,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize)>,
@@ -4669,11 +4760,17 @@ impl HostList {
 
     fn defer_title_copy(&self, step: Step) {
         let mut deferred = self.deferred();
+        // What the copy writes is the title's again, whatever the list's
+        // shaders were declared to write there before it.
+        if let Step::Copy(dst, _, len) | Step::Move(dst, _, len) = step {
+            deferred.written.remove(dst, dst.saturating_add(len));
+        }
         deferred.copies.push(step);
         deferred.has_title_copy = true;
         deferred.refreshed.clear();
         deferred.slots.clear();
         deferred.filled_scratch.clear();
+        deferred.snapshots.clear();
         self.changed_deferred();
     }
 
@@ -4701,22 +4798,51 @@ impl HostList {
         Some(gpu)
     }
 
+    /// Scratch memory holding `len` bytes of title memory from `src` as of
+    /// this place among the list's steps at submission, for a constant view
+    /// in a table (`crate::rewritten`): the buffer and the offset in it,
+    /// reused by later passes until a title copy or list reset.
+    pub(crate) fn snapshot(&self, src: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+        let key = (src as usize, len as usize);
+        if let Some((buffer, at)) = self.deferred().snapshots.get(&key) {
+            return Some((buffer.clone(), *at));
+        }
+        let (buffer, at, _, to) = self.scratch_in(len, 256)?;
+        let mut deferred = self.deferred();
+        deferred
+            .copies
+            .push(Step::Snapshot(to as usize, src as usize, len as usize));
+        deferred.snapshots.insert(key, (buffer.clone(), at));
+        crate::rewritten::snapshot_taken(len);
+        Some((buffer, at))
+    }
+
+    /// A constant view in a table reads `[address, address + len)` in its
+    /// buffer's host copy from this place among the list's steps on
+    /// (`crate::rewritten`).
+    pub(crate) fn defer_constant(&self, address: usize, len: usize) {
+        self.deferred().copies.push(Step::Constant(address, len));
+    }
+
     /// Brings `[address, address + len)` of a buffer's host copy up to date
     /// when the list is submitted (once per range until a title copy
-    /// intervenes), keeping the copy alive until the list is reset.
+    /// intervenes), keeping the copy alive until the list is reset. Whether
+    /// the list had not asked for the range since its last title copy.
     pub(crate) fn defer_refresh(
         &self,
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
         address: usize,
         len: usize,
-    ) {
+    ) -> bool {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
+        let asked = deferred.refreshed.insert(key);
+        if asked {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
         }
+        asked
     }
 
     /// Brings the buffer range of the view currently in `index` up to date
@@ -4731,6 +4857,19 @@ impl HostList {
         if deferred.slots.insert(key) {
             deferred.copies.push(Step::Slot(viewed.clone(), index));
         }
+    }
+
+    /// Runs `remake` when the list is submitted, at this place among its
+    /// steps: it makes again the slots of a table made afresh that the title
+    /// rewrote since the list recorded them, and gives its argument the
+    /// buffer ranges their views read, to be brought up to date.
+    pub(crate) fn defer_table(
+        &self,
+        remake: impl Fn(&mut dyn FnMut(&std::sync::Arc<crate::shadow::Shadow>, usize, usize))
+        + Send
+        + 'static,
+    ) {
+        self.deferred().copies.push(Step::Table(Box::new(remake)));
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
@@ -4750,6 +4889,11 @@ impl HostList {
             deferred
                 .copies
                 .push(Step::GpuWrite(shadow.clone(), address, len, marked, memory));
+            if crate::rewritten::enabled() {
+                deferred
+                    .written
+                    .insert(address, address.saturating_add(len), 0);
+            }
         }
         self.clamps
             .lock()
@@ -4762,6 +4906,15 @@ impl HostList {
     /// mark what they write ([`Self::marks_writes`]).
     pub(crate) fn note_marks(&self) {
         self.deferred().marks = true;
+    }
+
+    /// Whether the list declared, so far, that its shaders write a byte of
+    /// `[address, address + len)`, with no title copy into that byte since:
+    /// a snapshot of constants there, taken before the GPU runs, would miss
+    /// what they wrote (`crate::rewritten`).
+    pub(crate) fn shader_wrote(&self, address: u64, len: u64) -> bool {
+        let (from, to) = (address as usize, address.saturating_add(len) as usize);
+        self.deferred().written.overlaps(from, to)
     }
 
     /// Notes that an earlier command in this list may write arbitrary title
@@ -5104,14 +5257,22 @@ impl HostList {
                     flags.has_title_copy = true;
                     flags.has_cpu_read = true;
                 }
-                Step::Fill(..) => flags.has_cpu_read = true,
+                // A snapshot of constants is title memory read when the
+                // list's steps run, as a fill is: what a shader of a segment
+                // before it in the piece writes there is not in it.
+                Step::Fill(..) | Step::Snapshot(..) => flags.has_cpu_read = true,
                 Step::GpuWrite(..) => flags.has_gpu_write = true,
                 Step::Texture(..) => flags.has_textures = true,
+                // `Constant` notes a read of a host copy, and `Table` makes
+                // slots from the title's records and asks for refreshes as
+                // `Slot` does: neither holds title memory as it was.
                 Step::Refresh(..)
                 | Step::Slot(..)
                 | Step::Host(_)
                 | Step::Heap(_)
-                | Step::Memory(_) => {}
+                | Step::Memory(_)
+                | Step::Constant(..)
+                | Step::Table(_) => {}
             }
         }
         flags
@@ -5396,20 +5557,24 @@ impl HostList {
     fn run_steps(batch: &mut Batch, steps: &[Step]) {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
+        batch.constants.next_list();
         for step in steps {
             #[cfg(feature = "diagnostics")]
             let started = std::time::Instant::now();
             // The preparing report counts the copies' time only (the other
             // steps `continue` before it): they read no clock without
             // diagnostics.
-            let copy_started = matches!(step, Step::Copy(..) | Step::Move(..) | Step::Fill(..))
-                .then(std::time::Instant::now);
+            let copy_started = matches!(
+                step,
+                Step::Copy(..) | Step::Move(..) | Step::Fill(..) | Step::Snapshot(..)
+            )
+            .then(std::time::Instant::now);
             // The list-steps line: every step counted, all but the many
             // refreshes and slots timed.
             let step_kind = match step {
-                Step::Copy(..) | Step::Move(..) | Step::Fill(..) => 0,
-                Step::Refresh(..) => 1,
-                Step::Slot(..) => 2,
+                Step::Copy(..) | Step::Move(..) | Step::Fill(..) | Step::Snapshot(..) => 0,
+                Step::Refresh(..) | Step::Constant(..) => 1,
+                Step::Slot(..) | Step::Table(..) => 2,
                 Step::Host(_) => 3,
                 Step::GpuWrite(..) => 4,
                 Step::Texture(..) => 5,
@@ -5421,8 +5586,12 @@ impl HostList {
             let _timed = crate::watch::Timed(
                 started,
                 match step {
-                    Step::Refresh(..) | Step::Slot(..) => C::StepRefreshUs,
-                    Step::Copy(..) | Step::Move(..) | Step::Fill(..) => C::StepCopyUs,
+                    Step::Refresh(..) | Step::Slot(..) | Step::Table(..) | Step::Constant(..) => {
+                        C::StepRefreshUs
+                    }
+                    Step::Copy(..) | Step::Move(..) | Step::Fill(..) | Step::Snapshot(..) => {
+                        C::StepCopyUs
+                    }
                     Step::Host(_) => C::StepWorkUs,
                     Step::GpuWrite(..) => C::StepGpuWriteUs,
                     Step::Texture(..) => C::StepTextureUs,
@@ -5447,6 +5616,9 @@ impl HostList {
                         add(C::CopyBytes, len as u64);
                     }
                     batch.title_copied(dst, len);
+                    // The passes before it that read these bytes as
+                    // constants run after it all the same.
+                    crate::rewritten::copied(&mut batch.constants, dst, len);
                     if matches!(step, Step::Move(..)) {
                         move_mapped(dst as *mut u8, src as *const u8, len);
                     } else {
@@ -5463,7 +5635,7 @@ impl HostList {
                     }
                     len
                 }
-                &Step::Fill(dst, src, len) => {
+                &Step::Fill(dst, src, len) | &Step::Snapshot(dst, src, len) => {
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Copies, 1);
@@ -5471,7 +5643,14 @@ impl HostList {
                     }
                     flight::before_cpu_read(Some((src, len)));
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    if matches!(step, Step::Snapshot(..)) {
+                        crate::rewritten::read(&mut batch.constants, src, len, true);
+                    }
                     len
+                }
+                &Step::Constant(address, len) => {
+                    crate::rewritten::read(&mut batch.constants, address, len, false);
+                    continue;
                 }
                 Step::Refresh(shadow, address, len) => {
                     #[cfg(feature = "diagnostics")]
@@ -5486,6 +5665,10 @@ impl HostList {
                     if batch.need_slot(viewed, *index) {
                         crate::bindless::refresh_slot(viewed, *index, |s, a, l| batch.add(s, a, l));
                     }
+                    continue;
+                }
+                Step::Table(remake) => {
+                    remake(&mut |s, a, l| batch.add(s, a, l));
                     continue;
                 }
                 Step::Host(work) => {
@@ -5510,6 +5693,11 @@ impl HostList {
                         batch.flush();
                     }
                     shadow.writing(*address, *len, *marked);
+                    // Constants among these bytes are the shaders' from
+                    // here on, which no snapshot holds.
+                    if crate::rewritten::enabled() {
+                        batch.constants.shader_writes(*address, *len);
+                    }
                     continue;
                 }
                 // Brought up to date before the submission's lists were made.
@@ -5732,6 +5920,9 @@ struct Batch {
     /// Table slots (`(viewed_ptr, index)`) already asked since the last
     /// title write or copy ([`slot_once`]).
     slots_seen: SlotSet,
+    /// The constant ranges the submission's passes read through tables so
+    /// far: a title copy into one reaches passes recorded before it.
+    constants: crate::rewritten::Reads,
 }
 
 /// How far apart a copy's pending ranges may be and still be done as one,
@@ -5789,6 +5980,7 @@ impl Batch {
             heaps_seen: buffers.heaps_seen,
             memories_seen: buffers.memories_seen,
             slots_seen: buffers.slots_seen,
+            constants: Default::default(),
         }
     }
 
@@ -6851,6 +7043,7 @@ impl Meter {
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         self.frames += 1;
         crate::memory::log_frame();
+        crate::rewritten::frame();
         #[cfg(feature = "diagnostics")]
         crate::watch::frame_done();
         let next = FrameWindow {
@@ -7009,6 +7202,24 @@ impl Meter {
                     per(same),
                     mb(same_bytes),
                     if same_copy::mode() == same_copy::Mode::Skip { ", left out" } else { "" },
+                );
+            }
+            let c = crate::rewritten::take();
+            if c.late + c.snapshots + c.left + c.after_shader + c.tables > 0 {
+                tracing::info!(
+                    "constants a title copy rewrites under a pass: {:.1} snapshots/frame ({:.2} KB/frame), \
+                     {:.1} tables/frame made afresh for them ({:.0} host views/frame made in their slots, \
+                     {:.2} KB/frame of their records read at submission), \
+                     {:.1} reads/frame ran with a later copy's bytes; where a shader's write was declared \
+                     over them before the pass, {:.1} reads/frame left in place and {:.1} snapshots/frame taken",
+                    c.snapshots as f64 / report_frames,
+                    c.bytes as f64 / report_frames / 1e3,
+                    c.tables as f64 / report_frames,
+                    c.views as f64 / report_frames,
+                    c.record_bytes as f64 / report_frames / 1e3,
+                    c.late as f64 / report_frames,
+                    c.left as f64 / report_frames,
+                    c.after_shader as f64 / report_frames,
                 );
             }
             #[cfg(feature = "diagnostics")]
