@@ -27,9 +27,11 @@
 //!   (`docs/backend.md`, step 5).
 //! - [`HostBackend`] / [`BackendKind`]: selecting the active host backend via
 //!   `VICTORY_HOST` (`d3d12` default, `metal` planned).
+//! - [`HostGraphics`]: fixed-function graphics state, vertex/index buffer
+//!   bindings, draws, and mesh dispatches.
 //!
-//! Not yet: draws, graphics bindings, descriptor table bindings, clear
-//! operations, descriptor heaps and views, graphics pipelines and archives,
+//! Not yet: render target binding, clears, graphics root bindings, descriptor
+//! table bindings, descriptor heaps and views, graphics pipelines and archives,
 //! and GPU texture detiling.
 //! `docs/backend.md` lists the order they are meant to follow in.
 
@@ -544,11 +546,100 @@ pub(crate) trait HostPresent: Send + Sync {
     ) -> Option<bool>;
 }
 
+/// A rasterizer viewport matching `D3D12_VIEWPORT`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Viewport {
+    pub(crate) top_left_x: f32,
+    pub(crate) top_left_y: f32,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) min_depth: f32,
+    pub(crate) max_depth: f32,
+}
+
+/// An integer scissor rectangle matching Win32 `RECT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HostRect {
+    pub(crate) left: i32,
+    pub(crate) top: i32,
+    pub(crate) right: i32,
+    pub(crate) bottom: i32,
+}
+
+/// A vertex buffer slice bound to an input slot (`D3D12_VERTEX_BUFFER_VIEW`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct VertexBufferView {
+    pub(crate) gpu_address: u64,
+    pub(crate) size_bytes: u32,
+    pub(crate) stride_bytes: u32,
+}
+
+/// An index buffer slice (`D3D12_INDEX_BUFFER_VIEW`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct IndexBufferView {
+    pub(crate) gpu_address: u64,
+    pub(crate) size_bytes: u32,
+    pub(crate) format: u32,
+}
+
+/// Fixed-function graphics state, input assembly, and draw calls recorded on
+/// a host command list (`docs/backend.md`, step 1).
+#[allow(dead_code)]
+pub(crate) trait HostGraphics {
+    /// Sets the primitive topology enum value (`D3D_PRIMITIVE_TOPOLOGY`).
+    fn set_primitive_topology(&self, topology: u32);
+
+    /// Sets the active rasterizer viewports.
+    fn set_viewports(&self, viewports: &[Viewport]);
+
+    /// Sets the active scissor rectangles.
+    fn set_scissor_rects(&self, rects: &[HostRect]);
+
+    /// Sets or clears the output-merger blend factor.
+    fn set_blend_factor(&self, factor: Option<[f32; 4]>);
+
+    /// Sets the output-merger stencil reference value.
+    fn set_stencil_ref(&self, reference: u32);
+
+    /// Sets the depth-bounds test range when supported on this list.
+    fn set_depth_bounds(&self, min: f32, max: f32);
+
+    /// Binds vertex buffer views starting at `start_slot`.
+    fn set_vertex_buffers(&self, start_slot: u32, views: &[VertexBufferView]);
+
+    /// Binds or clears the index buffer view.
+    fn set_index_buffer(&self, view: Option<&IndexBufferView>);
+
+    /// Records a non-indexed instanced draw.
+    fn draw_instanced(
+        &self,
+        vertex_count: u32,
+        instance_count: u32,
+        start_vertex: u32,
+        start_instance: u32,
+    );
+
+    /// Records an indexed instanced draw.
+    fn draw_indexed_instanced(
+        &self,
+        index_count: u32,
+        instance_count: u32,
+        start_index: u32,
+        base_vertex: i32,
+        start_instance: u32,
+    );
+
+    /// Records a mesh-shader dispatch; returns `false` if mesh shading is
+    /// unavailable on this list.
+    fn dispatch_mesh(&self, x: u32, y: u32, z: u32) -> bool;
+}
+
 #[cfg(test)]
 mod command_tests {
     use super::{
-        BufferState, HostCommands, HostCompute, HostTextures, TextureBox, TextureCopyLocation,
-        TextureFootprint, TextureState,
+        BufferState, HostCommands, HostCompute, HostGraphics, HostRect, HostTextures,
+        IndexBufferView, TextureBox, TextureCopyLocation, TextureFootprint, TextureState,
+        VertexBufferView, Viewport,
     };
     use std::cell::RefCell;
 
@@ -575,7 +666,7 @@ mod command_tests {
         }
     }
 
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Debug, PartialEq)]
     enum Op {
         CopyBuffer {
             dst: u32,
@@ -604,6 +695,17 @@ mod command_tests {
             dst: u32,
             src: u32,
         },
+        SetPrimitiveTopology(u32),
+        SetViewports(Vec<Viewport>),
+        SetScissorRects(Vec<HostRect>),
+        SetBlendFactor(Option<[f32; 4]>),
+        SetStencilRef(u32),
+        SetDepthBounds(f32, f32),
+        SetVertexBuffers(u32, Vec<VertexBufferView>),
+        SetIndexBuffer(Option<IndexBufferView>),
+        DrawInstanced(u32, u32, u32, u32),
+        DrawIndexedInstanced(u32, u32, u32, i32, u32),
+        DispatchMesh(u32, u32, u32),
         Close,
     }
 
@@ -693,6 +795,79 @@ mod command_tests {
                 dst: *dst,
                 src: *src,
             });
+        }
+    }
+
+    impl HostGraphics for RecordingList {
+        fn set_primitive_topology(&self, topology: u32) {
+            self.ops.borrow_mut().push(Op::SetPrimitiveTopology(topology));
+        }
+
+        fn set_viewports(&self, viewports: &[Viewport]) {
+            self.ops.borrow_mut().push(Op::SetViewports(viewports.to_vec()));
+        }
+
+        fn set_scissor_rects(&self, rects: &[HostRect]) {
+            self.ops.borrow_mut().push(Op::SetScissorRects(rects.to_vec()));
+        }
+
+        fn set_blend_factor(&self, factor: Option<[f32; 4]>) {
+            self.ops.borrow_mut().push(Op::SetBlendFactor(factor));
+        }
+
+        fn set_stencil_ref(&self, reference: u32) {
+            self.ops.borrow_mut().push(Op::SetStencilRef(reference));
+        }
+
+        fn set_depth_bounds(&self, min: f32, max: f32) {
+            self.ops.borrow_mut().push(Op::SetDepthBounds(min, max));
+        }
+
+        fn set_vertex_buffers(&self, start_slot: u32, views: &[VertexBufferView]) {
+            self.ops
+                .borrow_mut()
+                .push(Op::SetVertexBuffers(start_slot, views.to_vec()));
+        }
+
+        fn set_index_buffer(&self, view: Option<&IndexBufferView>) {
+            self.ops.borrow_mut().push(Op::SetIndexBuffer(view.copied()));
+        }
+
+        fn draw_instanced(
+            &self,
+            vertex_count: u32,
+            instance_count: u32,
+            start_vertex: u32,
+            start_instance: u32,
+        ) {
+            self.ops.borrow_mut().push(Op::DrawInstanced(
+                vertex_count,
+                instance_count,
+                start_vertex,
+                start_instance,
+            ));
+        }
+
+        fn draw_indexed_instanced(
+            &self,
+            index_count: u32,
+            instance_count: u32,
+            start_index: u32,
+            base_vertex: i32,
+            start_instance: u32,
+        ) {
+            self.ops.borrow_mut().push(Op::DrawIndexedInstanced(
+                index_count,
+                instance_count,
+                start_index,
+                base_vertex,
+                start_instance,
+            ));
+        }
+
+        fn dispatch_mesh(&self, x: u32, y: u32, z: u32) -> bool {
+            self.ops.borrow_mut().push(Op::DispatchMesh(x, y, z));
+            true
         }
     }
 
@@ -808,6 +983,64 @@ mod command_tests {
                     TextureState::COPY_DEST,
                     TextureState::SHADER_RESOURCE,
                 )]),
+            ]
+        );
+    }
+
+    #[test]
+    fn host_graphics_records_state_bindings_and_draws() {
+        let list = RecordingList::default();
+        let viewport = Viewport {
+            top_left_x: 0.0,
+            top_left_y: 0.0,
+            width: 1280.0,
+            height: 720.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let scissor = HostRect {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 720,
+        };
+        let vb = VertexBufferView {
+            gpu_address: 0x1000_0000,
+            size_bytes: 256,
+            stride_bytes: 16,
+        };
+        let ib = IndexBufferView {
+            gpu_address: 0x2000_0000,
+            size_bytes: 64,
+            format: 42,
+        };
+
+        list.set_primitive_topology(4);
+        list.set_viewports(&[viewport]);
+        list.set_scissor_rects(&[scissor]);
+        list.set_blend_factor(Some([0.25, 0.5, 0.75, 1.0]));
+        list.set_stencil_ref(7);
+        list.set_depth_bounds(0.1, 0.9);
+        list.set_vertex_buffers(0, &[vb]);
+        list.set_index_buffer(Some(&ib));
+        list.draw_instanced(3, 1, 0, 0);
+        list.draw_indexed_instanced(6, 2, 0, -1, 0);
+        assert!(list.dispatch_mesh(4, 1, 1));
+
+        assert_eq!(
+            &*list.ops.borrow(),
+            &[
+                Op::SetPrimitiveTopology(4),
+                Op::SetViewports(vec![viewport]),
+                Op::SetScissorRects(vec![scissor]),
+                Op::SetBlendFactor(Some([0.25, 0.5, 0.75, 1.0])),
+                Op::SetStencilRef(7),
+                Op::SetDepthBounds(0.1, 0.9),
+                Op::SetVertexBuffers(0, vec![vb]),
+                Op::SetIndexBuffer(Some(ib)),
+                Op::DrawInstanced(3, 1, 0, 0),
+                Op::DrawIndexedInstanced(6, 2, 0, -1, 0),
+                Op::DispatchMesh(4, 1, 1),
             ]
         );
     }

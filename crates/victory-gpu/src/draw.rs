@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_shader::{ResourceType, RootType, UsedResource};
 
+use crate::backend::{HostGraphics, HostRect, IndexBufferView, VertexBufferView, Viewport};
 use crate::descriptor::View;
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
@@ -708,11 +708,7 @@ impl State {
             }
             t => t,
         };
-        // SAFETY: an open list.
-        unsafe {
-            list.list
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
-        };
+        list.set_primitive_topology(host);
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -723,26 +719,42 @@ impl State {
     /// list's next segment).
     pub(crate) fn viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
         self.fixed.viewports = Some(viewports.to_vec());
-        // SAFETY: an open list.
-        unsafe { list.list.RSSetViewports(viewports) };
+        let host_viewports: Vec<_> = viewports
+            .iter()
+            .map(|v| Viewport {
+                top_left_x: v.TopLeftX,
+                top_left_y: v.TopLeftY,
+                width: v.Width,
+                height: v.Height,
+                min_depth: v.MinDepth,
+                max_depth: v.MaxDepth,
+            })
+            .collect();
+        list.set_viewports(&host_viewports);
     }
 
     pub(crate) fn scissors(&mut self, list: &HostList, rects: &[RECT]) {
         self.fixed.scissors = Some(rects.to_vec());
-        // SAFETY: an open list.
-        unsafe { list.list.RSSetScissorRects(rects) };
+        let host_rects: Vec<_> = rects
+            .iter()
+            .map(|r| HostRect {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            })
+            .collect();
+        list.set_scissor_rects(&host_rects);
     }
 
     pub(crate) fn blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
         self.fixed.blend_factor = Some(factor.copied());
-        // SAFETY: an open list.
-        unsafe { list.list.OMSetBlendFactor(factor) };
+        list.set_blend_factor(factor.copied());
     }
 
     pub(crate) fn stencil_ref(&mut self, list: &HostList, reference: u32) {
         self.fixed.stencil_ref = Some(reference);
-        // SAFETY: an open list.
-        unsafe { list.list.OMSetStencilRef(reference) };
+        list.set_stencil_ref(reference);
     }
 
     /// The title list goes on in a fresh host list (a segment after a wait,
@@ -1013,9 +1025,8 @@ impl State {
     }
 
     fn apply_depth_bounds(&self, list: &HostList) {
-        if let (Some(list), Some((min, max))) = (&list.depth_bounds, self.depth_bounds) {
-            // SAFETY: the host supports depth bounds and the list is open.
-            unsafe { list.OMSetDepthBounds(min, max) };
+        if let Some((min, max)) = self.depth_bounds {
+            list.set_depth_bounds(min, max);
         }
     }
 
@@ -1045,9 +1056,8 @@ impl State {
         {
             crate::ambient::sky_drawn(sky);
         }
-        let l = &list.list;
         // Vertex buffers the input layout reads.
-        let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+        let mut views = [VertexBufferView::default(); 32];
         let mut count = 0;
         for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
             if p.slots & 1 << slot == 0 {
@@ -1061,17 +1071,14 @@ impl State {
                 continue;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
-            *view = D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size,
-                StrideInBytes: v.stride,
+            *view = VertexBufferView {
+                gpu_address: shadow.gpu(v.address),
+                size_bytes: v.size,
+                stride_bytes: v.stride,
             };
         }
-        // SAFETY: an open list; the views name live host buffers.
-        unsafe {
-            if count > 0 {
-                l.IASetVertexBuffers(0, Some(&views[..count]));
-            }
+        if count > 0 {
+            list.set_vertex_buffers(0, &views[..count]);
         }
         if indexed {
             let v = self.index;
@@ -1080,14 +1087,14 @@ impl State {
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
-            let view = D3D12_INDEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size,
-                Format: DXGI_FORMAT(v.format as i32),
+            let view = IndexBufferView {
+                gpu_address: shadow.gpu(v.address),
+                size_bytes: v.size,
+                format: v.format,
             };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            list.set_index_buffer(Some(&view));
         }
+        let l = &list.list;
         const RENDER_TARGET: u32 = 0x4;
         const DEPTH_WRITE: u32 = 0x10;
         for &t in &self.targets {
@@ -2052,20 +2059,14 @@ impl State {
         note_class(list, false);
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
-                    #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
-                    self.note_hdr_draw();
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
-                    list.note_work(false);
-                    true
-                }
-                Err(_) => false,
-            };
+        let ran = self.prepare(list, false, true) && list.dispatch_mesh(x, 1, 1);
+        if ran {
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("mesh {x}"), false));
+            self.note_hdr_draw();
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            list.note_work(false);
+        }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             dropped(list, self.pipeline, "mesh");
@@ -2876,11 +2877,7 @@ impl State {
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
             #[cfg(feature = "diagnostics")]
             self.probe_small(list, false);
-            // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            list.draw_instanced(count, instances, from, first_instance);
             self.note_hdr_draw();
             DRAWN.fetch_add(1, Ordering::Relaxed);
             list.note_work(false);
@@ -2941,13 +2938,12 @@ impl State {
                 };
                 crate::primitive::expand_rects(src, dst, stride, &elements);
             });
-            let view = D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: gpu,
-                SizeInBytes: (rects * 6 * stride as u64) as u32,
-                StrideInBytes: v.stride,
+            let view = VertexBufferView {
+                gpu_address: gpu,
+                size_bytes: (rects * 6 * stride as u64) as u32,
+                stride_bytes: v.stride,
             };
-            // SAFETY: an open list; the view names live scratch memory.
-            unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
+            list.set_vertex_buffers(slot, &[view]);
         }
         true
     }
@@ -2976,11 +2972,7 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
-            // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            list.draw_indexed_instanced(indices, instances, first, base, first_instance);
             self.note_hdr_draw();
             DRAWN.fetch_add(1, Ordering::Relaxed);
             list.note_work(false);
