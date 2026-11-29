@@ -127,6 +127,9 @@ mod texture;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod timing_cuts;
+// Counting only (VICTORY_TITLE_SPLIT=1); its hooks are in Windows-only code.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod title_split;
 #[cfg(windows)]
 mod census;
 #[cfg(windows)]

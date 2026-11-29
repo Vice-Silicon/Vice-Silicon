@@ -1953,6 +1953,7 @@ pub(crate) fn alias_links(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
 /// should resume (`EXCEPTION_CONTINUE_EXECUTION`), `false` when the fault does
 /// not belong to our guards (`EXCEPTION_CONTINUE_SEARCH`).
 fn handle_write_fault(at: usize) -> bool {
+    let _title_split = crate::title_split::fault(at);
     let page = at / PAGE;
     #[cfg(feature = "diagnostics")]
     let _timed = Timed(std::time::Instant::now(), crate::copystat::C::HandlerUs);

@@ -1663,6 +1663,7 @@ extern "system" fn present(
     // The title's own time starts when this returns (`TitleGap`).
     #[cfg(windows)]
     let _returning = PresentReturning;
+    crate::title_split::presented();
     #[cfg(feature = "diagnostics")]
     crate::frame::presented();
     // With `VICTORY_PRESENT_QUEUED=1`, after the first frame (whose present
