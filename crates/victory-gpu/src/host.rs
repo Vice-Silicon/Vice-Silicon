@@ -17,9 +17,10 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::backend::{
-    BackendKind, BufferState, HostBackend, HostCommands, HostCompute, HostGpu, HostGraphics,
-    HostMemory, HostPipelines, HostPresent, HostRect, HostTextures, IndexBufferView, TextureBox,
-    TextureCopyLocation, TextureState, TitleBuffer, VertexBufferView, Viewport,
+    BackendKind, BufferState, ClearRect, HostBackend, HostCommands, HostCompute, HostGpu,
+    HostGraphics, HostMemory, HostPipelines, HostPresent, HostRect, HostRenderTargets,
+    HostTextures, IndexBufferView, TextureBox, TextureCopyLocation, TextureState, TitleBuffer,
+    VertexBufferView, Viewport,
 };
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -8105,6 +8106,109 @@ impl HostGraphics for HostList {
     }
 }
 
+fn d3d_clear_rects(rects: &[ClearRect]) -> Vec<RECT> {
+    rects
+        .iter()
+        .map(|r| RECT {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        })
+        .collect()
+}
+
+impl HostRenderTargets for HostList {
+    type Resource = ID3D12Resource;
+    type RenderTargetView = D3D12_CPU_DESCRIPTOR_HANDLE;
+    type DepthStencilView = D3D12_CPU_DESCRIPTOR_HANDLE;
+    type CpuView = D3D12_CPU_DESCRIPTOR_HANDLE;
+    type GpuView = D3D12_GPU_DESCRIPTOR_HANDLE;
+
+    fn set_render_targets(
+        &self,
+        rtvs: &[D3D12_CPU_DESCRIPTOR_HANDLE],
+        dsv: Option<&D3D12_CPU_DESCRIPTOR_HANDLE>,
+    ) {
+        // SAFETY: an open command list and fresh views made on the host.
+        unsafe {
+            self.list.OMSetRenderTargets(
+                rtvs.len() as u32,
+                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
+                false,
+                dsv.map(std::ptr::from_ref),
+            );
+        }
+    }
+
+    fn clear_render_target_view(
+        &self,
+        rtv: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        color: [f32; 4],
+        rects: &[ClearRect],
+    ) {
+        let d3d = d3d_clear_rects(rects);
+        // SAFETY: an open command list and live render-target view.
+        unsafe {
+            self.list
+                .ClearRenderTargetView(*rtv, &color, (!d3d.is_empty()).then_some(d3d.as_slice()));
+        }
+    }
+
+    fn clear_depth_stencil_view(
+        &self,
+        dsv: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        clear_flags: u32,
+        depth: f32,
+        stencil: u8,
+        rects: &[ClearRect],
+    ) {
+        let d3d = d3d_clear_rects(rects);
+        // SAFETY: an open command list and live depth-stencil view.
+        unsafe {
+            self.list.ClearDepthStencilView(
+                *dsv,
+                D3D12_CLEAR_FLAGS(clear_flags as i32),
+                depth,
+                stencil,
+                (!d3d.is_empty()).then_some(d3d.as_slice()),
+            );
+        }
+    }
+
+    fn clear_unordered_access_view_float(
+        &self,
+        gpu: &D3D12_GPU_DESCRIPTOR_HANDLE,
+        cpu: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        resource: &ID3D12Resource,
+        values: [f32; 4],
+        rects: &[ClearRect],
+    ) {
+        let d3d = d3d_clear_rects(rects);
+        // SAFETY: an open command list and views naming a live resource.
+        unsafe {
+            self.list
+                .ClearUnorderedAccessViewFloat(*gpu, *cpu, resource, &values, &d3d);
+        }
+    }
+
+    fn clear_unordered_access_view_uint(
+        &self,
+        gpu: &D3D12_GPU_DESCRIPTOR_HANDLE,
+        cpu: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        resource: &ID3D12Resource,
+        values: [u32; 4],
+        rects: &[ClearRect],
+    ) {
+        let d3d = d3d_clear_rects(rects);
+        // SAFETY: an open command list and views naming a live resource.
+        unsafe {
+            self.list
+                .ClearUnorderedAccessViewUint(*gpu, *cpu, resource, &values, &d3d);
+        }
+    }
+}
+
 impl Host {
     /// An unmapped `D3D12_HEAP_TYPE_READBACK` buffer of `size` bytes in
     /// `D3D12_RESOURCE_STATE_COPY_DEST`.
@@ -11753,5 +11857,127 @@ void main(uint3 id : SV_DispatchThreadID) {
         list.set_index_buffer(None);
         HostCommands::close(&list);
         host.execute(&[&list]);
+    }
+
+    #[test]
+    fn host_render_targets_clear_and_bind_roundtrip() {
+        use crate::backend::{ClearRect, HostCommands, HostGpu, HostMemory, HostRenderTargets};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+
+        let Some(host) = super::host() else {
+            return;
+        };
+        let _mode = super::ModeGuard::new(false, false);
+
+        const W: u32 = 4;
+        const H: u32 = 4;
+        const ROW_PITCH: u32 = 256;
+        let default_heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let color_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(W),
+            Height: H,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let depth_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(W),
+            Height: H,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_D32_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ..Default::default()
+        };
+        let mut color_tex: Option<ID3D12Resource> = None;
+        let mut depth_tex: Option<ID3D12Resource> = None;
+        // SAFETY: valid 4x4 render-target and depth-stencil textures.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &color_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut color_tex)
+                .unwrap();
+            host.device
+                .CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &depth_desc, D3D12_RESOURCE_STATE_DEPTH_WRITE, None, &mut depth_tex)
+                .unwrap();
+        }
+        let (color_tex, depth_tex) = (color_tex.unwrap(), depth_tex.unwrap());
+        let rtv = host.rtv(&color_tex, None);
+        let dsv = host.dsv(&depth_tex, None);
+
+        let bytes = u64::from(ROW_PITCH) * u64::from(H);
+        let (readback, readback_ptr) = host.readback_buffer(bytes).expect("readback buffer");
+
+        let list = host.new_list().expect("new list");
+        list.set_render_targets(&[rtv], Some(&dsv));
+        list.clear_render_target_view(&rtv, [1.0, 0.0, 0.0, 1.0], &[]);
+        list.clear_render_target_view(
+            &rtv,
+            [0.0, 1.0, 0.0, 1.0],
+            &[ClearRect {
+                left: 0,
+                top: 0,
+                right: 2,
+                bottom: 2,
+            }],
+        );
+        list.clear_depth_stencil_view(&dsv, D3D12_CLEAR_FLAG_DEPTH.0 as u32, 0.5, 0, &[]);
+
+        // SAFETY: an open list; live textures and readback footprint.
+        unsafe {
+            list.list.ResourceBarrier(&[super::transition(
+                &color_tex,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&readback),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: W,
+                            Height: H,
+                            Depth: 1,
+                            RowPitch: ROW_PITCH,
+                        },
+                    },
+                },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&color_tex),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        }
+        HostCommands::close(&list);
+        host.execute(&[&list]);
+
+        for y in 0..H {
+            for x in 0..W {
+                // SAFETY: `host.execute` waited for completion; offset is within `bytes`.
+                let got = unsafe {
+                    std::slice::from_raw_parts(readback_ptr.add((y * ROW_PITCH + x * 4) as usize), 4)
+                };
+                let expected = if x < 2 && y < 2 {
+                    [0, 255, 0, 255]
+                } else {
+                    [255, 0, 0, 255]
+                };
+                assert_eq!(got, &expected, "pixel ({x}, {y})");
+            }
+        }
     }
 }

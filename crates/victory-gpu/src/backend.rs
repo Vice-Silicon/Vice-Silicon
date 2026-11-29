@@ -29,9 +29,11 @@
 //!   `VICTORY_HOST` (`d3d12` default, `metal` planned).
 //! - [`HostGraphics`]: fixed-function graphics state, vertex/index buffer
 //!   bindings, draws, and mesh dispatches.
+//! - [`HostRenderTargets`]: binding render/depth targets and clearing
+//!   render-target, depth-stencil, and unordered-access views.
 //!
-//! Not yet: render target binding, clears, graphics root bindings, descriptor
-//! table bindings, descriptor heaps and views, graphics pipelines and archives,
+//! Not yet: graphics root bindings, descriptor table bindings, indirect
+//! execution, descriptor heaps and views, graphics pipelines and archives,
 //! and GPU texture detiling.
 //! `docs/backend.md` lists the order they are meant to follow in.
 
@@ -566,6 +568,15 @@ pub(crate) struct HostRect {
     pub(crate) bottom: i32,
 }
 
+/// An axis-aligned integer clear rectangle matching Win32 `RECT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClearRect {
+    pub(crate) left: i32,
+    pub(crate) top: i32,
+    pub(crate) right: i32,
+    pub(crate) bottom: i32,
+}
+
 /// A vertex buffer slice bound to an input slot (`D3D12_VERTEX_BUFFER_VIEW`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexBufferView {
@@ -634,12 +645,73 @@ pub(crate) trait HostGraphics {
     fn dispatch_mesh(&self, x: u32, y: u32, z: u32) -> bool;
 }
 
+/// Output-merger target bindings and view clear commands recorded on a host
+/// command list (`docs/backend.md`, step 1).
+#[allow(dead_code)]
+pub(crate) trait HostRenderTargets {
+    /// A host texture or buffer (`ID3D12Resource` under D3D12).
+    type Resource;
+    /// A host render-target view handle (`D3D12_CPU_DESCRIPTOR_HANDLE` under D3D12).
+    type RenderTargetView;
+    /// A host depth-stencil view handle (`D3D12_CPU_DESCRIPTOR_HANDLE` under D3D12).
+    type DepthStencilView;
+    /// A CPU-only descriptor handle for unordered-access clears.
+    type CpuView;
+    /// A shader-visible GPU descriptor handle for unordered-access clears.
+    type GpuView;
+
+    /// Binds render targets and an optional depth-stencil target on the list.
+    fn set_render_targets(
+        &self,
+        rtvs: &[Self::RenderTargetView],
+        dsv: Option<&Self::DepthStencilView>,
+    );
+
+    /// Clears a render-target view to `color`, optionally restricted to `rects`.
+    fn clear_render_target_view(
+        &self,
+        rtv: &Self::RenderTargetView,
+        color: [f32; 4],
+        rects: &[ClearRect],
+    );
+
+    /// Clears depth and/or stencil planes of `dsv`, optionally restricted to `rects`.
+    fn clear_depth_stencil_view(
+        &self,
+        dsv: &Self::DepthStencilView,
+        clear_flags: u32,
+        depth: f32,
+        stencil: u8,
+        rects: &[ClearRect],
+    );
+
+    /// Clears an unordered-access view with float `values`.
+    fn clear_unordered_access_view_float(
+        &self,
+        gpu: &Self::GpuView,
+        cpu: &Self::CpuView,
+        resource: &Self::Resource,
+        values: [f32; 4],
+        rects: &[ClearRect],
+    );
+
+    /// Clears an unordered-access view with unsigned-int `values`.
+    fn clear_unordered_access_view_uint(
+        &self,
+        gpu: &Self::GpuView,
+        cpu: &Self::CpuView,
+        resource: &Self::Resource,
+        values: [u32; 4],
+        rects: &[ClearRect],
+    );
+}
+
 #[cfg(test)]
 mod command_tests {
     use super::{
-        BufferState, HostCommands, HostCompute, HostGraphics, HostRect, HostTextures,
-        IndexBufferView, TextureBox, TextureCopyLocation, TextureFootprint, TextureState,
-        VertexBufferView, Viewport,
+        BufferState, ClearRect, HostCommands, HostCompute, HostGraphics, HostRect,
+        HostRenderTargets, HostTextures, IndexBufferView, TextureBox, TextureCopyLocation,
+        TextureFootprint, TextureState, VertexBufferView, Viewport,
     };
     use std::cell::RefCell;
 
@@ -706,6 +778,11 @@ mod command_tests {
         DrawInstanced(u32, u32, u32, u32),
         DrawIndexedInstanced(u32, u32, u32, i32, u32),
         DispatchMesh(u32, u32, u32),
+        SetRenderTargets(Vec<usize>, Option<usize>),
+        ClearRtv(usize, [f32; 4], Vec<ClearRect>),
+        ClearDsv(usize, u32, f32, u8, Vec<ClearRect>),
+        ClearUavFloat(u64, usize, u32, [f32; 4], Vec<ClearRect>),
+        ClearUavUint(u64, usize, u32, [u32; 4], Vec<ClearRect>),
         Close,
     }
 
@@ -871,6 +948,73 @@ mod command_tests {
         }
     }
 
+    impl HostRenderTargets for RecordingList {
+        type Resource = u32;
+        type RenderTargetView = usize;
+        type DepthStencilView = usize;
+        type CpuView = usize;
+        type GpuView = u64;
+
+        fn set_render_targets(&self, rtvs: &[usize], dsv: Option<&usize>) {
+            self.ops
+                .borrow_mut()
+                .push(Op::SetRenderTargets(rtvs.to_vec(), dsv.copied()));
+        }
+
+        fn clear_render_target_view(&self, rtv: &usize, color: [f32; 4], rects: &[ClearRect]) {
+            self.ops
+                .borrow_mut()
+                .push(Op::ClearRtv(*rtv, color, rects.to_vec()));
+        }
+
+        fn clear_depth_stencil_view(
+            &self,
+            dsv: &usize,
+            clear_flags: u32,
+            depth: f32,
+            stencil: u8,
+            rects: &[ClearRect],
+        ) {
+            self.ops
+                .borrow_mut()
+                .push(Op::ClearDsv(*dsv, clear_flags, depth, stencil, rects.to_vec()));
+        }
+
+        fn clear_unordered_access_view_float(
+            &self,
+            gpu: &u64,
+            cpu: &usize,
+            resource: &u32,
+            values: [f32; 4],
+            rects: &[ClearRect],
+        ) {
+            self.ops.borrow_mut().push(Op::ClearUavFloat(
+                *gpu,
+                *cpu,
+                *resource,
+                values,
+                rects.to_vec(),
+            ));
+        }
+
+        fn clear_unordered_access_view_uint(
+            &self,
+            gpu: &u64,
+            cpu: &usize,
+            resource: &u32,
+            values: [u32; 4],
+            rects: &[ClearRect],
+        ) {
+            self.ops.borrow_mut().push(Op::ClearUavUint(
+                *gpu,
+                *cpu,
+                *resource,
+                values,
+                rects.to_vec(),
+            ));
+        }
+    }
+
     #[test]
     fn host_commands_records_copies_barriers_and_close() {
         let list = RecordingList::default();
@@ -983,6 +1127,34 @@ mod command_tests {
                     TextureState::COPY_DEST,
                     TextureState::SHADER_RESOURCE,
                 )]),
+            ]
+        );
+    }
+
+    #[test]
+    fn host_render_targets_records_targets_and_clears() {
+        let list = RecordingList::default();
+        let rect = ClearRect {
+            left: 4,
+            top: 8,
+            right: 20,
+            bottom: 24,
+        };
+
+        list.set_render_targets(&[100, 101], Some(&200));
+        list.clear_render_target_view(&100, [0.25, 0.5, 0.75, 1.0], &[rect]);
+        list.clear_depth_stencil_view(&200, 3, 0.75, 0x11, &[]);
+        list.clear_unordered_access_view_float(&0x4000, &300, &7, [1.0, 2.0, 3.0, 4.0], &[]);
+        list.clear_unordered_access_view_uint(&0x5000, &301, &8, [1, 2, 3, 4], &[rect]);
+
+        assert_eq!(
+            &*list.ops.borrow(),
+            &[
+                Op::SetRenderTargets(vec![100, 101], Some(200)),
+                Op::ClearRtv(100, [0.25, 0.5, 0.75, 1.0], vec![rect]),
+                Op::ClearDsv(200, 3, 0.75, 0x11, vec![]),
+                Op::ClearUavFloat(0x4000, 300, 7, [1.0, 2.0, 3.0, 4.0], vec![]),
+                Op::ClearUavUint(0x5000, 301, 8, [1, 2, 3, 4], vec![rect]),
             ]
         );
     }
