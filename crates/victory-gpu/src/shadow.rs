@@ -302,8 +302,12 @@ pub(crate) struct Shadow {
     base: u64,
     slice: Option<Slice>,
     /// True when the title's virtual range `[start, start + len)` is
-    /// `mach_vm_remap`-aliased onto `buffer`'s physical pages (zero-copy).
+    /// backed in place (`TitleBuffer`, zero-copy) or shares a canonical
+    /// in-place buffer via physical page aliasing.
     aliased: bool,
+    /// Keeps an in-place title buffer's host heap/residency alive while this
+    /// shadow lives. Declared after `buffer` so `buffer` drops first.
+    residency: Option<Arc<crate::host::HostResidency>>,
     /// Per-256-byte-piece 64-bit hashes of the last title-memory bytes copied
     /// into this shadow (lazy-allocated on first copy; leaf lock; unused when
     /// `aliased`). `0` marks an uncopied or invalidated piece.
@@ -714,6 +718,7 @@ impl Shadow {
             base: slice.map_or(0, |s| s.offset),
             slice,
             aliased: false,
+            residency: None,
             sums: Mutex::default(),
             has_sums: AtomicBool::new(false),
             used: AtomicU64::new(crate::queue::presented()),
@@ -752,6 +757,83 @@ impl Shadow {
             base,
             slice: None,
             aliased: true,
+            residency: None,
+            sums: Mutex::default(),
+            has_sums: AtomicBool::new(false),
+            used: AtomicU64::new(crate::queue::presented()),
+            used_ms: AtomicU64::new(NOW_MS.load(Ordering::Relaxed)),
+        });
+        if let Some(base) = marks {
+            self::marks().owners.insert(base, Arc::downgrade(&shadow));
+        }
+        shadow
+    }
+
+    /// A zero-copy shadow created from a backend [`TitleBuffer`].
+    pub(crate) fn new_in_place(
+        tb: crate::backend::TitleBuffer<ID3D12Resource, crate::host::HostResidency>,
+        start: u64,
+        len: u64,
+    ) -> Arc<Shadow> {
+        let marks = marks().take(pages(start, len));
+        let shadow = Arc::new(Shadow {
+            buffer: tb.buffer,
+            data: tb.cpu,
+            gpu: tb.gpu,
+            start,
+            len,
+            tracked: None,
+            pending: Mutex::default(),
+            before: Mutex::default(),
+            marks,
+            widened: Mutex::default(),
+            widened_source: Mutex::default(),
+            has_widened: AtomicBool::new(false),
+            base: tb.offset,
+            slice: None,
+            aliased: true,
+            residency: Some(Arc::new(tb.residency)),
+            sums: Mutex::default(),
+            has_sums: AtomicBool::new(false),
+            used: AtomicU64::new(crate::queue::presented()),
+            used_ms: AtomicU64::new(NOW_MS.load(Ordering::Relaxed)),
+        });
+        if let Some(base) = marks {
+            self::marks().owners.insert(base, Arc::downgrade(&shadow));
+        }
+        shadow
+    }
+
+    /// Another virtual view `[start, start + len)` over the exact same physical
+    /// pages as `[canonical_start, canonical_start + len)` of `canonical`,
+    /// reusing `canonical`'s GPU buffer so only one buffer backs a physical page.
+    pub(crate) fn new_aliased_view(
+        canonical: &Arc<Shadow>,
+        start: u64,
+        canonical_start: u64,
+        len: u64,
+    ) -> Arc<Shadow> {
+        let delta = canonical_start - canonical.start;
+        // SAFETY: `canonical_start..canonical_start + len` lies inside `canonical`.
+        let data = unsafe { canonical.data.add(delta as usize) };
+        let marks = marks().take(pages(start, len));
+        let shadow = Arc::new(Shadow {
+            buffer: canonical.buffer.clone(),
+            data,
+            gpu: canonical.gpu(canonical_start),
+            start,
+            len,
+            tracked: None,
+            pending: Mutex::default(),
+            before: Mutex::default(),
+            marks,
+            widened: Mutex::default(),
+            widened_source: Mutex::default(),
+            has_widened: AtomicBool::new(false),
+            base: canonical.offset(canonical_start),
+            slice: None,
+            aliased: true,
+            residency: canonical.residency.clone(),
             sums: Mutex::default(),
             has_sums: AtomicBool::new(false),
             used: AtomicU64::new(crate::queue::presented()),
@@ -2230,15 +2312,27 @@ pub(crate) fn unregister_aliased(start: u64) -> bool {
     }
 }
 
-fn find_aliased(address: u64, end: u64) -> Option<Arc<Shadow>> {
-    if ALIASED_COUNT.load(Ordering::Acquire) == 0 {
-        return None;
-    }
-    let map = ALIASED.read().unwrap_or_else(|e| e.into_inner());
+pub(crate) enum CanonicalAlias {
+    /// No physical alias page overlaps an existing in-place buffer.
+    None,
+    /// Every page of `[start, start + len)` maps contiguously onto
+    /// `[canonical_start, canonical_start + len)` of `canonical`.
+    Reuse(Arc<Shadow>, u64),
+    /// At least one physical alias page overlaps an existing in-place buffer,
+    /// but not contiguously within one canonical buffer: refuse to create a
+    /// second GPU buffer over the same physical page (#221).
+    Conflict,
+}
+
+fn find_covering_in_map(
+    map: &BTreeMap<u64, Arc<Shadow>>,
+    span: u64,
+    address: u64,
+    end: u64,
+) -> Option<&Arc<Shadow>> {
     if map.is_empty() {
         return None;
     }
-    let span = ALIASED_SPAN.load(Ordering::Relaxed);
     let lowest = end.saturating_sub(span);
     if lowest > address {
         return None;
@@ -2246,7 +2340,78 @@ fn find_aliased(address: u64, end: u64) -> Option<Arc<Shadow>> {
     map.range(lowest..=address)
         .rev()
         .find(|(_, s)| s.start + s.len >= end)
-        .map(|(_, s)| s.clone())
+        .map(|(_, s)| s)
+}
+
+fn has_overlap_in_map(
+    map: &BTreeMap<u64, Arc<Shadow>>,
+    span: u64,
+    start: u64,
+    end: u64,
+) -> bool {
+    let lowest = start.saturating_sub(span);
+    if map
+        .range(lowest..=start)
+        .rev()
+        .any(|(&s, sh)| s + sh.len > start)
+    {
+        return true;
+    }
+    map.range(start..end).next().is_some()
+}
+
+pub(crate) fn canonical_aliased(start: u64, len: u64) -> CanonicalAlias {
+    let page = crate::watch::PAGE;
+    if len == 0
+        || ALIASED_COUNT.load(Ordering::Acquire) == 0
+        || !crate::watch::aliased(start as usize, len as usize)
+    {
+        return CanonicalAlias::None;
+    }
+    let links = crate::watch::alias_links(start as usize, len as usize);
+    if links.is_empty() {
+        return CanonicalAlias::None;
+    }
+    let map = ALIASED.read().unwrap_or_else(|e| e.into_inner());
+    let span = ALIASED_SPAN.load(Ordering::Relaxed);
+    let any_overlap = links.iter().any(|(_, others)| {
+        others.iter().any(|&p| {
+            let p_start = (p * page) as u64;
+            has_overlap_in_map(&map, span, p_start, p_start + page as u64)
+        })
+    });
+    if !any_overlap {
+        return CanonicalAlias::None;
+    }
+    let page_count = (len as usize) / page;
+    let first_page = (start as usize) / page;
+    if links.len() == page_count
+        && links
+            .iter()
+            .enumerate()
+            .all(|(k, (p, _))| *p == first_page + k)
+    {
+        for &target0 in &links[0].1 {
+            let canonical_start = (target0 * page) as u64;
+            let Some(canonical) =
+                find_covering_in_map(&map, span, canonical_start, canonical_start + len)
+            else {
+                continue;
+            };
+            if (1..page_count).all(|k| links[k].1.contains(&(target0 + k))) {
+                return CanonicalAlias::Reuse(canonical.clone(), canonical_start);
+            }
+        }
+    }
+    CanonicalAlias::Conflict
+}
+
+fn find_aliased(address: u64, end: u64) -> Option<Arc<Shadow>> {
+    if ALIASED_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let map = ALIASED.read().unwrap_or_else(|e| e.into_inner());
+    find_covering_in_map(&map, ALIASED_SPAN.load(Ordering::Relaxed), address, end).cloned()
 }
 
 /// Number of sets in the per-thread 2-way lookup cache (power of two).
@@ -4505,7 +4670,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                 .SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
             list.list.SetComputeRootUnorderedAccessView(1, writer_gpu);
             list.list.Dispatch(dwords.div_ceil(64), 1, 1);
-            list.list.ResourceBarrier(&[crate::host::uav_barrier()]);
+            crate::backend::HostCommands::uav_barrier(&list);
         }
         list.keep(&root);
         list.keep(&pso);

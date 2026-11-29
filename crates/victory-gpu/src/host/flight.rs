@@ -1150,6 +1150,7 @@ impl Host {
             fence_value
         };
         let launched = std::time::Instant::now();
+        crate::backend::HostMemory::make_title_memory_resident(self);
         // SAFETY: closed lists; fence and events are ours.
         let waited = unsafe {
             let mut first = 0;
@@ -1542,7 +1543,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::backend::{HostGpu, HostMemory};
+    use crate::backend::{HostCommands, HostGpu, HostMemory};
     use crate::host::host;
     use crate::object::{S_OK, This, slot};
     use crate::queue::Written;
@@ -1644,11 +1645,7 @@ mod tests {
         }
 
         let seg = Arc::new(host.new_list().expect("host list"));
-        // SAFETY: open host list, valid D3D12 buffers.
-        unsafe {
-            seg.list
-                .CopyBufferRegion(&shadow.buffer, shadow.offset(title_addr), &src_buf, 0, 4);
-        }
+        seg.copy_buffer(&shadow.buffer, shadow.offset(title_addr), &src_buf, 0, 4);
         seg.keep(&src_buf);
         shadow.gpu_writes(&seg, title_addr, 4, false);
 
@@ -1775,18 +1772,15 @@ mod tests {
 
             let seg1 = Arc::new(host.new_list().expect("seg1"));
             shadow.refresh(&seg1, title_addr, 64);
-            // SAFETY: open list, valid buffers.
-            unsafe {
-                seg1.list.CopyBufferRegion(
-                    &out1_buf,
-                    0,
-                    &shadow.buffer,
-                    shadow.offset(title_addr),
-                    4,
-                );
-            }
+            seg1.copy_buffer(
+                &out1_buf,
+                0,
+                &shadow.buffer,
+                shadow.offset(title_addr),
+                4,
+            );
             seg1.keep(&out1_buf);
-            seg1.close();
+            HostCommands::close(&*seg1);
 
             // Launch Flight 1 asynchronously!
             host.execute_flight1(vec![seg1], vec![]);
@@ -1800,18 +1794,15 @@ mod tests {
 
             let seg2 = Arc::new(host.new_list().expect("seg2"));
             shadow.refresh(&seg2, title_addr, 64);
-            // SAFETY: open list, valid buffers.
-            unsafe {
-                seg2.list.CopyBufferRegion(
-                    &out2_buf,
-                    0,
-                    &shadow.buffer,
-                    shadow.offset(title_addr),
-                    4,
-                );
-            }
+            seg2.copy_buffer(
+                &out2_buf,
+                0,
+                &shadow.buffer,
+                shadow.offset(title_addr),
+                4,
+            );
             seg2.keep(&out2_buf);
-            seg2.close();
+            HostCommands::close(&*seg2);
 
             // Flight 2 MUST wait for Flight 1 before refreshing `shadow`.
             host.execute_flight1(vec![seg2], vec![]);
@@ -2024,6 +2015,76 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert!(flights >= 1, "the flight was not counted");
     }
 
+    /// With `VICTORY_PRESENT_QUEUED=1` PresentX queues the present behind
+    /// the work its queue holds: the submit worker runs it once that work ran,
+    /// its bottom-of-pipe write included, and not on the title's thread. While
+    /// that work waits for a value nobody has written yet (the title may write
+    /// it after PresentX returns), the title's next present does not wait for
+    /// the one held: it goes on once the worker is idle.
+    #[test]
+    fn a_queued_present_runs_behind_its_queues_work_and_never_holds_the_title_behind_a_wait() {
+        let Some(_) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::new(true, true);
+        const GREATER_EQUAL: u32 = 7;
+        // Leaked: a failing run may leave the work and the present queued.
+        let flag: &'static std::sync::atomic::AtomicU64 =
+            Box::leak(Box::new(std::sync::atomic::AtomicU64::new(0)));
+        let word: &'static mut u64 = Box::leak(Box::new(0));
+        let word_at = std::ptr::from_mut(word) as usize;
+
+        let (q, _f) = make_queue_and_fence();
+        let (_alloc, list) = make_title_list();
+        crate::list::wait64(list, std::ptr::from_ref(flag) as u64, GREATER_EQUAL, 1, 0);
+        crate::list::host_list(list)
+            .expect("host list")
+            .defer_write(word_at as *mut u8, Written::Value(0x5eed), 8);
+        close_title_list(list);
+        queue_execute(q, &[list]);
+
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let s = seen.clone();
+        crate::queue::queue_present_for_test(q, move || {
+            // SAFETY: a leaked word, written by the work before the present.
+            let w = unsafe { (word_at as *const u64).read_volatile() };
+            *s.lock().unwrap() = Some((w, std::thread::current().id()));
+        });
+        // The title's next present waits for this one on another thread, so
+        // that a wait that never ends fails the test rather than hangs it.
+        let wait_for_presents = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(crate::queue::wait_for_presents_for_test()));
+            rx.recv_timeout(Duration::from_secs(20))
+                .expect("the title's thread was held behind a present that could not run")
+        };
+
+        assert!(
+            !wait_for_presents(),
+            "the present ran before the work it was queued behind"
+        );
+        assert!(
+            seen.lock().unwrap().is_none(),
+            "the present ran before the work it was queued behind"
+        );
+
+        flag.store(1, Ordering::Release);
+        let start = Instant::now();
+        while !wait_for_presents() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the present did not run once its queue's work could"
+            );
+        }
+        let (w, thread) = seen.lock().unwrap().expect("the present ran");
+        assert_eq!(w, 0x5eed, "the present ran before its queue's work landed");
+        assert_ne!(
+            thread,
+            std::thread::current().id(),
+            "the present ran on the title's thread"
+        );
+    }
+
     /// Under `VICTORY_ASYNC_SUBMIT=1` a queue that waits for another
     /// queue's fence completes only after that queue's work: whenever the
     /// title reads the waiting queue's fence as reached, the other fence and
@@ -2103,8 +2164,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         // SAFETY: mapped 64-byte upload buffer.
         unsafe { src_ptr.cast::<u32>().write_volatile(value) };
         let seg = Arc::new(host.new_list().expect("host list"));
-        // SAFETY: open host list, valid buffers.
-        unsafe { seg.list.CopyBufferRegion(out, 0, &src, 0, 4) };
+        seg.copy_buffer(out, 0, &src, 0, 4);
         seg.keep(&src);
         seg.keep(out);
         seg.close();
@@ -2162,8 +2222,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         unsafe { title_ptr.cast::<u32>().write_volatile(0x2222_0002) };
         let seg2 = Arc::new(host.new_list().expect("seg2"));
         shadow.refresh(&seg2, title_addr, 64);
-        // SAFETY: open list, valid buffers.
-        unsafe { seg2.list.CopyBufferRegion(&out2, 0, &shadow.buffer, shadow.offset(title_addr), 4) };
+        seg2.copy_buffer(&out2, 0, &shadow.buffer, shadow.offset(title_addr), 4);
         seg2.keep(&out2);
         seg2.defer_write((&raw mut bop).cast(), Written::Value(7), 8);
         seg2.close();
@@ -2230,8 +2289,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 
         TEST_PAUSE_LANDING.store(true, Ordering::Release);
         let seg1 = Arc::new(host.new_list().expect("seg1"));
-        // SAFETY: open host list, valid D3D12 buffers.
-        unsafe { seg1.list.CopyBufferRegion(&shadow.buffer, shadow.offset(title_addr), &src, 0, 4) };
+        seg1.copy_buffer(&shadow.buffer, shadow.offset(title_addr), &src, 0, 4);
         seg1.keep(&src);
         shadow.gpu_writes(&seg1, title_addr, 4, false);
         seg1.close();
@@ -2240,8 +2298,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 
         let seg2 = Arc::new(host.new_list().expect("seg2"));
         shadow.refresh(&seg2, title_addr, 64);
-        // SAFETY: open list, valid buffers.
-        unsafe { seg2.list.CopyBufferRegion(&out2, 0, &shadow.buffer, shadow.offset(title_addr), 4) };
+        seg2.copy_buffer(&out2, 0, &shadow.buffer, shadow.offset(title_addr), 4);
         seg2.keep(&out2);
         seg2.close();
         host.execute_flight1(vec![seg2], vec![]);
@@ -2341,8 +2398,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         // SAFETY: mapped 64-byte upload buffer.
         unsafe { src_ptr.cast::<u32>().write_volatile(value) };
         let seg = Arc::new(host.new_list().expect("host list"));
-        // SAFETY: open host list, valid D3D12 buffers.
-        unsafe { seg.list.CopyBufferRegion(&shadow.buffer, shadow.offset(at), &src, 0, 4) };
+        seg.copy_buffer(&shadow.buffer, shadow.offset(at), &src, 0, 4);
         seg.keep(&src);
         shadow.gpu_writes(&seg, at, 4, false);
         seg.close();
@@ -2359,8 +2415,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     ) -> Arc<HostList> {
         let seg = Arc::new(host.new_list().expect("host list"));
         shadow.refresh(&seg, at, 64);
-        // SAFETY: open list, valid buffers.
-        unsafe { seg.list.CopyBufferRegion(out, 0, &shadow.buffer, shadow.offset(at), 4) };
+        seg.copy_buffer(out, 0, &shadow.buffer, shadow.offset(at), 4);
         seg.keep(out);
         seg.close();
         seg
@@ -2508,7 +2563,7 @@ void main() {
         // SAFETY: a live upload allocation, and both title lists are open.
         unsafe {
             upload_ptr.cast::<u32>().write(NEW);
-            writer_host.list.CopyBufferRegion(
+            writer_host.copy_buffer(
                 &shadow.buffer,
                 shadow.offset(write_address as u64),
                 &upload,
@@ -2744,8 +2799,7 @@ void main() {
         // after the title wrote it.
         let round = |refreshed: u64, shadow: &Arc<crate::shadow::Shadow>| {
             let seg1 = Arc::new(host.new_list().expect("seg1"));
-            // SAFETY: open host list, valid buffers.
-            unsafe { seg1.list.CopyBufferRegion(&sa.buffer, sa.offset(a), &src, 0, 4) };
+            seg1.copy_buffer(&sa.buffer, sa.offset(a), &src, 0, 4);
             seg1.keep(&src);
             sa.gpu_writes(&seg1, a, 4, false);
             seg1.close();

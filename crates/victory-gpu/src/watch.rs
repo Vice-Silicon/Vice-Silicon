@@ -1934,6 +1934,21 @@ pub(crate) fn alias_pages(at: usize, len: usize) -> Vec<usize> {
         .collect()
 }
 
+/// Alias links `(page, linked_pages)` for pages in `[at, at + len)` under
+/// one lock acquisition, used to enforce a single canonical GPU buffer per
+/// physical backing.
+pub(crate) fn alias_links(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    guards()
+        .alias_of
+        .range(first..last)
+        .map(|(&p, o)| (p, o.clone()))
+        .collect()
+}
+
 /// Handles a write access violation at `at`. Returns `true` when execution
 /// should resume (`EXCEPTION_CONTINUE_EXECUTION`), `false` when the fault does
 /// not belong to our guards (`EXCEPTION_CONTINUE_SEARCH`).

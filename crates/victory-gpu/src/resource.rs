@@ -1989,10 +1989,11 @@ pub(crate) fn evict_unused() {
     part.lap(EvictPart::GiveUp);
     empty_sparse_heap(frame);
     part.lap(EvictPart::SparseHeap);
-    // On unified memory these copies share the physical pool, but are not
-    // included in the card's usage. Count texture bytes already given up
-    // toward the pressure target and release eligible copies for the rest.
-    let copy_pressure = if unified() { remaining_pressure(pressure, texture_bytes) } else { 0 };
+    // Host copies of title memory live in system memory. On unified memory
+    // they also share the card's pool without counting in its usage, so the
+    // card's pressure left after the textures went is theirs too. Elsewhere
+    // only system memory pressure asks them to go, as before #754.
+    let copy_pressure = if unified() { remaining_pressure(pressure, texture_bytes) } else { ram };
     crate::shadow::release_idle(frame, copy_pressure);
     part.lap(EvictPart::IdleCopies);
     crate::shadow::release_stale(frame);

@@ -13,12 +13,15 @@
 //! What is behind the traits so far:
 //!
 //! - [`HostGpu`]: what the host GPU can run, command lists, and submission.
-//! - [`HostMemory`]: host buffers, by how the CPU and the GPU share them.
+//! - [`HostMemory`]: host buffers, by how the CPU and the GPU share them, plus
+//!   in-place title buffers and residency.
+//! - [`HostCommands`]: buffer copies, buffer state barriers, global
+//!   shader-write barriers, and closing a list for submission.
 //!
-//! Not yet: recording commands into a list (`HostList::list` is still a
-//! D3D12 command list, recorded directly), descriptor heaps and views, root
-//! signatures and pipelines, textures, and presentation. `docs/backend.md`
-//! lists the order they are meant to follow in.
+//! Not yet: draws, dispatches, bindings, texture copies and barriers
+//! (`HostList::list` is still a D3D12 command list), descriptor heaps and
+//! views, root signatures and pipelines, textures, and presentation.
+//! `docs/backend.md` lists the order they are meant to follow in.
 
 /// The host GPU: what it can run, its command lists, and its submissions.
 pub(crate) trait HostGpu: Send + Sync {
@@ -56,12 +59,37 @@ pub(crate) trait HostGpu: Send + Sync {
     fn execute(&self, runs: &[&Self::List]);
 }
 
+/// A host buffer placed directly over title memory (zero-copy).
+///
+/// On D3D12 this is either an `OpenExistingHeapFromAddress*` placed buffer
+/// (where the host supports it) or a `mach_vm_remap`-aliased write-back L0
+/// buffer under D3DMetal (#207). On Metal it is a `newBufferWithBytesNoCopy`
+/// buffer kept resident by `residency`.
+pub(crate) struct TitleBuffer<B, R> {
+    /// The host buffer backing `[address, address + len)`.
+    pub buffer: B,
+    /// CPU address of byte 0 of the title range (the mapped host buffer view
+    /// under `mach_vm_remap`, or `address as *mut u8` for in-place heaps and
+    /// Metal no-copy buffers).
+    pub cpu: *mut u8,
+    /// Byte offset inside `buffer` where byte 0 of the title range starts.
+    pub offset: u64,
+    /// Host GPU virtual address of byte 0 of the title range.
+    pub gpu: u64,
+    /// Keeps the underlying heap or residency-set membership alive for as
+    /// long as this buffer lives. Declared after `buffer` so `buffer` drops
+    /// first.
+    pub residency: R,
+}
+
 /// Host buffers, by how the CPU and the GPU share them. Each mapped buffer
 /// comes with the CPU address of its first byte, valid while the buffer
 /// lives.
 pub(crate) trait HostMemory: Send + Sync {
     /// A host buffer.
     type Buffer;
+    /// Keeps an in-place [`TitleBuffer`] backing alive and resident.
+    type Residency: Send + Sync;
 
     /// A buffer only the GPU reads and writes, ready to be copied into.
     fn default_buffer(&self, size: u64) -> Option<Self::Buffer>;
@@ -75,4 +103,323 @@ pub(crate) trait HostMemory: Send + Sync {
     /// A buffer in memory that the CPU reads and writes quickly and that
     /// shaders read and write too: for host copies of title memory.
     fn shared_buffer(&self, size: u64) -> Option<(Self::Buffer, *mut u8)>;
+
+    /// A zero-copy host buffer over `[address, address + len)` of title
+    /// memory, or `None` when the host does not support in-place title memory
+    /// or refuses this range.
+    ///
+    /// When `preserve_contents` is true, existing bytes in `[address, address + len)`
+    /// must survive (needed when the host remaps pages rather than wrapping
+    /// existing physical pages in place).
+    ///
+    /// # Safety
+    /// `[address, address + len)` must be committed, page-aligned, owned by
+    /// the caller, and stay mapped while the returned buffer lives.
+    unsafe fn title_buffer(
+        &self,
+        address: usize,
+        len: usize,
+        preserve_contents: bool,
+    ) -> Option<TitleBuffer<Self::Buffer, Self::Residency>>;
+
+    /// Ensures every live in-place title buffer is resident on the host GPU
+    /// before a submission runs (commits a Metal residency set; a no-op on
+    /// D3D12 where heaps stay resident while held by [`Self::Residency`]).
+    fn make_title_memory_resident(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HostMemory, TitleBuffer};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct MockBuffer(Arc<Mutex<Vec<&'static str>>>);
+
+    impl Drop for MockBuffer {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().push("buffer");
+        }
+    }
+
+    struct MockResidency {
+        live: Arc<AtomicUsize>,
+        drops: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Drop for MockResidency {
+        fn drop(&mut self) {
+            self.live.fetch_sub(1, Ordering::Relaxed);
+            self.drops.lock().unwrap().push("residency");
+        }
+    }
+
+    struct MockHost {
+        live: Arc<AtomicUsize>,
+        commits: AtomicUsize,
+        drops: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl HostMemory for MockHost {
+        type Buffer = MockBuffer;
+        type Residency = MockResidency;
+
+        fn default_buffer(&self, _size: u64) -> Option<Self::Buffer> {
+            None
+        }
+
+        fn upload_buffer(&self, _size: u64) -> Option<(Self::Buffer, *mut u8)> {
+            None
+        }
+
+        fn readback_buffer(&self, _size: u64) -> Option<(Self::Buffer, *mut u8)> {
+            None
+        }
+
+        fn shared_buffer(&self, _size: u64) -> Option<(Self::Buffer, *mut u8)> {
+            None
+        }
+
+        unsafe fn title_buffer(
+            &self,
+            address: usize,
+            len: usize,
+            _preserve_contents: bool,
+        ) -> Option<TitleBuffer<Self::Buffer, Self::Residency>> {
+            if address == 0 || len == 0 {
+                return None;
+            }
+            self.live.fetch_add(1, Ordering::Relaxed);
+            Some(TitleBuffer {
+                buffer: MockBuffer(self.drops.clone()),
+                cpu: address as *mut u8,
+                offset: 0,
+                gpu: 0x1000_0000 + address as u64,
+                residency: MockResidency {
+                    live: self.live.clone(),
+                    drops: self.drops.clone(),
+                },
+            })
+        }
+
+        fn make_title_memory_resident(&self) {
+            self.commits.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn title_buffer_drops_buffer_before_residency_and_tracks_commits() {
+        let host = MockHost {
+            live: Arc::new(AtomicUsize::new(0)),
+            commits: AtomicUsize::new(0),
+            drops: Arc::new(Mutex::new(Vec::new())),
+        };
+        let mut backing = [0u8; 64];
+        let tb = unsafe {
+            // SAFETY: valid test stack buffer.
+            host.title_buffer(backing.as_mut_ptr() as usize, backing.len(), true)
+        }
+        .expect("title_buffer");
+        assert_eq!(host.live.load(Ordering::Relaxed), 1);
+        host.make_title_memory_resident();
+        assert_eq!(host.commits.load(Ordering::Relaxed), 1);
+        drop(tb);
+        assert_eq!(host.live.load(Ordering::Relaxed), 0);
+        assert_eq!(*host.drops.lock().unwrap(), vec!["buffer", "residency"]);
+    }
+}
+
+/// How the GPU uses a host buffer on either side of a barrier.
+///
+/// D3D12 turns these into resource-state transitions; a Metal host has no
+/// per-buffer layout states and only needs execution and memory ordering
+/// where a write precedes a later read or write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BufferState {
+    /// Default / shared state between submissions and CPU refreshes.
+    Common,
+    /// Unordered shader writes (and read-modify-write).
+    UnorderedAccess,
+    /// Shader reads from any stage.
+    ShaderRead,
+    /// Source of a GPU copy.
+    CopySource,
+    /// Destination of a GPU copy.
+    CopyDest,
+    /// Argument buffer read by an indirect draw or dispatch.
+    IndirectArgument,
+}
+
+/// Copy and barrier commands recorded into a host command list.
+///
+/// The first slice of command recording moved behind a trait
+/// (`docs/backend.md`, step 1): buffer copies, buffer state transitions,
+/// global shader-write barriers, and closing the list for submission.
+/// Draws, dispatches and bindings stay on `HostList::list` until the next
+/// step.
+#[allow(dead_code)]
+pub(crate) trait HostCommands {
+    /// A host buffer, matching [`HostMemory::Buffer`].
+    type Buffer;
+
+    /// Copies `bytes` from `src` at `src_offset` into `dst` at `dst_offset`.
+    fn copy_buffer(
+        &self,
+        dst: &Self::Buffer,
+        dst_offset: u64,
+        src: &Self::Buffer,
+        src_offset: u64,
+        bytes: u64,
+    );
+
+    /// Copies the whole `src` buffer into `dst`.
+    fn copy_whole_buffer(&self, dst: &Self::Buffer, src: &Self::Buffer);
+
+    /// Orders every shader write recorded earlier on this list before any
+    /// shader read or write recorded after it.
+    fn uav_barrier(&self);
+
+    /// Moves a buffer from `before` to `after`.
+    fn buffer_barrier(
+        &self,
+        buffer: &Self::Buffer,
+        before: BufferState,
+        after: BufferState,
+    ) {
+        self.buffer_barriers(&[(buffer, before, after)], false);
+    }
+
+    /// Batches buffer transitions (and, when `with_uav` is true, a global
+    /// shader-write barrier) into one host barrier call.
+    fn buffer_barriers(
+        &self,
+        transitions: &[(&Self::Buffer, BufferState, BufferState)],
+        with_uav: bool,
+    );
+
+    /// Closes the list so [`HostGpu::execute`] can run it.
+    fn close(&self);
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::{BufferState, HostCommands};
+    use std::cell::RefCell;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Op {
+        CopyBuffer {
+            dst: u32,
+            dst_offset: u64,
+            src: u32,
+            src_offset: u64,
+            bytes: u64,
+        },
+        CopyWhole {
+            dst: u32,
+            src: u32,
+        },
+        UavBarrier,
+        BufferBarriers {
+            transitions: Vec<(u32, BufferState, BufferState)>,
+            with_uav: bool,
+        },
+        Close,
+    }
+
+    #[derive(Default)]
+    struct RecordingList {
+        ops: RefCell<Vec<Op>>,
+    }
+
+    impl HostCommands for RecordingList {
+        type Buffer = u32;
+
+        fn copy_buffer(
+            &self,
+            dst: &u32,
+            dst_offset: u64,
+            src: &u32,
+            src_offset: u64,
+            bytes: u64,
+        ) {
+            self.ops.borrow_mut().push(Op::CopyBuffer {
+                dst: *dst,
+                dst_offset,
+                src: *src,
+                src_offset,
+                bytes,
+            });
+        }
+
+        fn copy_whole_buffer(&self, dst: &u32, src: &u32) {
+            self.ops.borrow_mut().push(Op::CopyWhole {
+                dst: *dst,
+                src: *src,
+            });
+        }
+
+        fn uav_barrier(&self) {
+            self.ops.borrow_mut().push(Op::UavBarrier);
+        }
+
+        fn buffer_barriers(
+            &self,
+            transitions: &[(&u32, BufferState, BufferState)],
+            with_uav: bool,
+        ) {
+            self.ops.borrow_mut().push(Op::BufferBarriers {
+                transitions: transitions.iter().map(|&(b, from, to)| (*b, from, to)).collect(),
+                with_uav,
+            });
+        }
+
+        fn close(&self) {
+            self.ops.borrow_mut().push(Op::Close);
+        }
+    }
+
+    #[test]
+    fn host_commands_records_copies_barriers_and_close() {
+        let list = RecordingList::default();
+        list.copy_buffer(&2, 16, &1, 8, 64);
+        list.buffer_barrier(&2, BufferState::CopyDest, BufferState::CopySource);
+        list.uav_barrier();
+        list.copy_whole_buffer(&3, &2);
+        list.buffer_barriers(
+            &[
+                (&2, BufferState::CopySource, BufferState::Common),
+                (&3, BufferState::CopyDest, BufferState::IndirectArgument),
+            ],
+            true,
+        );
+        list.close();
+
+        assert_eq!(
+            &*list.ops.borrow(),
+            &[
+                Op::CopyBuffer {
+                    dst: 2,
+                    dst_offset: 16,
+                    src: 1,
+                    src_offset: 8,
+                    bytes: 64,
+                },
+                Op::BufferBarriers {
+                    transitions: vec![(2, BufferState::CopyDest, BufferState::CopySource)],
+                    with_uav: false,
+                },
+                Op::UavBarrier,
+                Op::CopyWhole { dst: 3, src: 2 },
+                Op::BufferBarriers {
+                    transitions: vec![
+                        (2, BufferState::CopySource, BufferState::Common),
+                        (3, BufferState::CopyDest, BufferState::IndirectArgument),
+                    ],
+                    with_uav: true,
+                },
+                Op::Close,
+            ]
+        );
+    }
 }

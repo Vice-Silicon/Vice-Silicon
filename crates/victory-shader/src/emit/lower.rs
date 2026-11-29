@@ -57,8 +57,10 @@ pub(super) use round_mode::round16_after;
 #[cfg(any(test, all(windows, feature = "host")))]
 pub(crate) use retry::lower;
 pub(crate) use retry::lower_limited;
+#[cfg(test)]
+pub(crate) use retry::lower_literal;
 #[cfg(all(test, windows))]
-pub(crate) use retry::{lower_literal, lower_pruned};
+pub(crate) use retry::lower_pruned;
 
 type Why = &'static str;
 

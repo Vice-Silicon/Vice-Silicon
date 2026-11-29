@@ -88,6 +88,10 @@ if addrs and os.path.exists(EXE):
 for name, total, nodes in threads:
     if wanted and not any(w in name for w in wanted):
         continue
+    # Rosetta's exception server waits in the kernel under a frame `sample`
+    # cannot name, so it would look fully busy (docs/m5-pro.md).
+    if not wanted and "com.apple.rosetta.exceptionserver" in name:
+        continue
     child = [0] * len(nodes)
     stack = []
     for i, (depth, count, *_) in enumerate(nodes):

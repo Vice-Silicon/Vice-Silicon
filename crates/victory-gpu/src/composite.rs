@@ -45,6 +45,27 @@ pub(crate) fn output_size(width: u32, height: u32) -> (u32, u32) {
     limit.map_or((width, height), |limit| fit_output(width, height, limit))
 }
 
+/// Choose a back-buffer size that fits both the title's render size and the
+/// actual client area, while matching the client area's aspect ratio. The
+/// compositor places the title image inside this canvas with black bars when
+/// the monitor and title have different proportions.
+pub(crate) fn output_size_for_target(source: (u32, u32), target: (u32, u32)) -> (u32, u32) {
+    let source_output = output_size(source.0, source.1);
+    let source_ratio = u64::from(source.0) * u64::from(target.1);
+    let target_ratio = u64::from(target.0) * u64::from(source.1);
+    let difference = source_ratio.abs_diff(target_ratio);
+    // Border and DPI rounding can shift a window's client ratio slightly.
+    // Keep those ordinary 16:9 windows on the direct-copy path.
+    if difference.saturating_mul(100) <= source_ratio.max(target_ratio) {
+        return source_output;
+    }
+    let limit = (
+        source_output.0.min(target.0),
+        source_output.1.min(target.1),
+    );
+    fit_output(target.0, target.1, limit)
+}
+
 const SOURCE: &str = r#"
 cbuffer C : register(b0) { uint width; uint height; uint overWidth; uint overHeight; uint outWidth; uint outHeight; };
 Texture2D<float4> picture : register(t0);
@@ -53,9 +74,22 @@ RWTexture2D<float4> result : register(u0);
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= outWidth || id.y >= outHeight) return;
-    uint2 pixel = id.xy;
-    if (width != outWidth || height != outHeight)
-        pixel = (2 * id.xy + 1) * uint2(width, height) / (2 * uint2(outWidth, outHeight));
+    uint fitWidth;
+    uint fitHeight;
+    if (outWidth * height <= outHeight * width) {
+        fitWidth = outWidth;
+        fitHeight = max(1, height * outWidth / width);
+    } else {
+        fitHeight = outHeight;
+        fitWidth = max(1, width * outHeight / height);
+    }
+    uint2 origin = (uint2(outWidth, outHeight) - uint2(fitWidth, fitHeight)) / 2;
+    if (id.x < origin.x || id.y < origin.y || id.x >= origin.x + fitWidth || id.y >= origin.y + fitHeight) {
+        result[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+    uint2 local = id.xy - origin;
+    uint2 pixel = min((2 * local + 1) * uint2(width, height) / (2 * uint2(fitWidth, fitHeight)), uint2(width - 1, height - 1));
     float4 p = picture.Load(int3(pixel, 0));
     if (overWidth == 0) {
         result[id.xy] = p;
@@ -350,10 +384,21 @@ mod tests {
 
     #[test]
     fn the_720p_output_samples_the_whole_picture_and_overlay() {
+        check_presented_pixels((1280, 720), (1280, 720));
+    }
+
+    #[test]
+    fn different_client_aspects_center_the_picture_and_overlay_inside_black_bars() {
+        check_presented_pixels((960, 720), (960, 540));
+        check_presented_pixels((1280, 540), (960, 540));
+    }
+
+    fn check_presented_pixels((w, h): (u32, u32), (image_w, image_h): (u32, u32)) {
         let Some(host) = crate::host::host() else { return };
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
         let compositor = Compositor::new(&host.device).unwrap();
-        let (w, h) = fit_output(1920, 1080, (1280, 720));
+        let left = (w - image_w) / 2;
+        let top = (h - image_h) / 2;
         let stride = (w * 4).next_multiple_of(256);
         let picture_pixel = |x: u32, y: u32| [x as u8, y as u8, 37, 77];
         let overlay_pixel = |x: u32, y: u32| [21, x as u8, y as u8, if (x + y).is_multiple_of(3) { 255 } else { 0 }];
@@ -381,12 +426,16 @@ mod tests {
             unsafe { back.Map(0, None, Some(&mut data)) }.unwrap();
             for y in 0..h {
                 for x in 0..w {
-                    let (sx, sy) = ((2 * x + 1) * 1920 / (2 * w), (2 * y + 1) * 1080 / (2 * h));
-                    let mut expected = picture_pixel(sx, sy);
-                    if blend {
-                        let top = overlay_pixel(sx * 2, sy * 2);
-                        if top[3] == 255 { expected = top; }
-                        expected[3] = 255;
+                    let mut expected = [0, 0, 0, 255];
+                    if (left..left + image_w).contains(&x) && (top..top + image_h).contains(&y) {
+                        let sx = (2 * (x - left) + 1) * 1920 / (2 * image_w);
+                        let sy = (2 * (y - top) + 1) * 1080 / (2 * image_h);
+                        expected = picture_pixel(sx, sy);
+                        if blend {
+                            let overlay = overlay_pixel(sx * 2, sy * 2);
+                            if overlay[3] == 255 { expected = overlay; }
+                            expected[3] = 255;
+                        }
                     }
                     // SAFETY: x and y are inside the mapped output footprint.
                     let actual = unsafe { *data.cast::<[u8; 4]>().add((y * stride / 4 + x) as usize) };
@@ -396,6 +445,7 @@ mod tests {
             // SAFETY: this test owns the finished readback.
             unsafe { back.Unmap(0, None) };
         }
+        eprintln!("verified {image_w}x{image_h} image on {w}x{h} output with and without the overlay");
     }
 
     /// A 4x4 red picture under a 2x2 overlay whose top-left texel is opaque

@@ -11,9 +11,9 @@ use std::sync::{Arc, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{Interface, s};
 
-use crate::backend::HostMemory;
+use crate::backend::{BufferState, HostCommands, HostMemory};
 use crate::compute::{Param, pipeline};
-use crate::host::{HostList, transition, uav_barrier};
+use crate::host::HostList;
 use crate::shadow::{Shadow, Widened};
 
 const SOURCE: &str = r#"
@@ -355,10 +355,7 @@ pub(crate) fn sync(
             }
         }
     }
-    // SAFETY: an open list and the widened buffers the copies just wrote.
-    unsafe {
-        list.list.ResourceBarrier(&[uav_barrier()]);
-    }
+    list.uav_barrier();
     list.widen_end_all(&buffers);
     list.need_rebind();
     Some(keys)
@@ -474,47 +471,31 @@ fn patch(list: &HostList, copier: &Copier, view: &Widened, prepared: Prepared) {
             sources.push(buffer);
         }
     }
-    let moved = |before, after| -> Vec<D3D12_RESOURCE_BARRIER> {
-        sources
-            .iter()
-            .map(|b| transition(b, before, after))
-            .collect()
-    };
-    // SAFETY: an open list and live buffers, in the state shaders wrote them.
-    unsafe {
-        list.list.ResourceBarrier(&moved(
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
-        ));
-    }
+    let to_copy: smallvec::SmallVec<[(&ID3D12Resource, BufferState, BufferState); 8]> = sources
+        .iter()
+        .map(|&b| (b, BufferState::UnorderedAccess, BufferState::CopySource))
+        .collect();
+    list.buffer_barriers(&to_copy, false);
     for segment in &prepared.segments {
         list.keep_shadow(&segment.shadow);
-        // SAFETY: an open list and live buffers; the source range is inside
-        // the shadow and the destination inside the staging buffer.
-        unsafe {
-            list.list.CopyBufferRegion(
-                &prepared.patches,
-                u64::from(segment.staging),
-                &segment.shadow.buffer,
-                segment.copy_offset,
-                u64::from(segment.copy_len),
-            );
-        }
-    }
-    // SAFETY: an open list, the staging buffer the copies just wrote, and
-    // the sources back for later shaders' unordered accesses.
-    unsafe {
-        let mut barriers = moved(
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        );
-        barriers.push(transition(
+        list.copy_buffer(
             &prepared.patches,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-        ));
-        list.list.ResourceBarrier(&barriers);
+            u64::from(segment.staging),
+            &segment.shadow.buffer,
+            segment.copy_offset,
+            u64::from(segment.copy_len),
+        );
     }
+    let mut barriers: smallvec::SmallVec<[(&ID3D12Resource, BufferState, BufferState); 8]> = sources
+        .iter()
+        .map(|&b| (b, BufferState::CopySource, BufferState::UnorderedAccess))
+        .collect();
+    barriers.push((
+        &prepared.patches,
+        BufferState::CopyDest,
+        BufferState::ShaderRead,
+    ));
+    list.buffer_barriers(&barriers, false);
     // SAFETY: live buffers.
     let (destination, patches, metadata) = unsafe {
         (
