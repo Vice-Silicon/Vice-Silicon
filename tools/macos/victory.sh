@@ -111,6 +111,15 @@ fi
 if [ "${1:-}" = run ]; then
     "$(dirname "$WINE")/wineserver" -k 2>/dev/null || true
     "$(dirname "$WINE")/wineserver" -w 2>/dev/null || true
+    # Pads reach the game through SDL rather than raw HID: a DualSense over
+    # Bluetooth sent no buttons to the game until Wine's bus was told so
+    # (#829). Once per prefix; VICTORY_HIDRAW=1 keeps raw HID.
+    if [ "${VICTORY_HIDRAW:-0}" != 1 ] && [ ! -f "$WINEPREFIX/.victory-no-hidraw" ] && [ -d "$WINEPREFIX" ]; then
+        if "$WINE" reg add 'HKCU\Software\Wine\Bus' /v DisableHidraw /t REG_DWORD /d 1 /f >/dev/null 2>&1; then
+            touch "$WINEPREFIX/.victory-no-hidraw"
+        fi
+        "$(dirname "$WINE")/wineserver" -w 2>/dev/null || true
+    fi
 fi
 # With fault tracking on, Rosetta stops on a 256-bit store that writes across
 # into a guarded page unless the loader splits it, and the loader splits the
