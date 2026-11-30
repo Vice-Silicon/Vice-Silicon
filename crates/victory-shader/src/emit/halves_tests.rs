@@ -7469,6 +7469,121 @@ fn narrower_exec_completion() {
     }
 }
 
+/// A comparison writes the two dwords of one mask. Only one dword remains
+/// when a numeric bit test reads the pair, with the other holding bit 8.
+#[derive(Clone, Copy, Debug)]
+enum MaskWord {
+    Low,
+    High,
+    Neither,
+}
+
+fn one_word_of_lane_mask(word: MaskWord, threads: u32) -> NativeProgram {
+    let mut w = PROLOGUE.to_vec();
+    w.extend([
+        0x3420_0085, // v_lshlrev_b32 v16, 5, v0: 8 dwords per thread
+        0x3606_00BF, // v_and_b32 v3, 63, v0: console lane
+        0xD4C2_0008,
+        match word {
+            MaskWord::Low => 0x0001_1103, // v_cmp_eq_u32 s[8:9], v3, 8
+            _ => 0x0001_5103,             // v_cmp_eq_u32 s[8:9], v3, 40
+        },
+    ]);
+    if !matches!(word, MaskWord::Low) {
+        w.extend([0xBE88_03FF, 0x100]); // s_mov_b32 s8, 0x100
+    }
+    if !matches!(word, MaskWord::High) {
+        w.extend([0xBE89_03FF, 0x100]); // s_mov_b32 s9, 0x100
+    }
+    w.extend([
+        0xBF0F_A808, // s_bitcmp1_b64 s[8:9], 40
+        0x850C_8081, // s_cselect_b32 s12, 1, 0
+        0x7E04_020C, // v_mov_b32 v2, s12
+        0xBF0F_8808, // s_bitcmp1_b64 s[8:9], 8
+        0x850D_8081, // s_cselect_b32 s13, 1, 0
+        0x7E0C_020D, // v_mov_b32 v6, s13
+    ]);
+    w.extend(store(2, 0));
+    w.extend(store(6, 4));
+    w.push(S_ENDPGM);
+    native(&w, true, threads, 0)
+}
+
+#[test]
+fn one_word_of_lane_mask_used_as_a_number_requires_console_lanes() {
+    for (word, wave) in [
+        (MaskWord::Low, Some(32)),
+        (MaskWord::Neither, None),
+        (MaskWord::High, Some(32)),
+    ] {
+        let program = one_word_of_lane_mask(word, 96);
+        let l = lowered_with(&program, true, true).expect("lowers");
+        assert_eq!(l.wave_size, wave, "{word:?}");
+    }
+}
+
+#[test]
+fn one_word_of_lane_mask_is_read_as_data_on_32_lane_hardware() {
+    let hosts = Host::each_hardware();
+    let mut ran = false;
+    for (adapter, host) in &hosts {
+        if !host.wave32().expect("query wave width") {
+            continue;
+        }
+        for word in [MaskWord::Low, MaskWord::Neither, MaskWord::High] {
+            for threads in [32, 64, 96, 105, 128] {
+                let program = one_word_of_lane_mask(word, threads);
+                let shader = super::translate_with(
+                    &compute_container(&program),
+                    scalar_first_lane_options(),
+                )
+                .expect("production translation");
+                let (root, pipeline) = host.compute_pipeline(&shader).expect("GPU pipeline");
+                let out = host
+                    .dispatch(
+                        &root,
+                        &pipeline,
+                        &Dispatch {
+                            roots: vec![(
+                                0,
+                                Root::Constants(vec![0; shader.user_data_dwords() as usize]),
+                            )],
+                            views: &[
+                                View::Texture(1, 1, &[[0.0; 4]]),
+                                View::Buffer {
+                                    data: &[0; 4],
+                                    stride: Stride::Structured(16),
+                                },
+                                View::RawUav(threads * 8),
+                            ],
+                            samplers: &[],
+                            groups: [1, 1, 1],
+                        },
+                    )
+                    .expect("dispatch and readback");
+                assert_eq!(out[0].len(), (threads * 8) as usize);
+                for (lane, values) in out[0].as_chunks::<8>().0.iter().enumerate() {
+                    let base = lane as u32 & !63;
+                    let high = u32::from(!matches!(word, MaskWord::High) || base + 40 < threads);
+                    assert_eq!(
+                        values,
+                        &[high, 1, 0, 0, 0, 0, 0, 0],
+                        "{adapter}, {word:?}, {threads} threads, lane {lane}"
+                    );
+                }
+            }
+        }
+        ran = true;
+    }
+    if !ran {
+        assert!(
+            std::env::var_os("VICTORY_REQUIRE_GPU_TESTS").is_none(),
+            "requires a hardware D3D12 device with 32-lane waves"
+        );
+        eprintln!("no 32-lane hardware D3D12 device; skipped");
+    }
+}
+
 const GUARDED_FIRST_SEED: u32 = 0xA5A5_FFFF;
 
 /// Read two different values back to back under four independent masks. Keep

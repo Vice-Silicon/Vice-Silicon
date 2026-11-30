@@ -609,7 +609,11 @@ fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
         _ => return false,
     };
     ops.into_iter().any(|op| match *op {
-        Operand::Scalar { code, .. } if code != NULL => i.read(Reg::S(code)).is_some_and(is_mask),
+        // The pair may hold a number in its low word and a lane mask in
+        // its high word, for example after overwriting the low compare result.
+        Operand::Scalar { code, dwords } if code != NULL => (0..dwords)
+            .filter_map(|dword| code.checked_add(dword))
+            .any(|reg| i.read(Reg::S(reg)).is_some_and(is_mask)),
         _ => false,
     })
 }
