@@ -179,11 +179,7 @@ impl Drop for Resource {
         }
         if let Some(g) = gpu() {
             for h in [self.buffer, self.texture] {
-                if h != 0 {
-                    residency::remove(g, h);
-                    // SAFETY: our object, released once, out of the set.
-                    unsafe { (g.wm.NSObject_release)(h) };
-                }
+                residency::release(g, h);
             }
         }
     }
