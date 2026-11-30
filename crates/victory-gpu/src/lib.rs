@@ -20,6 +20,8 @@
 mod alias;
 pub mod bench;
 #[cfg(windows)]
+mod back_split;
+#[cfg(windows)]
 mod backend;
 #[cfg(windows)]
 mod ambient;

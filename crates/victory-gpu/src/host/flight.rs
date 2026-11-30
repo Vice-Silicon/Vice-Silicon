@@ -21,6 +21,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::calls::{LeftOut, Path};
 use super::{Batch, Holding, Host, HostList, Mark, Step as ListStep};
 use crate::object::This;
 
@@ -747,6 +748,7 @@ pub(crate) fn log_frame(frames: f64) {
     let ahead_wait = AHEAD_WAIT_US
         .each_ref()
         .map(|a| a.swap(0, Ordering::Relaxed));
+    crate::back_split::log(frames);
     if flights == 0 {
         return;
     }
@@ -1170,6 +1172,8 @@ impl Host {
         let mark = self.mark_for_slot(slot);
         // Split marks are shared: kept together behind a flight in the air.
         if mark.is_none() || still_behind {
+            let why = if mark.is_none() { LeftOut::NoMark } else { LeftOut::Behind };
+            super::calls::splits_left_out(why, native_boundaries.len());
             native_boundaries.clear();
         }
         let mut split_pool = (!native_boundaries.is_empty())
@@ -1188,6 +1192,7 @@ impl Host {
                 *pool = None;
             }
             if pool.is_none() {
+                super::calls::splits_left_out(LeftOut::NoMarks, native_boundaries.len());
                 native_boundaries.clear();
             }
         }
@@ -1240,11 +1245,14 @@ impl Host {
                 marked.push(m.list());
                 #[cfg(test)]
                 super::tests::native_call(marked.len());
+                super::calls::call(Path::Flight, marked.len());
                 queue.ExecuteCommandLists(&marked);
                 first = end;
             }
             #[cfg(test)]
             super::tests::native_call(group.len() - first);
+            super::calls::call(Path::Flight, group.len() - first);
+            super::calls::submission(Path::Flight);
             queue.ExecuteCommandLists(&group[first..]);
             match queue.Signal(fence, queue_fence_value).and_then(|()| {
                 fence.SetEventOnCompletion(queue_fence_value, self.event)?;
@@ -1555,6 +1563,8 @@ impl Host {
             crate::fence::let_go(fence as This);
         }
         state.landing = false;
+        drop(state);
+        crate::back_split::landing_done(gpu_done);
     }
 }
 
