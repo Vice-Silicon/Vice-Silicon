@@ -8,6 +8,7 @@
 //! One process, one device, one recorder: everything in one test.
 #![cfg(windows)]
 
+use victory_gpu::replay::look;
 use victory_gpu::replay::play::{self, Detail, Options, Player, Waits};
 use victory_gpu::replay::record;
 use victory_gpu::replay::testing::{self, RESULTS, SIZE, TARGET};
@@ -210,4 +211,90 @@ fn a_frame_recorded_through_the_host_layer_is_replayed() {
     .unwrap();
     assert_eq!(with[0].1.picture, Some((f64::INFINITY, true)));
     assert!(with[0].1.notes.iter().any(|n| n.starts_with("0 of 3 pipelines made with shaders of")), "{:?}", with[0].1.notes);
+
+    // The last dispatch of the pass that writes the results: its list and
+    // command, as the listing numbers them.
+    let (mut at, mut list, mut compute) = (None, 0, false);
+    for l in &listing {
+        if let Some(rest) = l.strip_prefix("list ") {
+            list = rest.split(' ').next().unwrap().parse().unwrap();
+            compute = false;
+        } else if l.contains(" Pipeline ") {
+            compute = l.contains("replay test: compute");
+        } else if compute && l.contains(" Dispatch ") {
+            at = Some((list, l.split(' ').next().unwrap().parse::<u32>().unwrap()));
+        }
+    }
+    let (list, command) = at.expect("the pass's dispatch is listed");
+    let results_id = Player::load(dir.path(), &Options::default())
+        .unwrap()
+        .named(RESULTS)
+        .unwrap();
+
+    // Without a GPU: where each resource's starting contents lie (13
+    // columns, the name last), and which of the frame's CPU writes cover a
+    // byte of the results (the recorder sees the pass's writes as changes
+    // before the next submission).
+    let mut contents = Vec::new();
+    look::contents(dir.path(), &mut |l| contents.push(l.to_owned())).unwrap();
+    assert!(!contents.is_empty());
+    assert!(
+        contents.iter().all(|l| l.split('\t').count() == 13),
+        "{contents:?}"
+    );
+    assert!(
+        contents.iter().any(|l| l.ends_with(&format!("\t{TARGET}"))),
+        "{contents:?}"
+    );
+    let mut writes = Vec::new();
+    look::writes_at(dir.path(), results_id, 0, &mut |l| {
+        writes.push(l.to_owned())
+    })
+    .unwrap();
+    assert!(
+        writes.iter().any(|l| l.starts_with("submission ")),
+        "{writes:?}"
+    );
+
+    // Cut right after that dispatch, the results poisoned before its
+    // submission and dumped after the cut: what the pass wrote, and the
+    // poison where it wrote nothing.
+    let dumped = dir.path().join("dump");
+    let cut = play::replay(
+        dir.path(),
+        &Options {
+            until: Some((list, Some(command))),
+            dump: Some(dumped.clone()),
+            dump_from: Some((list, None)),
+            dump_ids: vec![results_id],
+            poison: vec![results_id],
+            loops: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let notes = &cut[0].1.notes;
+    assert!(
+        notes.iter().any(|n| n.starts_with(&format!(
+            "the frame is cut after command {command} of list {list}"
+        ))),
+        "{notes:?}"
+    );
+    let bytes = std::fs::read(dumped.join(format!("{results_id}-0.bin"))).unwrap();
+    assert_eq!(
+        &bytes[..made.results.len()],
+        &made.results[..],
+        "what the pass wrote"
+    );
+    assert!(
+        bytes[made.results.len()..].iter().all(|&b| b == 0xA5),
+        "the poison where it wrote nothing"
+    );
+    let index = std::fs::read_to_string(dumped.join("index.tsv")).unwrap();
+    assert!(
+        index
+            .lines()
+            .any(|l| l.starts_with(&format!("{results_id}\t0\t"))),
+        "{index}"
+    );
 }

@@ -184,6 +184,20 @@ To measure a change of the translator: record once with the build in use
     tools/macos/replay.sh <folder> --retranslate <shaders>
     tools/macos/replay.sh <folder> --compare --shaders <shaders>
 
+To check what one pass writes (two translations of it, or two hosts):
+find its list and command with `--listing`, then cut the frame right after
+it, fill the buffers it writes with `0xA5` before its submission, and dump
+them:
+
+    tools/macos/replay.sh <folder> --listing 30..40
+    tools/macos/replay.sh <folder> --until 34:11 --dump-from 34 --poison 812 --dump-id 812 --dump <out>
+
+`<out>/812-0.bin` then holds what list 34 wrote up to command 11, and
+`0xA5` where it wrote nothing. Without `--poison` a pass that writes what
+the frame before wrote (the capture's start holds that) cannot be told from
+one that writes nothing. Run the same cut with `--shaders <other>` into
+another folder and compare the files.
+
 ### What a replay takes
 
 A capture of a title's frame (20,000 resources, 5.3 GB of textures, 11.5 GB
@@ -241,6 +255,8 @@ next to a title or a large build on a 48 GB machine.
 Tests: `tools/macos/test-wine.sh -p victory-gpu --test replay` (a made-up
 frame through the host layer, recorded and replayed in every way: the same
 picture, buffers and textures of every format; two of its draws read
-arguments the host layer clamps, one in the list before), `--test replay_big --
+arguments the host layer clamps, one in the list before; the frame cut after
+its compute pass with the pass's buffer poisoned and dumped, and looked into
+with `--contents` and `--writes-at`), `--test replay_big --
 --ignored --nocapture` (what a frame of a title's size costs), and the
 format's own in the native suite.
