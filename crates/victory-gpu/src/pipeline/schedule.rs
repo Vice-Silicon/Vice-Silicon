@@ -574,13 +574,19 @@ mod tests {
     /// Without a frame window a pipeline the compiler has been on for longer
     /// than the per-pipeline budget still ends the wait (a stalled compiler),
     /// and the next frame's dispatch of it falls back to the graphics budget.
+    ///
+    /// The waits last about 40 ms and exactly the 20 ms graphics budget, and
+    /// are bounded above by half the backstop they must be told apart from:
+    /// with the whole suite running in parallel, a condvar timeout can wake
+    /// well over 100 ms late (as in #747).
     #[test]
     fn without_a_frame_window_a_stalled_compiler_ends_the_wait() {
+        let backstop = Duration::from_secs(5);
         let budgets = WaitBudgets::with_frame_window(
             Duration::from_millis(20),
             Duration::from_millis(120),
             None,
-            Duration::from_secs(5),
+            backstop,
         );
         let done = (Mutex::new(()), Condvar::new());
         let started_making = Instant::now() - Duration::from_millis(80);
@@ -588,18 +594,15 @@ mod tests {
         assert!(!first.ready);
         assert!(first.compute_timed_out);
         assert!(first.pipeline_timed_out);
-        assert!(
-            first.waited < Duration::from_millis(200),
-            "{:?}",
-            first.waited
-        );
+        assert!(first.waited < backstop / 2, "{:?}", first.waited);
         let next = budgets.wait_for(2, true, || started_making.elapsed(), || false, &done);
         assert!(!next.used_compute_budget);
         assert!(
-            next.waited <= Duration::from_millis(60),
+            next.waited >= Duration::from_millis(20),
             "{:?}",
             next.waited
         );
+        assert!(next.waited < backstop / 2, "{:?}", next.waited);
     }
 
     /// A pipeline no worker ever starts is waited for at most the backstop.
