@@ -6074,13 +6074,15 @@ impl HostList {
         // so the batch sees them in list order.
         let mut slot_run: Option<&std::sync::Arc<crate::bindless::Viewed>> = None;
         let mut slot_indices: Vec<u32> = Vec::new();
-        let flush_slots = |run: &mut Option<&std::sync::Arc<crate::bindless::Viewed>>,
-                           indices: &mut Vec<u32>,
-                           batch: &mut Batch| {
+        let mut locks_saved = 0;
+        let mut flush_slots = |run: &mut Option<&std::sync::Arc<crate::bindless::Viewed>>,
+                               indices: &mut Vec<u32>,
+                               batch: &mut Batch| {
             if let Some(viewed) = run.take()
                 && !indices.is_empty()
             {
                 crate::bindless::refresh_slots(viewed, indices, |s, a, l| batch.add(s, a, l));
+                locks_saved += (indices.len() - 1) as u64;
             }
             indices.clear();
         };
@@ -6288,6 +6290,9 @@ impl HostList {
             }
         }
         flush_slots(&mut slot_run, &mut slot_indices, batch);
+        if locks_saved > 0 {
+            SLOT_LOCKS_SAVED.fetch_add(locks_saved, Ordering::Relaxed);
+        }
     }
 }
 
@@ -6439,6 +6444,9 @@ mod slot_once_tests {
 
 /// Table slots asked again since the last frame report ([`slot_once`]).
 static SLOTS_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Heap locks avoided by looking up several table slots under one lock.
+static SLOT_LOCKS_SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 struct BatchBuffers {
     refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, crate::ranges::Ranges)>,
@@ -8235,6 +8243,11 @@ impl Meter {
                         n[2] as f64 / report_frames
                     );
                 }
+                let saved = SLOT_LOCKS_SAVED.swap(0, Ordering::Relaxed);
+                tracing::info!(
+                    "table slot heap locks avoided per frame: {:.0}",
+                    saved as f64 / report_frames
+                );
             }
             #[cfg(windows)]
             crate::descriptor::log_sync(report_frames);
