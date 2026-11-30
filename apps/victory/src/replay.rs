@@ -164,6 +164,12 @@ pub(crate) struct Replay {
     /// With --dump: these resources too, by id (may be given several times).
     #[arg(long)]
     dump_id: Vec<u32>,
+    /// Fill this buffer the CPU maps (by id) with the byte 0xA5 before the
+    /// submission holding --dump-from's list, so that what it holds after
+    /// the cut is what the work from there wrote (may be given several
+    /// times).
+    #[arg(long)]
+    poison: Vec<u32>,
     /// Only write the descriptor slots that name this resource (by id), at
     /// the frame's start and as its submissions write them. Needs no GPU.
     #[arg(long)]
@@ -361,6 +367,7 @@ fn options(r: Replay) -> Options {
         dump: r.dump,
         dump_from: r.dump_from,
         dump_ids: r.dump_id,
+        poison: r.poison,
     }
 }
 

@@ -158,6 +158,12 @@ pub struct Options {
     pub dump_from: Option<(u32, Option<u32>)>,
     /// More resources to write to `dump`, by id (buffers too).
     pub dump_ids: Vec<u32>,
+    /// Buffers the CPU maps, by id, filled with the byte `0xA5` before the
+    /// submission that holds `dump_from`'s list (after what the CPU wrote by
+    /// then): what the work from there on leaves in them is its own, not
+    /// what the recorded frame had there already (a pass that writes the
+    /// same results every frame, or none at all, looks alike otherwise).
+    pub poison: Vec<u32>,
 }
 
 impl Default for Options {
@@ -191,6 +197,7 @@ impl Default for Options {
             dump: None,
             dump_from: None,
             dump_ids: Vec::new(),
+            poison: Vec::new(),
         }
     }
 }
@@ -4055,6 +4062,33 @@ impl Player {
         }
     }
 
+    /// The submission that holds the list at `place` (as `--listing`
+    /// numbers them).
+    fn submission_of(&self, place: u32) -> Option<usize> {
+        let mut at = 0u32;
+        for (i, s) in self.frame.submits.iter().enumerate() {
+            at += s.lists.iter().filter(|&&l| l != MISSING).count() as u32;
+            if place < at {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Fills the mappings of these buffers with `0xA5` (`Options::poison`).
+    fn poison(&self, ids: &[u32]) {
+        for id in ids {
+            let Some(o) = self.objects.get(id).filter(|o| o.mapped != 0) else {
+                tracing::warn!(id, "--poison: no buffer the CPU maps by that id");
+                continue;
+            };
+            let len = self.frame.resources[o.index].desc.width as usize;
+            // SAFETY: the buffer's whole mapping; no list in flight uses it
+            // (the caller waited).
+            unsafe { std::ptr::write_bytes(o.mapped as *mut u8, 0xA5, len) };
+        }
+    }
+
     /// Stands idle for `ms` milliseconds.
     fn pace(ms: f64) {
         if ms > 0.0 {
@@ -4077,6 +4111,11 @@ impl Player {
                 let began = Instant::now();
                 self.live_views(self.version_of.get(i).copied().unwrap_or(0));
                 self.write_deltas(i);
+                if !o.poison.is_empty()
+                    && Some(i) == self.submission_of(o.dump_from.map_or(0, |f| f.0))
+                {
+                    self.poison(&o.poison);
+                }
                 between += began.elapsed();
                 let mut all = Vec::new();
                 for l in lists {
