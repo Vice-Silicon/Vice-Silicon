@@ -7457,7 +7457,7 @@ impl<'a> Lower<'a> {
                     [2, 7, 8, 15, 16, !15].map(|n| self.s.m.i32(n));
                 // The nibble for this lane comes from src1 at offsets 0..7
                 // and src2 at offsets 8..15. Only permlanex16 switches
-                // rows. Both source rows are within this host wave.
+                // rows. Both source rows fall within the host wave's width.
                 let in_row = self.s.m.bin(c, Bin::And, lane, fifteen);
                 let hi = self.s.m.cmp(c, pred::IUGE, in_row, eight);
                 let selectors = self.s.m.select(c, hi, high, low);
@@ -7472,21 +7472,23 @@ impl<'a> Lower<'a> {
                     row
                 };
                 let source = self.s.m.bin(c, Bin::Or, row, pick);
-                // In a partial row the selector can name an absent lane
+                // In a partial wave the selector can name an absent lane
                 // even with no explicit EXEC guard. With FI clear, use a
                 // ballot and a live index for the DXIL lane read.
-                let same_row_active = if !cross_row && v.opsel & 1 == 0 {
+                let partial_wave = self.s.threads.zip(self.s.wave_size).is_some_and(
+                    |(threads, lanes)| !threads.iter().product::<u32>().is_multiple_of(lanes),
+                );
+                let live_source = if (!cross_row || partial_wave) && v.opsel & 1 == 0 {
                     Some(self.host_lane_active(source, guard, false))
                 } else {
                     None
                 };
-                let source =
-                    same_row_active.map_or(source, |on| self.s.m.select(c, on, source, lane));
+                let source = live_source.map_or(source, |on| self.s.m.select(c, on, source, lane));
                 let value = self.read_lane(value, source);
 
                 // With FI clear, guest EXEC controls whether the source
                 // contributes. BOUND_CTRL selects zero or keeps the old dst.
-                let src_active = same_row_active.or_else(|| {
+                let src_active = live_source.or_else(|| {
                     let active = guard.filter(|_| v.opsel & 1 == 0)?;
                     let active = self.s.m.cast(c, Cast::ZExt, active, self.s.t.i32);
                     let active = self.read_lane(active, source);

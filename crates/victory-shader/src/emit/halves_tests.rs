@@ -1790,8 +1790,8 @@ const PERM_PAYLOAD: u32 = 0xDEAD_BE00;
 /// Per workgroup lane: `v0` (its thread id, or a raw value made from the
 /// workgroup and thread ids for the same-row form), permuted first with all
 /// lanes active, then with only even lanes active and every FI/BOUND_CTRL
-/// combination. The same-row form also checks full EXEC with BOUND_CTRL
-/// set. Each masked or potentially out-of-bounds read starts with `v1`
+/// combination. The last output checks full EXEC with BOUND_CTRL set.
+/// Each masked or potentially out-of-bounds read starts with `v1`
 /// holding [`PERM_OLD`]. EXEC is whole again for every store.
 #[cfg(windows)]
 fn permlane16_program(lanes: u32, other_row: bool) -> Vec<u32> {
@@ -1832,9 +1832,7 @@ fn permlane16_program(lanes: u32, other_row: bool) -> Vec<u32> {
         0xBE8B_03FF,
         0x5555_5555, // s_mov_b32 s11, 0x55555555
     ]);
-    if !other_row {
-        w.extend([0x7E02_02FF, PERM_OLD]); // v_mov_b32 v1, PERM_OLD
-    }
+    w.extend([0x7E02_02FF, PERM_OLD]); // v_mov_b32 v1, PERM_OLD
     w.extend(permlane16(other_row, false, false));
     w.extend(store(1, 0));
     for (slot, (fi, bc)) in [(false, false), (false, true), (true, false), (true, true)]
@@ -1847,11 +1845,9 @@ fn permlane16_program(lanes: u32, other_row: bool) -> Vec<u32> {
         full(&mut w);
         w.extend(store(1, 4 * (slot as u32 + 1)));
     }
-    if !other_row {
-        w.extend([0x7E02_02FF, PERM_OLD]); // v_mov_b32 v1, PERM_OLD
-        w.extend(permlane16(false, false, true));
-        w.extend(store(1, 20));
-    }
+    w.extend([0x7E02_02FF, PERM_OLD]); // v_mov_b32 v1, PERM_OLD
+    w.extend(permlane16(other_row, false, true));
+    w.extend(store(1, 20));
     w.push(S_ENDPGM);
     w
 }
@@ -1943,6 +1939,71 @@ fn permlanex16_picks_lanes_as_the_console_does_on_every_gpu() {
         ));
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// A partially dispatched host wave has missing source lanes even with
+/// full guest EXEC. FI-clear reads return zero or keep the old destination.
+#[test]
+fn cross_row_permlane_checks_missing_lanes_on_32_lane_hardware() {
+    let hosts = Host::each_hardware();
+    let mut ran = false;
+    for (adapter, host) in &hosts {
+        if !host.wave32().expect("query wave width") {
+            continue;
+        }
+        for threads in [64, 24, 40, 48, 55, 79, 96] {
+            let words = permlane16_program(threads, true);
+            let native = native(&words, threads > 32, threads, 0);
+            let shader =
+                super::translate_with(&compute_container(&native), scalar_first_lane_options())
+                    .expect("production translation");
+            let (root, pipeline) = host.compute_pipeline(&shader).expect("GPU pipeline");
+            let out = host
+                .dispatch(
+                    &root,
+                    &pipeline,
+                    &Dispatch {
+                        roots: vec![(
+                            0,
+                            Root::Constants(vec![0; shader.user_data_dwords() as usize]),
+                        )],
+                        views: &[
+                            View::Texture(1, 1, &[[0.0; 4]]),
+                            View::Buffer {
+                                data: &[0; 4],
+                                stride: Stride::Structured(16),
+                            },
+                            View::RawUav(threads * 8),
+                        ],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .expect("dispatch and readback");
+            assert_eq!(out[0].len(), (threads * 8) as usize);
+            for (lane, values) in out[0].as_chunks::<8>().0.iter().enumerate() {
+                for (slot, expected) in permlane16_console(lane as u32, 0, threads, true)
+                    .into_iter()
+                    .enumerate()
+                {
+                    if let Some(expected) = expected {
+                        assert_eq!(
+                            values[slot], expected,
+                            "{adapter}, {threads} threads, lane {lane}, slot {slot}"
+                        );
+                    }
+                }
+            }
+        }
+        ran = true;
+    }
+    if !ran {
+        assert!(
+            std::env::var_os("VICTORY_REQUIRE_GPU_TESTS").is_none(),
+            "requires a hardware D3D12 device with 32-lane waves"
+        );
+        eprintln!("no 32-lane hardware D3D12 device; skipped");
+    }
 }
 
 /// Lane 0 selects an odd lane (nibble 15) and lane 8 selects an even lane
