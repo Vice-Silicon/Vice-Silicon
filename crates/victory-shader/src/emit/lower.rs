@@ -10986,7 +10986,15 @@ impl<'a> Lower<'a> {
                 // of the loop's own test, which it need never meet (it would
                 // spin to the iteration limit and leave the program). Lanes
                 // that left the predicate inside the loop (a break) stay, as
-                // the lockstep exchanges need (#655).
+                // the lockstep exchanges need (#655). A loop every lane of the
+                // group runs in step (its test is the same in every host
+                // wave, `step_and_cap`) keeps them all to its own test: the
+                // halves' exchanges in it are group barriers, and a lane
+                // that left early would meet the next ones elsewhere, so
+                // the waves still in the loop would pass theirs before
+                // their partners wrote (CS_WriteRasterClassificationResults'
+                // thread-0 prefix sums, read by every wave after the loop,
+                // came out half done and scattered the shadow tile lists).
                 let header = |l: &Self, to: usize| {
                     if back(l, to) {
                         Some(to)
@@ -10998,7 +11006,14 @@ impl<'a> Lower<'a> {
                         None
                     }
                 };
-                let entry = |l: &Self, h: usize| l.loop_entry_active.get(&h).copied().flatten();
+                let entry = |l: &Self, h: usize| {
+                    let in_step = l.step.get(h).copied().unwrap_or(false);
+                    l.loop_entry_active
+                        .get(&h)
+                        .copied()
+                        .flatten()
+                        .filter(|_| !in_step)
+                };
                 let cond = match (header(self, taken), header(self, not_taken)) {
                     (Some(h), None) => match entry(self, h) {
                         Some(act) => self.s.m.bin(self.cur, Bin::And, cond, act),

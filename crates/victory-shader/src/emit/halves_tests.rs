@@ -8362,3 +8362,164 @@ fn guarded_first_pair_completion() {
         run_guarded_first_pair(host, 128, 0, repeats, guarded, groups, 18);
     }
 }
+
+/// Words of `CS_WriteRasterClassificationResults` (`b8f3f7979d6bbc50`,
+/// 0xfd0-0x1024 as its console compiler made them): thread 0 alone (behind
+/// `s_and_saveexec_b64` on `v0 == 0`) turns the 16 counts in LDS into
+/// exclusive prefix sums with a scalar loop of 16 passes, its running sum
+/// read back by `v_readfirstlane_b32`; after a group barrier every lane
+/// reads the sum at `l & 15`. LDS starts as `l + 1` at dword `l`. Per lane
+/// one dword.
+fn thread_zero_prefix_sums() -> Vec<u32> {
+    let pass: [u32; 16] = [
+        0xBE8B_0308, // s_mov_b32 s11, s8 (the loop's back edge comes here)
+        0xBF80_0000, // s_nop 0
+        0x8108_070A, // s_add_i32 s8, s10, s7
+        0x810A_810A, // s_add_i32 s10, s10, 1
+        0x8F08_8208, // s_lshl_b32 s8, s8, 2
+        0xBF08_8F0A, // s_cmp_gt_u32 s10, 15
+        0x7E0A_0208, // v_mov_b32 v5, s8
+        0xD8D8_0000,
+        0x0600_0005, // ds_read_b32 v6, v5
+        S_WAITCNT_LGKM,
+        0x4A0C_0C0B, // v_add_nc_u32 v6, s11, v6
+        0x7E10_0506, // v_readfirstlane_b32 s8, v6
+        0x7E0C_020B, // v_mov_b32 v6, s11
+        0xD834_0000,
+        0x0000_0605, // ds_write_b32 v5, v6
+        0xBF84_FFF0, // s_cbranch_scc0 back to the pass's first word
+    ];
+    let mut thread_zero = vec![
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xBE8A_0380, // s_mov_b32 s10, 0
+        0xBE8B_0380, // s_mov_b32 s11, 0
+        0xBF82_0002, // s_branch past the back edge's s_mov
+    ];
+    thread_zero.extend(pass);
+    let mut w = PROLOGUE.to_vec();
+    w.extend([
+        0x3420_0085, // v_lshlrev_b32 v16, 5, v0
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x4A04_0081, // v_add_nc_u32 v2, 1, v0
+        0xD834_0000,
+        0x0000_0201, // ds_write_b32 v1, v2
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        s_cbranch_execz(thread_zero.len()),
+    ]);
+    w.extend(thread_zero);
+    w.extend([
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        0x3606_008F, // v_and_b32 v3, 15, v0
+        0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+        0xD8D8_0000,
+        0x0400_0003, // ds_read_b32 v4, v3
+        S_WAITCNT_LGKM,
+    ]);
+    w.extend(store(4, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+#[test]
+fn the_thread_zero_prefix_program_is_what_its_comments_say() {
+    let code: Vec<u8> = thread_zero_prefix_sums()
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let all = gfx10::decode(&code)
+        .expect("decodes")
+        .iter()
+        .map(|i| i.text(true))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for want in [
+        "v_add_nc_u32 v2, 1, v0",
+        "ds_write_b32 v1, v2",
+        "s_and_saveexec_b64 s[12:13], vcc",
+        "s_mov_b32 s11, s8",
+        "s_add_i32 s8, s10, s7",
+        "s_cmp_gt_u32 s10, 15",
+        "ds_read_b32 v6, v5",
+        "v_add_nc_u32 v6, s11, v6",
+        "v_readfirstlane_b32 s8, v6",
+        "ds_write_b32 v5, v6",
+        "s_mov_b64 exec, s[12:13]",
+        "v_and_b32 v3, 15, v0",
+        "ds_read_b32 v4, v3",
+    ] {
+        assert!(all.contains(want), "{want:?} not in:\n{all}");
+    }
+}
+
+/// The console's dword of [`thread_zero_prefix_sums`] in lane `l`: the
+/// exclusive sum of `1..=k` below `k = l & 15`.
+#[cfg(windows)]
+fn console_thread_zero_prefix(l: u32) -> u32 {
+    let k = l & 15;
+    k * (k + 1) / 2
+}
+
+/// [`thread_zero_prefix_sums`] in halves, with reduction and wide meets on
+/// as the title's tiled sun shadows translate: thread 0's loop is a skip-guard body every lane runs in step, and
+/// its first-lane read passes between the halves through group barriers.
+/// The lanes outside thread 0 keep to the loop's own (scalar) test, so
+/// every wave meets those barriers pass by pass; one that left the loop
+/// after its first pass met the barrier after it instead, and read the
+/// sums before thread 0 had made them (the title's shadow tile lists came
+/// out scattered so). Groups of 128 and 256 threads as the title's, with
+/// the barriers after a loop's iteration cap kept as the runtime keeps them
+/// (`VICTORY_CAP_BARRIERS` off).
+#[test]
+fn a_thread_zero_loop_reading_its_first_lane_keeps_the_group_in_step_in_halves() {
+    let words = thread_zero_prefix_sums();
+    let mut failed = Vec::new();
+    for threads in [128u32, 256] {
+        let n = native(&words, true, threads, threads * 4);
+        let lowered = super::with_cap_barriers(false, || {
+            with_reduce_meet(|| with_wide_meet(|| lowered_with(&n, true, true)))
+        });
+        match lowered {
+            Ok(l) => {
+                assert_eq!(l.wave_size, Some(32), "{threads} threads: not in halves");
+                if let Ok(mut v) =
+                    validator::Validator::load(validator::Validator::default_path().as_deref())
+                {
+                    v.validate(&mut l.dxil.clone())
+                        .expect("DXIL validation failed");
+                }
+            }
+            Err(e) => {
+                failed.push(format!("{threads} threads: refused: {e}"));
+                continue;
+            }
+        }
+        #[cfg(windows)]
+        {
+            let want: Vec<u32> = (0..threads).map(console_thread_zero_prefix).collect();
+            let found = super::with_cap_barriers(false, || {
+                with_reduce_meet(|| {
+                    with_wide_meet(|| {
+                        differences_with_buffer(
+                            true,
+                            &words,
+                            threads,
+                            1,
+                            &want,
+                            threads * 4,
+                            true,
+                            false,
+                            &[0; 4],
+                        )
+                    })
+                })
+            });
+            failed.extend(found.into_iter().map(|m| format!("{threads} threads: {m}")));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
