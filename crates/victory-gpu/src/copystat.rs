@@ -134,6 +134,9 @@ pub(crate) enum C {
     /// barriers in their groups.
     GroupCalls,
     GroupBarriers,
+    /// Of the enhanced barrier calls, those `VICTORY_BARRIER_GROUPS_SCOPED`
+    /// recorded as one scoped global barrier instead of a UAV barrier.
+    GroupScoped,
     /// Depth twin copies into the depth texture and into the twin, and the
     /// bytes of the twin's planes they moved.
     TwinToDepth,
@@ -434,7 +437,7 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "  buffer barriers per frame: {:.1} on title buffers ({:.1} between two read-only states) -> {:.1} global UAV \
          barriers ({:.1} of them from such transitions only); enhanced barriers: {:.1} calls ({:.1} barriers) -> {:.1} \
-         global UAV barriers",
+         global barriers ({:.1} of them scoped, VICTORY_BARRIER_GROUPS_SCOPED)",
         c[C::BufferBarriers as usize],
         c[C::BufferReadOnly as usize],
         c[C::BufferUav as usize],
@@ -442,6 +445,7 @@ pub(crate) fn log(frames: f64) {
         c[C::GroupCalls as usize],
         c[C::GroupBarriers as usize],
         c[C::GroupCalls as usize],
+        c[C::GroupScoped as usize],
     );
     tracing::info!(
         "  depth twin copies per frame: {:.1} into depth ({:.2} MB), {:.1} into twin ({:.2} MB)",

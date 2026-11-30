@@ -2314,6 +2314,8 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             && !action.has_texture
             && let Some(cmd7) = &list.list7
         {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::GroupScoped, 1);
             // SAFETY: `cmd7` is an open command list for this submission.
             unsafe {
                 crate::host::global_barrier(
