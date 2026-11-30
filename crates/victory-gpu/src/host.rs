@@ -8552,6 +8552,7 @@ impl Meter {
         self.frames += 1;
         crate::memory::log_frame();
         crate::rewritten::frame();
+        crate::watch::frame_end();
         #[cfg(feature = "diagnostics")]
         crate::watch::frame_done();
         let next = FrameWindow {
