@@ -164,6 +164,12 @@ impl ModeGuard {
         Self::with_mode(true, false, 3)
     }
 
+    /// [`Self::with_prep_ranges`] with `VICTORY_ASYNC_SUBMIT=1`: the title's
+    /// queues pumped on `victory-submit`.
+    pub(crate) fn with_prep_ranges_async() -> Self {
+        Self::with_mode(true, true, 3)
+    }
+
     fn with_mode(flight1: bool, async_submit: bool, ahead: u8) -> Self {
         let lock = TEST_MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::queue::drain_submit(crate::queue::Why::Present);
@@ -2935,6 +2941,7 @@ void main() {
     static MAPPED: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
 
     mod mapping_tests;
+    mod present_tests;
 
     fn recording_mapper(to: u64, from: u64, len: u64) -> bool {
         let fence = MAPPING_FENCE.load(Ordering::Acquire) as This;
