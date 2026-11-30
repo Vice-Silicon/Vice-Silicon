@@ -1333,6 +1333,13 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
     (d.dimension == TEXTURE_2D && d.sample_count <= 1).then_some((d.width, d.height, d.format))
 }
 
+/// Whether this title resource was allocated for display.
+#[cfg(windows)]
+pub(crate) fn allows_display(this: This) -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAG_ALLOW_DISPLAY;
+    !this.is_null() && resource(this).heap_flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY.0 as u32 != 0
+}
+
 /// Console tiling layout, title CPU address, and byte size of a single-plane
 /// title texture (`crate::texback`).
 #[cfg(windows)]

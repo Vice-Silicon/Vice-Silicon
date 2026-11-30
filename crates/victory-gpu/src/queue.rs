@@ -1332,7 +1332,7 @@ pub(crate) fn presented() -> u64 {
 /// same frame token is followed by a count of 1 to 16 and a list whose
 /// first entry is one of our resources. All reads there are checked.
 #[cfg(windows)]
-fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
+fn plane_resources(planes: u32, plane: *const Plane) -> (Vec<Vec<This>>, bool) {
     let read_u64 = |at: usize| {
         let mut b = [0u8; 8];
         crate::host::read_into(at as *const u8, &mut b).then(|| u64::from_le_bytes(b))
@@ -1350,12 +1350,13 @@ fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
     };
     let base = plane as usize;
     if planes == 0 || base == 0 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let Some(first) = list(base) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let mut all = vec![first];
+    let mut sdr_alternate = false;
     if planes > 1
         && let Some(token) = read_u64(base)
         && let Some(stride) = (24..=256)
@@ -1368,8 +1369,55 @@ fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
                 None => break,
             }
         }
+        // Microsoft's Xbox HDR10 sample submits two full versions of the
+        // same frame: the PQ/BT.2020 frame and a G22/BT.709 GameDVR frame.
+        // ColorSpace is at 0x28 only in the known layout. Keep selecting
+        // ordinary UI planes on layouts whose other fields are unknown.
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+        };
+        const COLOR_SPACE: usize = 0x28;
+        let space = |at| read_u64(at + COLOR_SPACE).map(|word| word as i32);
+        let full_view = |at, width, height| {
+            // Follow the sample's full source rectangle and default
+            // placement, scale, extension, and plane flags.
+            let bounds = |rect: usize| {
+                rect != 0
+                    && read_u64(rect) == Some(0)
+                    && rect.checked_add(8).and_then(read_u64)
+                        == Some(width | (u64::from(height) << 32))
+            };
+            read_u64(at + 0x18).is_some_and(|rect| bounds(rect as usize))
+                && read_u64(at + 0x20) == Some(0)
+                && read_u64(at + COLOR_SPACE).is_some_and(|flags| flags >> 32 == 0)
+                && read_u64(at + 0x30).is_some_and(|word| word as u32 == 0)
+                && read_u64(at + 0x38) == Some(0)
+                && read_u64(at + 0x40).is_some_and(|word| word as u32 == 0)
+        };
+        if planes == 2
+            && stride == size_of::<Plane>()
+            && let [hdr, sdr] = all.as_slice()
+            && let ([hdr], [sdr]) = (hdr.as_slice(), sdr.as_slice())
+            && hdr != sdr
+            && space(base) == Some(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020.0)
+            && space(base + stride) == Some(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709.0)
+            && crate::resource::allows_display(*hdr)
+            && crate::resource::allows_display(*sdr)
+            && let (Some((w, h, hdr_format)), Some((sw, sh, sdr_format))) = (
+                crate::resource::texture_kind(*hdr),
+                crate::resource::texture_kind(*sdr),
+            )
+        {
+            sdr_alternate = (w, h) == (sw, sh)
+                && w <= i32::MAX as u64
+                && h <= i32::MAX as u32
+                && matches!(hdr_format, 23..=25)
+                && matches!(sdr_format, 23..=25 | 27..=29 | 87 | 90 | 91)
+                && full_view(base, w, h)
+                && full_view(base + stride, w, h);
+        }
     }
-    all
+    (all, sdr_alternate)
 }
 
 /// Logs what the title presents whenever it changes: each plane's
@@ -1413,39 +1461,44 @@ fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
 }
 
 /// The plane whose first resource is shown: `VICTORY_PRESENT_PLANE=<n>`
-/// (counted from 0) when that plane was found, else the first plane with a
-/// resource (#15: on Series S plane 0 is the scene, at the title's output
-/// size, and plane 1 the 3840x2160 UI drawn over it).
+/// (counted from 0) when that plane was found, else the supplied SDR
+/// alternate if present, else the first plane with a resource (#15:
+/// on Series S plane 0 is the scene and plane 1 the 3840x2160 UI).
 #[cfg(windows)]
-fn shown_plane(found: &[Vec<This>]) -> usize {
+fn shown_plane(found: &[Vec<This>], sdr_alternate: bool) -> (usize, Option<PresentSource>) {
     static PLANE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let want = *PLANE.get_or_init(|| {
         std::env::var("VICTORY_PRESENT_PLANE").ok().and_then(|v| v.parse().ok())
     });
-    let areas: Vec<u64> = found
-        .iter()
-        .map(|plane| {
-            plane.first().and_then(|&r| crate::resource::host_resource(r)).map_or(0, |t| {
-                // SAFETY: a live resource.
-                let d = unsafe { t.GetDesc() };
-                d.Width * u64::from(d.Height)
-            })
-        })
-        .collect();
-    pick_plane(want, &areas)
+    pick_plane(want, found.len(), sdr_alternate, |i| {
+        let &resource = found[i].first()?;
+        Some((resource, crate::resource::host_copy(resource)?))
+    })
 }
 
-/// The plane to show given an override and each plane's first resource
-/// area (0 when unknown): the override when in range, else the first plane
-/// with a known resource, else plane 0.
+#[cfg(windows)]
+type PresentSource = (This, std::sync::Arc<crate::resource::HostTexture>);
+
+/// Resolve an explicit selection as requested. Automatic selection tries
+/// SDR first for a paired alternate and falls back to an available picture.
 #[cfg(any(windows, test))]
-fn pick_plane(want: Option<usize>, areas: &[u64]) -> usize {
-    if let Some(w) = want
-        && w < areas.len()
-    {
-        return w;
+fn pick_plane<T>(
+    want: Option<usize>,
+    count: usize,
+    sdr_alternate: bool,
+    mut source: impl FnMut(usize) -> Option<T>,
+) -> (usize, Option<T>) {
+    if let Some(w) = want.filter(|&w| w < count) {
+        return (w, source(w));
     }
-    areas.iter().position(|&a| a > 0).unwrap_or(0)
+    let prefer_sdr = sdr_alternate && count > 1;
+    if prefer_sdr && let Some(sdr) = source(1) {
+        return (1, Some(sdr));
+    }
+    (0..count)
+        .filter(|&i| !prefer_sdr || i != 1)
+        .find_map(|i| source(i).map(|picture| (i, Some(picture))))
+        .unwrap_or((0, None))
 }
 
 /// Whether PresentX queues the present behind its frame's work for the
@@ -1618,7 +1671,7 @@ extern "system" fn present(
     // resources held until shown, as it may release them.
     #[cfg(windows)]
     if present_queued() && FRAMES.load(Ordering::Relaxed) > 0 && crate::host::host().is_some() {
-        let found = plane_resources(planes, plane_parameters);
+        let (found, sdr_alternate) = plane_resources(planes, plane_parameters);
         for &r in found.iter().flatten() {
             object::add_ref(r);
         }
@@ -1631,7 +1684,7 @@ extern "system" fn present(
                 .iter()
                 .map(|p| p.iter().map(|&r| r as This).collect())
                 .collect();
-            show(planes, &found, false);
+            show(planes, &found, sdr_alternate, false);
             for &r in found.iter().flatten() {
                 object::release_ref(r);
             }
@@ -1651,14 +1704,66 @@ extern "system" fn present(
     #[cfg(not(windows))]
     pump_held(Why::Present);
     #[cfg(windows)]
-    let found = plane_resources(planes, plane_parameters);
+    let (found, sdr_alternate) = plane_resources(planes, plane_parameters);
     #[cfg(not(windows))]
-    let found: Vec<Vec<This>> = {
+    let (found, sdr_alternate): (Vec<Vec<This>>, bool) = {
         let _ = (this, plane_parameters);
-        Vec::new()
+        (Vec::new(), false)
     };
-    show(planes, &found, true);
+    show(planes, &found, sdr_alternate, true);
     S_OK
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn present_planes_for_test(
+    resources: &[This],
+    spaces: &[u64],
+    queued: bool,
+    full_rect: bool,
+) {
+    assert_eq!(resources.len(), spaces.len());
+    let rectangles = [0_i32, 0, 16, 16];
+    let rect = if full_rect {
+        rectangles.as_ptr() as u64
+    } else {
+        0
+    };
+    let planes = resources
+        .iter()
+        .zip(spaces)
+        .map(|(texture, &space)| {
+            // Public Xbox HDR10 sample layout: one resource per plane, full
+            // source rectangle and ColorSpace at byte offset 0x28.
+            [
+                17_u64,
+                1,
+                std::ptr::from_ref(texture) as u64,
+                rect,
+                0,
+                space,
+                0,
+                0,
+                0,
+            ]
+        })
+        .collect::<Vec<_>>();
+    let queue = create_direct_for_test();
+    assert_eq!(
+        present(
+            queue,
+            resources.len() as u32,
+            planes.as_ptr().cast(),
+            std::ptr::null()
+        ),
+        S_OK
+    );
+    if queued {
+        assert!(
+            wait_for_presents_for_test(),
+            "queued GPU present did not complete"
+        );
+    }
+    object::release_ref(queue);
 }
 
 /// PresentX's work once the frame's work before it ran: counts the frame,
@@ -1667,12 +1772,12 @@ extern "system" fn present(
 /// once it `drained` the queued work, or else on the submit worker in its
 /// queue's order (`VICTORY_PRESENT_QUEUED=1`), where what queues hold then
 /// says nothing of the present and is not reported.
-fn show(planes: u32, found: &[Vec<This>], drained: bool) {
+fn show(planes: u32, found: &[Vec<This>], sdr_alternate: bool, drained: bool) {
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(windows)]
     account_frame(frame, drained);
     #[cfg(not(windows))]
-    let _ = (planes, found, drained);
+    let _ = (planes, found, sdr_alternate, drained);
     #[cfg(windows)]
     crate::shadow::trim_pools();
     if frame.is_power_of_two() {
@@ -1729,21 +1834,22 @@ fn show(planes: u32, found: &[Vec<This>], drained: bool) {
     #[cfg(not(windows))]
     let black_frame = false;
     #[cfg(windows)]
-    let shown = shown_plane(found);
+    let (shown, picture) = shown_plane(found, sdr_alternate);
     #[cfg(windows)]
     log_planes(frame, planes, found, shown);
     #[cfg(windows)]
-    if let Some(&resource) = found.get(shown).and_then(|p| p.first())
-        && let Some(texture) = crate::resource::host_resource(resource)
+    if let Some((resource, picture)) = picture
         && let Some(host) = crate::host::host()
     {
-
+        use std::sync::atomic::Ordering::Relaxed;
+        let texture = picture.texture.clone();
         const COPY_SOURCE: u32 = 0x800;
-        let state = crate::resource::host_transition(resource, COPY_SOURCE)
-            .map_or(COPY_SOURCE, |(_, before)| before);
+        // Use the state of the copy we selected, even if eviction replaces
+        // the title resource's cached copy before it is presented.
+        let state = picture.state.swap(COPY_SOURCE, Relaxed);
         // The other plane's first resource, blended over the picture unless
         // `VICTORY_PRESENT_COMPOSITE=0` (#15: the 4K UI on Series S).
-        let other = (found.len() == 2)
+        let other = (found.len() == 2 && !sdr_alternate)
             .then(|| found[1 - shown].first().copied())
             .flatten()
             .filter(|&o| o != resource && crate::composite::wanted())
@@ -1757,7 +1863,7 @@ fn show(planes: u32, found: &[Vec<This>], drained: bool) {
         if let Some(((o, _), s)) = other.as_ref().zip(overlay_state) {
             crate::resource::host_transition(*o, s);
         }
-        crate::resource::host_transition(resource, state);
+        picture.state.store(state, Relaxed);
         // The frame recorder's end of a frame (`VICTORY_RECORD`): the picture
         // is in `state` again.
         crate::replay::record::present(frame, Some((&texture, state)), drawn);
@@ -2052,22 +2158,31 @@ mod tests {
     }
 
     /// Which plane gets shown: the one `VICTORY_PRESENT_PLANE` names when
-    /// it names one, else the first plane with a known resource. It only
-    /// weighs the areas it is handed, so it runs on every host.
+    /// it names one, else the alternate or first available resource.
     #[test]
     fn the_first_plane_is_shown_unless_one_is_named() {
-        // Series S: the 1080p scene, then the 4K UI that goes over it.
-        let series_s = [1920 * 1080, 3840 * 2160];
-        assert_eq!(pick_plane(None, &series_s), 0);
-        assert_eq!(pick_plane(Some(1), &series_s), 1);
-        // An override past the planes found falls back to the first.
-        assert_eq!(pick_plane(Some(5), &series_s), 0);
-        // A first plane whose resource is not known yet is passed over.
-        assert_eq!(pick_plane(None, &[0, 3840 * 2160]), 1);
-        // Series X: one plane. Unknown sizes keep the first.
-        assert_eq!(pick_plane(None, &[3840 * 2160]), 0);
-        assert_eq!(pick_plane(None, &[0, 0]), 0);
-        assert_eq!(pick_plane(None, &[]), 0);
+        let choose = |want, sources: &[Option<u32>], alternate| {
+            pick_plane(want, sources.len(), alternate, |i| sources[i])
+        };
+        let scene_and_ui = [Some(2), Some(4)];
+        assert_eq!(choose(None, &scene_and_ui, false), (0, Some(2)));
+        assert_eq!(choose(Some(1), &scene_and_ui, false), (1, Some(4)));
+        assert_eq!(choose(Some(5), &scene_and_ui, false), (0, Some(2)));
+        assert_eq!(choose(None, &[None, Some(4)], false), (1, Some(4)));
+        assert_eq!(choose(None, &[Some(4)], false), (0, Some(4)));
+        assert_eq!(choose(None, &[None, None], false), (0, None));
+        assert_eq!(choose(None, &[], false), (0, None));
+        assert_eq!(choose(None, &scene_and_ui, true), (1, Some(4)));
+        assert_eq!(choose(Some(0), &scene_and_ui, true), (0, Some(2)));
+
+        let mut calls = Vec::new();
+        let fallback = pick_plane(None, 2, true, |i| {
+            calls.push(i);
+            [Some(2), None][i]
+        });
+        assert_eq!(fallback, (0, Some(2)));
+        assert_eq!(calls, [1, 0]);
+        assert_eq!(choose(Some(1), &[Some(2), None], true), (1, None));
     }
 
     /// Two planes 64 bytes apart (as a longer plane description would
@@ -2098,11 +2213,11 @@ mod tests {
         planes[9] = 1;
         planes[10] = list_b.as_ptr() as u64;
         let found = plane_resources(2, planes.as_ptr().cast());
-        assert_eq!(found, vec![vec![a], vec![b]]);
+        assert_eq!(found, (vec![vec![a], vec![b]], false));
         // The second plane names a list of something that is not ours.
         let bogus = Box::new([planes.as_ptr() as This]);
         planes[10] = bogus.as_ptr() as u64;
-        assert_eq!(plane_resources(2, planes.as_ptr().cast()), vec![vec![a]]);
+        assert_eq!(plane_resources(2, planes.as_ptr().cast()), (vec![vec![a]], false));
     }
 
     /// Where a queue's signal is: newer layouts have it two slots later.

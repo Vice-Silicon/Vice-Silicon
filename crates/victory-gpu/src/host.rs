@@ -5,6 +5,8 @@
 //! overlap them with per-submission fences once more than clears run.
 
 mod flight;
+#[cfg(test)]
+mod present_probe;
 pub(crate) mod same_copy;
 pub(crate) use flight::{async_submit_enabled, flight1_enabled, probe_marked};
 #[cfg(test)]
@@ -8392,6 +8394,8 @@ impl Host {
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
             list.CopyResource(&back, texture);
+            #[cfg(test)]
+            let present_probe = present_probe::record(self, &p.copy, &back);
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
                 .then(|| crate::capture::read_back(&self.device, list, texture))
@@ -8419,6 +8423,8 @@ impl Host {
             } else {
                 self.execute(&[&p.copy]);
             }
+            #[cfg(test)]
+            present_probe::land(present_probe);
             #[cfg(feature = "diagnostics")]
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
