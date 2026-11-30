@@ -37,7 +37,16 @@ pub(super) enum SlotGuard<'a> {
 impl SlotKeys {
     pub(super) fn new(count: u32) -> Self {
         static ENABLED: OnceLock<bool> = OnceLock::new();
-        let enabled = *ENABLED.get_or_init(|| crate::switch::on("VICTORY_SLOT_STRIPES"));
+        let enabled = *ENABLED.get_or_init(|| {
+            let on = crate::switch::on("VICTORY_SLOT_STRIPES");
+            if on {
+                tracing::info!(
+                    stripes = STRIPES,
+                    "descriptor slots are published under striped locks (VICTORY_SLOT_STRIPES=1)"
+                );
+            }
+            on
+        });
         let locks = if enabled {
             PublicationLocks::Striped(Box::new(Stripes {
                 bulk: RwLock::new(()),
