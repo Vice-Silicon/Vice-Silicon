@@ -80,6 +80,57 @@ fn async_submit_env() -> bool {
     std::env::var_os("VICTORY_ASYNC_SUBMIT").is_some_and(|v| v == "1")
 }
 
+/// Maximum number of submissions allowed in flight simultaneously under
+/// `VICTORY_PREP_AHEAD` (`VICTORY_MAX_FLIGHTS`, default `2`, clamped to
+/// `2..=MAX_FLIGHTS_CAP`).
+pub(crate) fn max_flights() -> usize {
+    #[cfg(test)]
+    {
+        let n = TEST_MAX_FLIGHTS.load(Ordering::Acquire);
+        if n > 0 {
+            return n.clamp(2, super::MAX_FLIGHTS_CAP);
+        }
+    }
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let n = std::env::var("VICTORY_MAX_FLIGHTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(2)
+            .clamp(2, super::MAX_FLIGHTS_CAP);
+        if n > 2 {
+            tracing::info!(
+                max_flights = n,
+                "deep multi-flight GPU pipelining enabled (VICTORY_MAX_FLIGHTS)"
+            );
+        }
+        n
+    })
+}
+
+#[cfg(test)]
+static TEST_MAX_FLIGHTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn with_max_flights<R>(limit: usize, f: impl FnOnce() -> R) -> R {
+    struct Reset(usize);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            if let Some(h) = super::host() {
+                h.finish_flight_now();
+            }
+            TEST_MAX_FLIGHTS.store(self.0, Ordering::Release);
+        }
+    }
+    if let Some(h) = super::host() {
+        h.finish_flight_now();
+    }
+    let prev = TEST_MAX_FLIGHTS.swap(limit, Ordering::AcqRel);
+    let _reset = Reset(prev);
+    f()
+}
+
 #[cfg(test)]
 static TEST_FLIGHT1: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 #[cfg(test)]
@@ -437,6 +488,14 @@ impl Writes {
     /// The flight's shaders mark what they write.
     pub(crate) fn marks(&mut self) {
         self.marks = true;
+    }
+
+    /// Unions `other` into `self` (call [`Self::behind`] or [`Self::seal`] before querying).
+    fn merge(&mut self, other: &Self) {
+        self.spans.extend_from_slice(&other.spans);
+        self.whole.extend(&other.whole);
+        self.written.extend(&other.written);
+        self.marks |= other.marks;
     }
 
     /// Sorts and merges the spans.
@@ -957,6 +1016,9 @@ struct InFlight {
     /// Not quiet, but what its landing writes is known
     /// (`VICTORY_PREP_AHEAD=ranges`).
     writes: Option<Writes>,
+    /// Flight slot index (`0..MAX_FLIGHTS_CAP`) owning this submission's
+    /// upload pool, barrier lists, and end-of-submission mark.
+    slot: usize,
 }
 
 // SAFETY: Every field is `Send` (D3D12 objects are free-threaded; `HostList`
@@ -999,27 +1061,45 @@ impl Host {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let _holding = Holding::enter();
         let ahead = prep_ahead_enabled();
+        let limit = max_flights();
+        let mut slot = 0usize;
         if ahead {
-            // At most two in flight: the older of two lands first.
-            let front = {
-                let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
-                (state.flights.len() >= 2).then(|| state.flights[0].fence_value)
-            };
-            if let Some(v) = front {
+            // Sliding window: keep fewer than `limit` flights in the air and
+            // ensure `slot` is free before reusing its upload/barrier/mark pool.
+            loop {
+                let next_slot = ((*submitted + 1) as usize) % limit;
+                let front = {
+                    let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+                    let full = state.flights.len() >= limit;
+                    let slot_busy = state.flights.iter().any(|f| f.slot == next_slot);
+                    (full || slot_busy).then(|| state.flights[0].fence_value)
+                };
+                let Some(v) = front else {
+                    slot = next_slot;
+                    break;
+                };
                 self.finish_flight_locked(&mut submitted, Some(v), None);
             }
         }
-        // Behind one quiet at landing, or (`VICTORY_PREP_AHEAD=ranges`) one
-        // whose writes are known: what the preparation must keep off.
+        // Behind all flights in the air when every one is quiet at landing or
+        // (`VICTORY_PREP_AHEAD=ranges`) has known writes: union what the
+        // preparation must keep off.
         let (behind, ahead_of) = if ahead {
             let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
-            match state.flights.front() {
-                Some(f) if state.flights.len() == 1 && f.quiet => (true, None),
-                Some(f) if state.flights.len() == 1 => match &f.writes {
-                    Some(w) => (true, Some(w.behind())),
-                    None => (false, None),
-                },
-                _ => (false, None),
+            if state.flights.is_empty() {
+                (false, None)
+            } else if state.flights.iter().all(|f| f.quiet) {
+                (true, None)
+            } else if state.flights.iter().all(|f| f.quiet || f.writes.is_some()) {
+                let mut combined = Writes::default();
+                for f in &state.flights {
+                    if let Some(w) = &f.writes {
+                        combined.merge(w);
+                    }
+                }
+                (true, Some(combined.behind()))
+            } else {
+                (false, None)
             }
         } else {
             (false, None)
@@ -1059,7 +1139,7 @@ impl Host {
         }
         let prep = {
             let run_refs: Vec<&HostList> = segments.iter().map(|s| &**s).collect();
-            self.prepare_submission(next, &run_refs, &barrier_before, false)
+            self.prepare_submission(next, slot, &run_refs, &barrier_before, false)
         };
         if probing {
             let asked = PROBE_ASKED.with(|p| p.borrow_mut().take()).unwrap_or_default();
@@ -1075,7 +1155,7 @@ impl Host {
         if behind && segments.iter().any(|s| s.marks_writes()) {
             land_ahead(Early::Marks);
         }
-        if behind && self.has_in_flight() && self.mark_for(next + 1).is_none() {
+        if behind && self.has_in_flight() && self.mark_for_slot(slot).is_none() {
             land_ahead(Early::NoMark);
         }
         PREPARING_AHEAD.with(|c| c.set(None));
@@ -1087,7 +1167,7 @@ impl Host {
 
         let mut native_boundaries = prep.native_boundaries;
         let fence_value = *submitted + 1;
-        let mark = self.mark_for(fence_value);
+        let mark = self.mark_for_slot(slot);
         // Split marks are shared: kept together behind a flight in the air.
         if mark.is_none() || still_behind {
             native_boundaries.clear();
@@ -1209,10 +1289,11 @@ impl Host {
             quiet,
             signals: Vec::new(),
             writes,
+            slot,
         };
         {
             let mut state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
-            debug_assert!(state.flights.len() < 2 && (state.flights.is_empty() || still_behind));
+            debug_assert!(state.flights.len() < limit && (state.flights.is_empty() || still_behind));
             if let Some(free) = state.free_since.take() {
                 let (unasked, preparing) = idle_split(free, asked, launched);
                 add_step(Step::IdleUnasked, unasked);
@@ -1378,7 +1459,7 @@ impl Host {
             }
         }
 
-        let mark = self.mark_for(flight.fence_value);
+        let mark = self.mark_for_slot(flight.slot);
         let split_failed = if flight.split_count > 0 {
             let pool = self.split_marks.lock().unwrap_or_else(|e| e.into_inner());
             pool.as_deref().is_some_and(|marks| {
@@ -3142,5 +3223,201 @@ void main() {
             crate::object::release(rb);
             taken
         });
+    }
+
+    fn distinct_title_page(id: usize) -> (*mut u8, u64, Arc<crate::shadow::Shadow>) {
+        let page = crate::watch::PAGE;
+        let layout = std::alloc::Layout::from_size_align(page, page).unwrap();
+        // SAFETY: valid layout.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        crate::shadow::register(id, ptr as u64, page as u64);
+        let shadow = crate::shadow::find(ptr as u64, page as u64).expect("shadow");
+        (ptr, ptr as u64, shadow)
+    }
+
+    #[test]
+    fn deep_multi_flight_keeps_n_disjoint_submissions_in_air_and_lands_in_order() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        with_max_flights(8, || {
+            until_taken(|| {
+                crate::resource::evict_unused();
+                let pages: Vec<_> = (0..9).map(|i| distinct_title_page(0x9100 + i)).collect();
+                TEST_PAUSE_LANDING.store(true, Ordering::Release);
+                for (i, &(_, addr, ref copy)) in pages.iter().take(8).enumerate() {
+                    let nop = Arc::new(host.new_list().expect("nop"));
+                    nop.close();
+                    let wb = writes_back(host, copy, addr, 0xA000_0000 + i as u32);
+                    host.execute_flight1(vec![nop, wb], vec![false, true]);
+                }
+                let at_eight = flights_in_air(host) == 8;
+
+                let nop = Arc::new(host.new_list().expect("nop 9"));
+                nop.close();
+                let wb9 = writes_back(host, &pages[8].2, pages[8].1, 0xA000_0008);
+                host.execute_flight1(vec![nop, wb9], vec![false, true]);
+                let sliding_eight = flights_in_air(host) == 8;
+
+                TEST_PAUSE_LANDING.store(false, Ordering::Release);
+                host.finish_flight_now();
+                for (i, &(ptr, addr, _)) in pages.iter().enumerate() {
+                    let got = unsafe {
+                        // SAFETY: all 9 flights have landed.
+                        ptr.cast::<u32>().read_volatile()
+                    };
+                    assert_eq!(got, 0xA000_0000 + i as u32, "page {i} mismatch");
+                    crate::shadow::unregister(0x9100 + i, addr);
+                }
+                at_eight && sliding_eight
+            });
+        });
+    }
+
+    #[test]
+    fn deep_multi_flight_unions_writes_across_all_in_flight_submissions() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        with_max_flights(8, || {
+            until_taken(|| {
+                crate::resource::evict_unused();
+                let (_pa, a, a_copy) = distinct_title_page(0x9200);
+                let (_pb, b, b_copy) = distinct_title_page(0x9201);
+                let (_pc, c, c_copy) = distinct_title_page(0x9202);
+                let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
+                let before = ahead_counts();
+                let overlap = 2 + Early::Overlap as usize;
+
+                TEST_PAUSE_LANDING.store(true, Ordering::Release);
+                host.execute_flight1(vec![writes_back(host, &a_copy, a, 0x1111_1111)], vec![]);
+                host.execute_flight1(vec![writes_back(host, &b_copy, b, 0x2222_2222)], vec![]);
+                host.execute_flight1(vec![writes_back(host, &c_copy, c, 0x3333_3333)], vec![]);
+                let three_in_air = flights_in_air(host) == 3;
+
+                // Flight 4 reads middle Flight 2's page B: unioned AHEAD_OF
+                // must catch it and land Flight 2 before refreshing B.
+                host.execute_flight1(vec![reads(host, &b_copy, b, &out)], vec![]);
+                let after = ahead_counts();
+                let caught_overlap = after[overlap] - before[overlap] >= 1;
+
+                TEST_PAUSE_LANDING.store(false, Ordering::Release);
+                host.finish_flight_now();
+                let got = unsafe {
+                    // SAFETY: all flights have landed.
+                    out_ptr.cast::<u32>().read_volatile()
+                };
+                assert_eq!(got, 0x2222_2222);
+                crate::shadow::unregister(0x9200, a);
+                crate::shadow::unregister(0x9201, b);
+                crate::shadow::unregister(0x9202, c);
+                three_in_air && caught_overlap
+            });
+        });
+    }
+
+    #[test]
+    fn deep_multi_flight_reuses_slots_across_24_submissions_with_uploads_and_barriers() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        let make_tex = || {
+            let mut desc = [0u32; 14];
+            desc[0] = 3; // 2D
+            desc[4] = 4;
+            desc[6] = 4;
+            desc[7] = 1 | (1 << 16);
+            desc[8] = 28; // R8G8B8A8_UNORM
+            desc[9] = 1;
+            desc[11] = 1; // linear
+            let props = [1u32, 0, 0, 0, 0];
+            let mut res = std::ptr::null();
+            let iid = crate::object::guid(
+                0x696442be,
+                0xa72e,
+                0x4059,
+                [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+            );
+            assert_eq!(
+                crate::resource::create_committed(
+                    std::ptr::null(),
+                    props.as_ptr().cast(),
+                    0,
+                    desc.as_ptr().cast(),
+                    0,
+                    std::ptr::null(),
+                    &iid,
+                    &mut res,
+                ),
+                crate::object::S_OK
+            );
+            let copy = crate::resource::host_copy(res).expect("host texture");
+            (res, copy)
+        };
+
+        with_max_flights(8, || {
+            crate::resource::evict_unused();
+            let pages: Vec<_> = (0..24).map(|_| title_page()).collect();
+            let texes: Vec<_> = (0..24).map(|_| make_tex()).collect();
+            for i in 0..24 {
+                let nop = Arc::new(host.new_list().expect("nop"));
+                nop.close();
+                let wb = writes_back(host, &pages[i].2, pages[i].1, 0x5500_0000 + i as u32);
+                crate::texture::upload(&wb, texes[i].0, &texes[i].1.texture);
+                host.execute_flight1(vec![nop, wb], vec![false, true]);
+            }
+            host.finish_flight_now();
+            for (i, &(ptr, ..)) in pages.iter().enumerate() {
+                let got = unsafe {
+                    // SAFETY: all 24 flights have landed.
+                    ptr.cast::<u32>().read_volatile()
+                };
+                assert_eq!(
+                    got,
+                    0x5500_0000 + i as u32,
+                    "24-flight wraparound page {i} mismatch"
+                );
+            }
+            for (res, _) in texes {
+                crate::object::release(res);
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "times deep multi-flight overlap on host GPU"]
+    fn bench_deep_multi_flight_2_vs_16() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        let pages: Vec<_> = (0..32).map(|i| distinct_title_page(0x9300 + i)).collect();
+        let run = |limit: usize| {
+            with_max_flights(limit, || {
+                host.finish_flight_now();
+                let started = Instant::now();
+                for (i, &(_, addr, ref copy)) in pages.iter().enumerate() {
+                    let wb = writes_back(host, copy, addr, 0xBB00_0000 + i as u32);
+                    std::thread::sleep(Duration::from_millis(1));
+                    host.execute_flight1(vec![wb], vec![]);
+                }
+                host.finish_flight_now();
+                started.elapsed()
+            })
+        };
+        let d2 = run(2);
+        let d16 = run(16);
+        for (i, &(_, addr, _)) in pages.iter().enumerate() {
+            crate::shadow::unregister(0x9300 + i, addr);
+        }
+        let speedup = d2.as_secs_f64() / d16.as_secs_f64();
+        eprintln!(
+            "bench_deep_multi_flight_2_vs_16 (32 submissions): max=2 {:.2} ms, max=16 {:.2} ms, speedup {speedup:.2}x",
+            d2.as_secs_f64() * 1e3,
+            d16.as_secs_f64() * 1e3,
+        );
     }
 }

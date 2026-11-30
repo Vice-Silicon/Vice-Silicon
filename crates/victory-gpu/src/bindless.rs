@@ -1178,19 +1178,18 @@ pub(crate) fn uploads(
     uploads_for_slot(0, heaps, textures)
 }
 
-/// [`uploads`] using upload slot `slot & 1` so `VICTORY_PREP_AHEAD=ranges`
-/// keeps Flight N+1's upload command list and staging buffers isolated from
-/// Flight N while Flight N is still executing on the GPU.
+/// [`uploads`] using upload slot `slot % MAX_FLIGHTS_CAP` so
+/// `VICTORY_PREP_AHEAD` / `VICTORY_MAX_FLIGHTS` keeps each in-flight
+/// submission's upload command list and staging buffers isolated while earlier
+/// flights are still executing on the GPU.
 pub(crate) fn uploads_for_slot(
     slot: usize,
     heaps: &[Arc<Viewed>],
     textures: &[(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)],
 ) -> Option<Uploads> {
-    static LIST: [Mutex<Holder>; 2] = [
-        Mutex::new(Holder(None, false)),
-        Mutex::new(Holder(None, false)),
-    ];
-    let slot = slot & 1;
+    static LIST: [Mutex<Holder>; crate::host::MAX_FLIGHTS_CAP] =
+        [const { Mutex::new(Holder(None, false)) }; crate::host::MAX_FLIGHTS_CAP];
+    let slot = slot % crate::host::MAX_FLIGHTS_CAP;
     let pool = &LIST[slot];
     let list = {
         let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());

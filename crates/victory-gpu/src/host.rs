@@ -32,6 +32,10 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
+/// Maximum number of host GPU submissions that may be in flight simultaneously
+/// (`VICTORY_MAX_FLIGHTS`, clamped to `2..=MAX_FLIGHTS_CAP`).
+pub(crate) const MAX_FLIGHTS_CAP: usize = 32;
+
 /// A console state as a host texture state: PC bits only (not the console's
 /// own, compression hints from bit 25 up, which the host rejects), and none
 /// of the buffer-only ones the console allows on textures (vertex, constant
@@ -149,18 +153,16 @@ pub(crate) struct Host {
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
-    /// The list every submission ends with, made on first use ([`Mark`]).
-    mark: OnceLock<Option<Mark>>,
-    /// With `VICTORY_PREP_AHEAD=1`, two host submissions may be in flight:
-    /// those with an even fence value end with this mark instead
-    /// ([`Host::mark_for`]), so arming one never changes the other's.
-    mark_even: OnceLock<Option<Mark>>,
+    /// Per-flight-slot end-of-submission marks (`VICTORY_PREP_AHEAD` /
+    /// `VICTORY_MAX_FLIGHTS` keep up to `MAX_FLIGHTS_CAP` submissions in flight
+    /// without arming one mark while another is still executing on the GPU).
+    marks: [OnceLock<Option<Mark>>; MAX_FLIGHTS_CAP],
     /// Extra marks for native calls before the final call of a split submission.
     split_marks: Mutex<Option<Vec<Mark>>>,
     /// Reusable global UAV barrier lists inserted between coalesced queue pieces
-    /// (two slots so `VICTORY_PREP_AHEAD=ranges` keeps Flight N+1's barrier
-    /// lists separate from Flight N).
-    barrier_lists: [Mutex<Option<Vec<BarrierList>>>; 2],
+    /// (one pool per flight slot so `VICTORY_PREP_AHEAD` / `VICTORY_MAX_FLIGHTS`
+    /// keeps each in-flight submission's barrier lists isolated).
+    barrier_lists: [Mutex<Option<Vec<BarrierList>>>; MAX_FLIGHTS_CAP],
     event: HANDLE,
     /// Separate fence event waited on exclusively by `victory-flight` outside
     /// `Host::submitted`.
@@ -689,10 +691,9 @@ fn create() -> windows::core::Result<Host> {
             enhanced_barriers_supported,
             fence,
             submitted: Mutex::new(0),
-            mark: OnceLock::new(),
-            mark_even: OnceLock::new(),
+            marks: [const { OnceLock::new() }; MAX_FLIGHTS_CAP],
             split_marks: Mutex::new(Some(Vec::new())),
-            barrier_lists: [Mutex::new(Some(Vec::new())), Mutex::new(Some(Vec::new()))],
+            barrier_lists: [const { Mutex::new(Some(Vec::new())) }; MAX_FLIGHTS_CAP],
             event,
             flight_event,
             flight: Mutex::new(flight::FlightState::default()),
@@ -2985,7 +2986,7 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let gpu_timing = false;
 
-        let mut prep = self.prepare_submission(*submitted, runs, barrier_before, gpu_timing);
+        let mut prep = self.prepare_submission(*submitted, 0, runs, barrier_before, gpu_timing);
         let run_refs: Vec<&HostList> = prep
             .uploads
             .as_ref()
@@ -3209,6 +3210,7 @@ impl Host {
     fn prepare_submission(
         &self,
         submitted: u64,
+        flight_slot: usize,
         runs: &[&HostList],
         barrier_before: &[bool],
         gpu_timing: bool,
@@ -3301,11 +3303,7 @@ impl Host {
         if flight::before_texture_uploads(!heaps.is_empty(), &textures) {
             clock.lap(Phase::LandingEarly);
         }
-        let flight_slot = if flight::prep_ahead_enabled() {
-            ((submitted + 1) as usize) & 1
-        } else {
-            0
-        };
+        let flight_slot = flight_slot % MAX_FLIGHTS_CAP;
         #[cfg(feature = "diagnostics")]
         let uploading = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::UploadsUs);
         let uploads = crate::bindless::uploads_for_slot(flight_slot, &heaps, &textures);
@@ -3341,7 +3339,7 @@ impl Host {
         }
         let split_preludes = !gpu_timing && split_uav_srv_prelude();
         let needed_barriers = barrier_before.iter().copied().filter(|&b| b).count();
-        // Two barrier-list slots keep Flight N+1's barrier lists isolated from Flight N.
+        // Per-slot barrier-list pools keep each in-flight submission's barrier lists isolated.
         let mut barrier_pool = (needed_barriers > 0)
             .then(|| self.barrier_lists[flight_slot].lock().unwrap_or_else(|e| e.into_inner()));
         if let Some(pool) = barrier_pool.as_deref_mut()
@@ -3813,31 +3811,27 @@ impl Host {
 
     /// The list submissions end with ([`Mark`]); `None` if it could not be
     /// made, and then submissions are not checked.
-    /// The mark the host submission with fence `value` ends with: [`Self::mark`],
-    /// or with `VICTORY_PREP_AHEAD=1` the second one for even values (two
-    /// submissions in flight have consecutive values).
-    fn mark_for(&self, value: u64) -> Option<&Mark> {
-        if flight::prep_ahead_enabled() && value.is_multiple_of(2) {
-            return self
-                .mark_even
-                .get_or_init(|| {
-                    Mark::new(self)
-                        .inspect_err(|e| tracing::warn!(error = %e, "no second submission mark"))
-                        .ok()
-                })
-                .as_ref();
-        }
-        self.mark()
-    }
-
-    fn mark(&self) -> Option<&Mark> {
-        self.mark
+    /// The mark the host submission in `slot` ends with, so up to
+    /// `MAX_FLIGHTS_CAP` in-flight submissions never re-arm each other's mark.
+    fn mark_for_slot(&self, slot: usize) -> Option<&Mark> {
+        let slot = slot % MAX_FLIGHTS_CAP;
+        self.marks[slot]
             .get_or_init(|| {
                 Mark::new(self)
-                    .inspect_err(|e| tracing::warn!(error = %e, "no submission mark: submissions the host GPU drops go unseen"))
+                    .inspect_err(|e| {
+                        if slot == 0 {
+                            tracing::warn!(error = %e, "no submission mark: submissions the host GPU drops go unseen");
+                        } else {
+                            tracing::warn!(slot, error = %e, "no submission mark for flight slot");
+                        }
+                    })
                     .ok()
             })
             .as_ref()
+    }
+
+    fn mark(&self) -> Option<&Mark> {
+        self.mark_for_slot(0)
     }
 
     /// After a submission that did not run to its mark: what it drew is
