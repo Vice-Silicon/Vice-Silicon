@@ -1597,7 +1597,7 @@ impl Lower<'_> {
         } else if self.pred.skipped_ends.contains(&b) {
             None
         } else {
-            self.pred_outer_active(b)
+            self.join_active(b)
         };
         self.block_active[b] = active;
 
@@ -1726,6 +1726,52 @@ impl Lower<'_> {
             lo
         };
         Ok(self.s.m.cmp(cur, pred::NE, mask, zero))
+    }
+
+    /// The active predicate of a block none of the plan's shapes names: its
+    /// immediate dominator's, unless a forward predecessor reaches it with
+    /// other lanes active, as an early-out's continuation does that jumps
+    /// to a block another path reaches too (`s_and_saveexec_b64`,
+    /// `s_cbranch_execz` to the end, `s_branch` to a block the other path
+    /// falls into). Then each thread takes the active of the edge it came
+    /// along (an `i1` phi, [`Lower::fill_predicated_phis`]): the
+    /// dominator's would bring back the lanes the early-out took out.
+    /// (GTA VI's 128-thread cluster culling, 87bf9e3f2bf2f052, appends a
+    /// visible cluster from its first lane only; with the dominator's
+    /// active every lane of the group appended it, and the shadow and
+    /// depth passes drew each cluster 128 times.)
+    fn join_active(&mut self, b: usize) -> Option<V> {
+        let outer = self.pred_outer_active(b);
+        let preds = &self.x.p.blocks[b].preds;
+        if preds.iter().any(|&q| self.rpo[q] >= self.rpo[b]) {
+            return outer;
+        }
+        let live: Vec<usize> = preds
+            .iter()
+            .copied()
+            .filter(|&q| {
+                !self.pred.dead_blocks.contains(&q)
+                    && !self.pred.skipped_edges.contains(&(q, b))
+                    && self.tail[q].is_some()
+            })
+            .collect();
+        if live.len() < 2 {
+            return outer;
+        }
+        let narrower = live.iter().any(|&q| {
+            let act = self
+                .pred_edge_active
+                .get(&(q, b))
+                .copied()
+                .or_else(|| self.pred_active(q));
+            act != outer
+        });
+        if !narrower {
+            return outer;
+        }
+        let phi = self.s.m.phi(self.cur, self.s.t.i1);
+        self.join_act_phis.push((phi, b));
+        Some(phi)
     }
 
     fn pred_outer_active(&self, b: usize) -> Option<V> {
@@ -1946,6 +1992,24 @@ impl Lower<'_> {
                 let act = self
                     .pred_edge_active
                     .get(&(q, h))
+                    .copied()
+                    .or_else(|| self.pred_active(q))
+                    .unwrap_or_else(|| self.s.m.bool(true));
+                incoming.push((act, from));
+            }
+            self.s.m.set_phi(phi, incoming);
+        }
+        for (phi, b) in std::mem::take(&mut self.join_act_phis) {
+            let mut incoming = Vec::new();
+            for &q in &p.blocks[b].preds {
+                if self.pred.dead_blocks.contains(&q) || self.pred.skipped_edges.contains(&(q, b)) {
+                    continue;
+                }
+                let Some(qb) = self.tail[q] else { continue };
+                let from = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                let act = self
+                    .pred_edge_active
+                    .get(&(q, b))
                     .copied()
                     .or_else(|| self.pred_active(q))
                     .unwrap_or_else(|| self.s.m.bool(true));

@@ -418,6 +418,10 @@ struct Lower<'a> {
     loop_outer_active: Map<usize, Option<V>>,
     /// Lockstep loop active-lane phis `(phi, header, latch)` filled in `fill_phis`.
     loop_act_phis: Vec<(V, usize, usize)>,
+    /// Active-lane phis `(phi, block)` of joins a predecessor reaches with
+    /// fewer lanes active than the join's dominator ([`Lower::join_active`]),
+    /// filled in `fill_phis`.
+    join_act_phis: Vec<(V, usize)>,
     /// [`Lower::relabelled_flat`], once made.
     relabelled: Option<V>,
     /// [`Lower::dispatched`], once made.
@@ -1038,6 +1042,7 @@ impl<'a> Lower<'a> {
             pred_edge_active: Map::default(),
             loop_outer_active: Map::default(),
             loop_act_phis: Vec::new(),
+            join_act_phis: Vec::new(),
             relabelled: None,
             dispatched: None,
             per_vertex_center,
