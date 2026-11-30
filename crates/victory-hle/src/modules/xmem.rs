@@ -67,8 +67,16 @@ const HOST_PROTECTION: u32 = 0x1ff;
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
 const ADDRESS_32BIT: u64 = 4;
+/// `XMEM_2MB_ALIGN`: a 2 MiB-aligned address, whatever the page size.
+const ALIGN_2M: u64 = 0x40;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
+/// The last address bit the GPU's by-address directory reaches
+/// (`victory_shader::emit::MEMORY_PAGES` = 2^21 pages of 64 KiB = 128 GiB).
+/// Title memory above it is read as 0 by shaders that reach it by address
+/// (page 0x1fffff, "pages that had no copy"); placed there it loses vehicle
+/// panels and faces (#218). Kept here: this crate does not depend on the shader crate.
+const TITLE_TOP_BITS: u32 = 37;
 
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
@@ -83,7 +91,9 @@ fn address_range(flags: u64) -> (usize, usize) {
         (0, field) => 47 - field,
         _ => return (0, u32::MAX as usize),
     };
-    (1 << 32, (1 << bits) - 1)
+    // Below the by-address directory's reach: the title's pools fit there
+    // many times over, and shaders read nothing above it.
+    (1 << 32, (1 << bits.min(TITLE_TOP_BITS as u64)) - 1)
 }
 
 pub extern "system" fn XMemVirtualAlloc(
@@ -97,7 +107,7 @@ pub extern "system" fn XMemVirtualAlloc(
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
-        Alignment: if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
+        Alignment: if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M || flags & ALIGN_2M != 0 {
             2 * MIB
         } else {
             0
@@ -1931,6 +1941,18 @@ mod tests {
     }
 
     #[test]
+    fn title_memory_stays_within_the_by_address_directory() {
+        // Every 64-bit request: no field (40 bits on the console), and fields 1..=7.
+        for field in 0..8u64 {
+            let (lowest, highest) = address_range(field << 12);
+            assert_eq!(lowest, 1 << 32);
+            assert!(highest < 1 << TITLE_TOP_BITS, "field {field}: highest {highest:#x}");
+        }
+        // 32-bit requests keep the low 4 GiB.
+        assert_eq!(address_range(ADDRESS_32BIT), (0, u32::MAX as usize));
+    }
+
+    #[test]
     fn alloc_honours_alignment_and_frees() {
         for (field, align) in [(0, 16), (4, 16), (0xc, 4096), (0x10, 64 * 1024)] {
             let attributes = field << ALIGNMENT_SHIFT | 1 << 29; // a graphics type
@@ -1994,6 +2016,20 @@ mod tests {
         assert!((p as usize) + (16 << 30) <= 1 << 40, "{p:p}");
         // SAFETY: our own reservation.
         assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
+        // `XMEM_2MB_ALIGN` with 4 KiB pages: aligned all the same, each time.
+        for _ in 0..8 {
+            let p = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                64 << 10,
+                MEM_RESERVE | MEM_COMMIT,
+                GRAPHICS | ALIGN_2M,
+                PAGE_READWRITE,
+            );
+            assert!(!p.is_null());
+            assert_eq!(p as usize % (2 * MIB), 0, "{p:p}");
+            // SAFETY: our own reservation.
+            assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
+        }
     }
 
     #[test]
@@ -3323,5 +3359,25 @@ pub mod low_guards {
                 VirtualFree((hole + GRANULE) as *mut _, 0, MEM_RELEASE);
             }
         }
+    }
+}
+
+/// Sizes and offsets as the console lays them out.
+#[cfg(test)]
+mod abi {
+    use super::*;
+
+    #[test]
+    fn layouts_match_the_console() {
+        assert_layout!(BasicInformation, 64, { host: 0, flags: 48, tag_code: 56, tag: 60 });
+        // The fields up to `KernelPoolLimit` only: 0x50 bytes, where
+        // `DirectStorageUsed` begins in the newer layout (0x78 bytes in all).
+        // Older titles pass a shorter structure, so no more is written.
+        assert_layout!(WorkingSet, 80, {
+            title_limit: 0, title_used: 8, tools_limit: 16, tools_used: 24, stack_used: 32,
+            physical_pages: 36, gpu_optimal_limit: 40, gpu_optimal_used: 48,
+            tools_gpu_optimal_limit: 56, tools_gpu_optimal_used: 64, kernel_pool_used: 72,
+            kernel_pool_limit: 76,
+        });
     }
 }

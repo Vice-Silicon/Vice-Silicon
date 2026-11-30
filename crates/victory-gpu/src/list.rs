@@ -1379,6 +1379,28 @@ pub(crate) struct Rect {
     bottom: i32,
 }
 
+/// A clear the host never did, counted by why: 0 colour clear with no host
+/// list, 1 no view recorded at its handle, 2 no host texture, 3 to 5 the same
+/// for depth clears. The first of each kind is logged with its handle, then
+/// every 4096th.
+#[cfg(windows)]
+fn clear_lost(why: usize, handle: u64, resource: This) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LOST: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    const WHY: [&str; 3] = ["no host list", "no view at the handle", "no host texture"];
+    let n = LOST[why].fetch_add(1, Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(4096) {
+        tracing::warn!(
+            depth = why >= 3,
+            why = WHY[why % 3],
+            lost = n,
+            handle = format_args!("{handle:#x}"),
+            resource = ?resource,
+            "a clear the host never did"
+        );
+    }
+}
+
 extern "system" fn clear_rtv(
     this: This,
     handle: u64,
@@ -1388,15 +1410,17 @@ extern "system" fn clear_rtv(
 ) {
     #[cfg(windows)]
     {
-        let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
-        else {
-            return;
+        let Some(list) = host_list(this) else {
+            return clear_lost(0, handle, std::ptr::null());
+        };
+        let Some(record) = crate::descriptor::rtv_record(handle) else {
+            return clear_lost(1, handle, std::ptr::null());
         };
         let (Some(texture), Some(host)) = (
             crate::resource::host_resource(record.resource),
             crate::host::host(),
         ) else {
-            return;
+            return clear_lost(2, handle, record.resource);
         };
         // SAFETY: the title passes four floats (null is tolerated).
         let Some(color) = (unsafe { color.as_ref() }) else {
@@ -1439,15 +1463,17 @@ extern "system" fn clear_dsv(
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
-        let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
-        else {
-            return;
+        let Some(list) = host_list(this) else {
+            return clear_lost(3, handle, std::ptr::null());
+        };
+        let Some(record) = crate::descriptor::dsv_record(handle) else {
+            return clear_lost(4, handle, std::ptr::null());
         };
         let (Some(texture), Some(host)) = (
             crate::resource::host_resource(record.resource),
             crate::host::host(),
         ) else {
-            return;
+            return clear_lost(5, handle, record.resource);
         };
         let rects = (count > 0 && !rects.is_null()).then(|| {
             // SAFETY: the title passes `count` rectangles, laid out as the host's.
@@ -2007,6 +2033,33 @@ extern "system" fn draw(_: This) {
     count_draw();
 }
 
+/// The byte range read by the supported single-argument host signatures.
+/// Padded records are allowed, but each record must contain its argument.
+fn indirect_record_bytes(args: &[[u32; 4]], stride: u32, max: u32) -> Option<u64> {
+    let [[kind, ..]] = args else {
+        return None;
+    };
+    let minimum = match *kind {
+        0 => 16, // draw
+        1 => 20, // indexed draw
+        2 | 10 | 105 => 12, // dispatch, mesh, single-pass dispatch
+        _ => return None,
+    };
+    (max != 0 && stride >= minimum && stride.is_multiple_of(4))
+        .then(|| u64::from(stride) * u64::from(max))
+}
+
+/// Validate against the resource named by the call, not just a shadow
+/// window which may also cover neighboring or overlapping allocations.
+fn indirect_buffer_address(base: u64, width: u64, offset: u64, bytes: u64) -> Option<u64> {
+    if bytes == 0 || !offset.is_multiple_of(4) || offset.checked_add(bytes)? > width {
+        return None;
+    }
+    let address = base.checked_add(offset)?;
+    address.checked_add(bytes)?;
+    Some(address)
+}
+
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
 /// offset)`. Grand Theft Auto VI's signatures (title+0x2479466, 2026-11-24)
 /// hold one argument each: draw (stride 16), indexed draw (20), dispatch
@@ -2026,11 +2079,18 @@ extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     count_draw();
+    if max == 0 {
+        return;
+    }
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    let address = indirect_record_bytes(args, stride, max).and_then(|bytes| {
+        crate::resource::buffer_bytes(arguments)
+            .and_then(|(p, width)| indirect_buffer_address(p as u64, width, offset, bytes))
+    });
+    let counter = crate::resource::buffer_bytes(count)
+        .and_then(|(p, width)| indirect_buffer_address(p as u64, width, count_offset, 4));
     let mut ran = false;
     #[cfg(windows)]
     if let ([[kind, ..]], Some(address)) = (args, address)
@@ -2062,7 +2122,7 @@ extern "system" fn execute_indirect(
     } else {
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::pipeline::note_why(format!(
-            "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
+            "indirect signature {args:?}: argument range valid {}, count range valid {}",
             address.is_some(),
             count.is_null() || counter.is_some()
         ));
@@ -2599,6 +2659,59 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    #[test]
+    fn indirect_single_argument_records_use_their_declared_stride() {
+        for (kind, stride) in [(0, 16), (1, 20), (2, 12), (10, 12), (105, 12)] {
+            let args = [[kind, 0, 0, 0]];
+            assert_eq!(
+                indirect_record_bytes(&args, stride, 1),
+                Some(u64::from(stride))
+            );
+            assert_eq!(
+                indirect_record_bytes(&args, stride + 4, 3),
+                Some(u64::from(stride + 4) * 3)
+            );
+            assert_eq!(indirect_record_bytes(&args, stride - 4, 1), None);
+            assert_eq!(indirect_record_bytes(&args, stride + 1, 1), None);
+            assert_eq!(indirect_record_bytes(&args, stride, 0), None);
+        }
+        assert_eq!(indirect_record_bytes(&[], 12, 1), None);
+        assert_eq!(indirect_record_bytes(&[[999, 0, 0, 0]], 12, 1), None);
+        assert_eq!(indirect_record_bytes(&[[2, 0, 0, 0]; 2], 24, 1), None);
+        let large = u32::MAX - 3;
+        assert_eq!(
+            indirect_record_bytes(&[[2, 0, 0, 0]], large, u32::MAX),
+            Some(u64::from(large) * u64::from(u32::MAX))
+        );
+    }
+
+    #[test]
+    fn indirect_argument_and_count_ranges_stay_inside_the_named_buffer() {
+        let base = 0x1000;
+        // Three padded 16-byte records at an offset of 16.
+        assert_eq!(indirect_buffer_address(base, 64, 16, 48), Some(0x1010));
+        assert_eq!(indirect_buffer_address(base, 64, 20, 48), None);
+        // The last dword of a count buffer is valid; the next is not.
+        assert_eq!(indirect_buffer_address(base, 64, 60, 4), Some(0x103c));
+        assert_eq!(indirect_buffer_address(base, 64, 64, 4), None);
+        assert_eq!(indirect_buffer_address(base, 63, 60, 4), None);
+        assert_eq!(indirect_buffer_address(base, 64, 1, 4), None);
+        assert_eq!(indirect_buffer_address(base, 64, 0, 0), None);
+        assert_eq!(
+            indirect_buffer_address(base, u64::MAX, u64::MAX - 3, 4),
+            None
+        );
+        assert_eq!(indirect_buffer_address(u64::MAX - 3, 64, 4, 4), None);
+        assert_eq!(indirect_buffer_address(u64::MAX - 7, 64, 4, 4), None);
+    }
+
+    #[test]
+    fn indirect_method_keeps_both_console_list_slots() {
+        let method = execute_indirect as *const ();
+        assert_eq!(list_table(false)[59], method);
+        assert_eq!(list_table(true)[61], method);
     }
 
     /// An offset near `u64::MAX` must not overflow and write outside the

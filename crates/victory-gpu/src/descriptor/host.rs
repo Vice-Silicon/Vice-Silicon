@@ -4839,6 +4839,9 @@ mod tests {
     /// reading it through a table makes it.
     #[test]
     fn a_placed_texture_slot_left_null_is_made_once_a_draw_reads_it() {
+        // Placed-texture slots stay null until read (`0`), as this test expects;
+        // the default `keep` would make one at once when a host texture exists.
+        let _placed = PlacedAtOnceGuard::set(PlacedAtOnce::Off);
         if host().is_none() {
             return; // no host GPU here
         }
@@ -4871,6 +4874,9 @@ mod tests {
     /// makes it again.
     #[test]
     fn a_slot_viewing_a_texture_given_up_is_made_again_when_read() {
+        // Placed-texture slots stay null until read (`0`), as this test expects;
+        // the default `keep` would make one at once when a host texture exists.
+        let _placed = PlacedAtOnceGuard::set(PlacedAtOnce::Off);
         if host().is_none() {
             return; // no host GPU here
         }
@@ -4987,6 +4993,9 @@ mod tests {
     /// the slot's old record is the one the slot ends up viewing.
     #[test]
     fn a_slot_rewritten_while_its_view_is_prepared_views_the_new_record() {
+        // Placed-texture slots stay null until read (`0`), as this test expects;
+        // the default `keep` would make one at once when a host texture exists.
+        let _placed = PlacedAtOnceGuard::set(PlacedAtOnce::Off);
         if host().is_none() {
             return; // no host GPU here
         }
@@ -5030,6 +5039,9 @@ mod tests {
     /// binding a view of the same heap meanwhile is not held up.
     #[test]
     fn views_bound_while_another_slot_gets_its_texture_do_not_wait() {
+        // Placed-texture slots stay null until read (`0`), as this test expects;
+        // the default `keep` would make one at once when a host texture exists.
+        let _placed = PlacedAtOnceGuard::set(PlacedAtOnce::Off);
         if host().is_none() {
             return; // no host GPU here
         }
@@ -5074,6 +5086,9 @@ mod tests {
     /// a title thread writing a view meanwhile is not held up by the make.
     #[test]
     fn views_written_while_read_slots_get_their_textures_do_not_wait() {
+        // The read slot stays null until read (`0`): with the default `keep`,
+        // a host texture another test left at a reused address is made at once.
+        let _guard = PlacedAtOnceGuard::set(PlacedAtOnce::Off);
         if host().is_none() {
             return; // no host GPU here
         }
@@ -6064,10 +6079,10 @@ mod tests {
         assert!(!fast_heap_sync_value(Some(OsStr::new("0"))));
     }
 
-    struct PlacedAtOnceGuard(Option<PlacedAtOnce>);
+    pub(in crate::descriptor::host) struct PlacedAtOnceGuard(Option<PlacedAtOnce>);
 
     impl PlacedAtOnceGuard {
-        fn set(mode: PlacedAtOnce) -> Self {
+        pub(in crate::descriptor::host) fn set(mode: PlacedAtOnce) -> Self {
             Self(TEST_PLACED_AT_ONCE.replace(Some(mode)))
         }
     }
@@ -6221,6 +6236,10 @@ mod tests {
 
     #[test]
     fn fast_heap_sync_handles_placed_null_duplicates_forget_and_concurrent_rewrite() {
+        // Placed-texture slots left null until drawn (`0`): with the default
+        // `keep`, a host texture another test left at a reused address is made
+        // at once and the slot is kept.
+        let _guard = PlacedAtOnceGuard::set(PlacedAtOnce::Off);
         let Some(host) = HostHeap::new(false, 512) else {
             return;
         };

@@ -270,7 +270,13 @@ mod device_type {
     pub(crate) fn module() -> HleModule {
         HleModule {
             name: "device type",
-            dlls: &["advapi32.dll", "api-ms-win-core-registry-*"],
+            // The host has these in kernelbase.dll, whose handle a title that
+            // loads the API set by name gets (`GetProcAddress`).
+            dlls: &[
+                "advapi32.dll",
+                "kernelbase.dll",
+                "api-ms-win-core-registry-*",
+            ],
             exports: vec![
                 hle_export!(RegOpenKeyW),
                 hle_export!(RegOpenKeyExW),
@@ -396,5 +402,18 @@ mod tests {
         assert_eq!(size_of::<AnalyticsInfo>(), 0x90);
         assert_eq!(info.os.build, 22000);
         assert_eq!(&info.form[..14], b"Xbox Series X\0");
+    }
+}
+
+/// Sizes and offsets as the GDK 2610 headers lay them out (a C++ probe
+/// compiled against them).
+#[cfg(test)]
+mod abi {
+    use super::*;
+
+    #[test]
+    fn layouts_match_the_gdk() {
+        assert_layout!(Version, 8, { major: 0, minor: 2, build: 4, revision: 6 });
+        assert_layout!(AnalyticsInfo, 144, { os: 0, hosting_os: 8, family: 16, form: 80 });
     }
 }

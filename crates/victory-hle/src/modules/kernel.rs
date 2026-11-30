@@ -200,8 +200,25 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
     let len = host::get_module_file_name_w(module, path.as_mut_ptr(), path.len() as u32) as usize;
     let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
     let file = path.rsplit('\\').next()?;
-    crate::registry::lookup(file, &symbol).map(|address| address as *mut c_void)
+    let api_sets = HOST_API_SETS
+        .iter()
+        .filter(|(host, _)| host.eq_ignore_ascii_case(file))
+        .flat_map(|(_, sets)| sets.iter().copied());
+    std::iter::once(file)
+        .chain(api_sets)
+        .find_map(|dll| crate::registry::lookup(dll, &symbol))
+        .map(|address| address as *mut c_void)
 }
+
+/// API sets the host implements in a DLL whose own name we do not serve,
+/// for [`host_override`]: a title that loads the API set by name gets the
+/// host DLL's handle. `user32.dll` is not in our modules' lists, since that
+/// would also make it a pseudo module the title could load, where it is
+/// refused now (the console has no `user32.dll`).
+const HOST_API_SETS: &[(&str, &[&str])] = &[(
+    "user32.dll",
+    &["ext-ms-win-rtcore-ntuser-window-l1-1-0.dll"],
+)];
 
 /// Our pseudo modules and the title's images stay loaded: `LoadLibrary`
 /// took no reference on them, so the host's count must not drop.
@@ -243,6 +260,18 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::warn!(code, from = %host::callers(), "title exits");
     host::exit(code)
+}
+
+/// The title's `ExitProcess`: Windows tells every loaded DLL the process is
+/// ending before it goes; title images are mapped by us (prepared copies
+/// with no entry point and no TLS callbacks), so the OS loader tells them
+/// nothing and only our notices can. The CRT's atexit functions do not run,
+/// as Windows does not run them for `ExitProcess`.
+pub extern "system" fn ExitProcess(code: u32) -> ! {
+    tracing::warn!(code, from = %host::callers(), "title calls ExitProcess");
+    #[cfg(windows)]
+    victory_loader::exit_notices();
+    host::exit_process(code)
 }
 
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
@@ -399,6 +428,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(OutputDebugStringA),
             hle_export!(OutputDebugStringW),
             hle_export!(exit),
+            hle_export!(ExitProcess),
             hle_export!(abort),
             hle_export!(terminate),
             hle_export!(_invalid_parameter_noinfo_noreturn),
@@ -425,7 +455,7 @@ mod host {
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
         GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
     };
-    use windows_sys::Win32::System::Threading::TerminateProcess;
+    use windows_sys::Win32::System::Threading::{ExitProcess, TerminateProcess};
 
     use crate::modules::files::host;
 
@@ -499,6 +529,11 @@ mod host {
     pub(super) fn exit(code: i32) -> ! {
         // SAFETY: see above.
         unsafe { crt_exit(code) }
+    }
+
+    pub(super) fn exit_process(code: u32) -> ! {
+        // SAFETY: see above; ends this process.
+        unsafe { ExitProcess(code) }
     }
 
     pub(super) fn abort() -> ! {
@@ -619,6 +654,10 @@ mod host {
 
     pub(super) fn exit(code: i32) -> ! {
         std::process::exit(code)
+    }
+
+    pub(super) fn exit_process(code: u32) -> ! {
+        std::process::exit(code as i32)
     }
 
     pub(super) fn abort() -> ! {
@@ -777,6 +816,38 @@ mod tests {
             GetProcAddress(ws2, 4 as *const u8) as usize,
             crate::registry::lookup("ws2_32.dll", "connect").unwrap()
         );
+    }
+
+    /// Overrides served under an API set are found through the host DLL
+    /// the API set loads as: the window ones in user32, the registry ones
+    /// in kernelbase. `user32.dll` itself stays refused.
+    #[cfg(windows)]
+    #[test]
+    fn host_lookups_by_name_get_overrides_served_under_api_sets() {
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW as HostLoadLibraryW;
+        let lookup = |dll, name| crate::registry::lookup(dll, name).unwrap();
+        let window_set = "ext-ms-win-rtcore-ntuser-window-l1-1-0.dll";
+        let window = lookup(window_set, "CreateWindowExW");
+        let registry = lookup("api-ms-win-core-registry-l1-1-0.dll", "RegOpenKeyExW");
+        // SAFETY: loads a system DLL.
+        let user32 = unsafe { HostLoadLibraryW(w("user32.dll").as_ptr()) };
+        assert!(!user32.is_null());
+        let proc = |module, name: &CStr| GetProcAddress(module, name.as_ptr().cast()) as usize;
+        assert_eq!(proc(user32, c"CreateWindowExW"), window);
+        // What a title gets when it loads the API sets by name.
+        let api_set = LoadLibraryW(w(window_set).as_ptr());
+        assert_eq!(api_set, user32);
+        let kernelbase = LoadLibraryW(w("api-ms-win-core-registry-l1-1-0.dll").as_ptr());
+        assert_eq!(kernelbase, GetModuleHandleW(w("kernelbase.dll").as_ptr()));
+        assert_eq!(proc(kernelbase, c"RegOpenKeyExW"), registry);
+        let advapi32 = LoadLibraryW(w("advapi32.dll").as_ptr());
+        assert_eq!(proc(advapi32, c"RegOpenKeyExW"), registry);
+        // Names we do not override stay the host's.
+        let host = host::get_proc_address(user32, c"GetSystemMetrics".as_ptr().cast());
+        assert!(!host.is_null());
+        assert_eq!(proc(user32, c"GetSystemMetrics"), host as usize);
+        // Refused by name.
+        assert!(LoadLibraryW(w("user32.dll").as_ptr()).is_null());
     }
 
     #[test]

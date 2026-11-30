@@ -62,6 +62,8 @@ pub use stacks::dump_stacks_on_schedule;
 #[cfg(windows)]
 pub use threads::{disable_thread_calls, in_title_image};
 #[cfg(windows)]
+pub use threads::exit_notices;
+#[cfg(windows)]
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(windows)]
 pub use windows::{
