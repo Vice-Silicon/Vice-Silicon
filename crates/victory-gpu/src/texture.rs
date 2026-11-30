@@ -1673,7 +1673,8 @@ fn all_pages_unmapped(
         return false;
     }
     let page = crate::watch::PAGE;
-    (a0 / page..b0.div_ceil(page)).all(|p| unmapped.contains(&p))
+    let pages = a0 / page..b0.div_ceil(page);
+    unmapped.range(pages.clone()).copied().eq(pages)
 }
 
 /// Reads `[a, b)` of a texture starting at `start` into `read[a..b]`, filling
@@ -1692,44 +1693,33 @@ fn read_span_skipping_unmapped(
     }
     let page = crate::watch::PAGE;
     let (a0, b0) = (start + a, start + b);
-    if unmapped.is_empty() || unmapped.range(a0 / page..b0.div_ceil(page)).next().is_none() {
+    if unmapped.is_empty() {
         read_mapped(a, &mut read[a..b]);
         return (b - a, 0);
     }
-    let (mut mapped_bytes, mut zeroed_bytes) = (0usize, 0usize);
-    let mut cursor = a0;
-    while cursor < b0 {
-        if unmapped.contains(&(cursor / page)) {
-            let mut end = (cursor / page)
-                .saturating_add(1)
-                .saturating_mul(page)
-                .min(b0);
-            while end < b0 && unmapped.contains(&(end / page)) {
-                end = (end / page)
-                    .saturating_add(1)
-                    .saturating_mul(page)
-                    .min(b0);
-            }
-            read[cursor - start..end - start].fill(0);
-            zeroed_bytes += end - cursor;
-            cursor = end;
-        } else {
-            let mut end = (cursor / page)
-                .saturating_add(1)
-                .saturating_mul(page)
-                .min(b0);
-            while end < b0 && !unmapped.contains(&(end / page)) {
-                end = (end / page)
-                    .saturating_add(1)
-                    .saturating_mul(page)
-                    .min(b0);
-            }
-            read_mapped(cursor - start, &mut read[cursor - start..end - start]);
-            mapped_bytes += end - cursor;
-            cursor = end;
+    // Walk only holes. Everything between consecutive zeroed spans can
+    // be read together without looking up each mapped page in the tree.
+    let mut holes = unmapped.range(a0 / page..b0.div_ceil(page)).peekable();
+    let mut cursor = a;
+    let mut zeroed_bytes = 0;
+    while let Some(&first) = holes.next() {
+        let hole = (first * page).max(a0) - start;
+        if cursor < hole {
+            read_mapped(cursor, &mut read[cursor..hole]);
         }
+        let mut last = first;
+        while holes.next_if(|&&p| p == last + 1).is_some() {
+            last += 1;
+        }
+        let end = (last + 1).saturating_mul(page).min(b0) - start;
+        read[hole..end].fill(0);
+        zeroed_bytes += end - hole;
+        cursor = end;
     }
-    (mapped_bytes, zeroed_bytes)
+    if cursor < b {
+        read_mapped(cursor, &mut read[cursor..b]);
+    }
+    (b - a - zeroed_bytes, zeroed_bytes)
 }
 
 /// Whether any changed run of a texture's memory (offset, length) touches
@@ -2438,6 +2428,34 @@ pub(crate) mod tests {
         assert_eq!((mapped, zeroed), (0, 3 * page - 500));
         assert!(calls.is_empty());
         assert!(out[1000..3 * page + 500].iter().all(|&b| b == 0));
+
+        // An unaligned texture starts in a hole. Holes outside the
+        // requested pages must not affect the read or the all-zero test.
+        let start = base + page / 2;
+        let end = 3 * page + 500;
+        let unmapped = [99, 100, 102, 103, 105].into_iter().collect();
+        assert!(all_pages_unmapped(&unmapped, base + 2 * page + 1, base + 4 * page));
+        assert!(!all_pages_unmapped(&unmapped, start + 1000, start + end));
+        out.fill(0xee);
+        let (mapped, zeroed) = read_span_skipping_unmapped(
+            &mut out,
+            start,
+            1000,
+            end,
+            &unmapped,
+            |off, dst| {
+                calls.push((off, dst.len()));
+                dst.copy_from_slice(&backing[off..off + dst.len()]);
+            },
+        );
+        let (first, last) = (page / 2, 3 * page / 2);
+        assert_eq!(calls, [(first, page)]);
+        assert_eq!((mapped, zeroed), (page, end - 1000 - page));
+        assert!(out[..1000].iter().all(|&b| b == 0xee));
+        assert!(out[1000..first].iter().all(|&b| b == 0));
+        assert_eq!(&out[first..last], &backing[first..last]);
+        assert!(out[last..end].iter().all(|&b| b == 0));
+        assert!(out[end..].iter().all(|&b| b == 0xee));
     }
 
     /// A reservation split into single-page placeholders backed by one section,
