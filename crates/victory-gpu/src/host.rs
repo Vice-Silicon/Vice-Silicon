@@ -373,16 +373,16 @@ static COPY_KINDS: [std::sync::atomic::AtomicU64; 6] =
 
 /// Of the preparing's list steps (`HostList::run_deferred`), since the last
 /// frame-rate line, by [`STEP_NAMES`]: how many ran, and their nanoseconds
-/// (each step timed alone, but the many refreshes and slots one in
-/// [`SAMPLE_EVERY`], their time scaled up from those).
+/// (each step timed alone, with refreshes, slots and snapshot table checks
+/// timed one in [`SAMPLE_EVERY`] and scaled up from those samples).
 static STEPS: [std::sync::atomic::AtomicU64; 2 * STEP_NAMES.len()] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2 * STEP_NAMES.len()];
 
-/// One refresh or slot in this many is timed (two clock reads each; a world
-/// frame has ~75,000 of them).
+/// One refresh, slot or snapshot table check in this many is timed (two
+/// clock reads each; a world frame has ~75,000 refreshes and slots).
 const SAMPLE_EVERY: u64 = 16;
 
-const STEP_NAMES: [&str; 8] = [
+const STEP_NAMES: [&str; 9] = [
     "title copies and fills",
     "refreshes asked",
     "table slots",
@@ -391,11 +391,12 @@ const STEP_NAMES: [&str; 8] = [
     "table textures",
     "heap scans (bindless)",
     "page tables (title memory)",
+    "snapshot table checks",
 ];
 
 /// Whether list-step kind `kind` is one of the many sampled ones.
 fn sampled(kind: usize) -> bool {
-    kind == 1 || kind == 2
+    matches!(kind, 1 | 2 | 8)
 }
 
 /// Notes a list step when dropped (each arm of `run_deferred` ends its own way).
@@ -6109,17 +6110,17 @@ impl HostList {
                 Step::Copy(..) | Step::Move(..) | Step::Fill(..) | Step::Snapshot(..)
             )
             .then(std::time::Instant::now);
-            // The list-steps line: every step counted, all but the many
-            // refreshes and slots timed.
+            // The list-steps line counts every step and samples the small steps.
             let step_kind = match step {
                 Step::Copy(..) | Step::Move(..) | Step::Fill(..) | Step::Snapshot(..) => 0,
                 Step::Refresh(..) | Step::Constant(..) => 1,
-                Step::Slot(..) | Step::Table(..) => 2,
+                Step::Slot(..) => 2,
                 Step::Host(_) => 3,
                 Step::GpuWrite(..) => 4,
                 Step::Texture(..) => 5,
                 Step::Heap(_) => 6,
                 Step::Memory(_) => 7,
+                Step::Table(..) => 8,
             };
             let _step = StepTimer::start(step_kind);
             #[cfg(feature = "diagnostics")]
@@ -8230,7 +8231,7 @@ impl Meter {
                     })
                     .collect();
                 tracing::info!(
-                    "host list steps per frame (refreshes and slots timed one in {SAMPLE_EVERY}; the rest \
+                    "host list steps per frame (refreshes, slots and snapshot table checks timed one in {SAMPLE_EVERY}; the rest \
                      of the phase is the loop and the steps' bookkeeping): {}",
                     parts.join(", ")
                 );
