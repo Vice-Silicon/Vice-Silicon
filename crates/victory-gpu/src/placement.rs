@@ -8,7 +8,8 @@
 //! texture's range is free again once nothing else holds its resource
 //! (heap slots keep views' resources until the running submission has run,
 //! lists until they are reset), so no view or list sees its memory reused.
-//! Empty heaps past [`SPARE`] are released.
+//! Empty heaps past [`SPARE`] are released. Under unified memory pressure,
+//! the remaining empty heaps can go before textures with live contents.
 //!
 //! A heap is memory of the process whole until it is released, and holes
 //! left by textures given up are refilled first fit in every heap, so few
@@ -196,6 +197,34 @@ pub(crate) fn free_bytes() -> u64 {
     h.heaps.iter().flat_map(|h| h.free.values()).sum()
 }
 
+/// Retires whole empty heaps toward a unified memory deficit and returns
+/// their widths. Pending ranges remain occupied while someone holds them.
+pub(crate) fn trim_empty(bytes: u64) -> u64 {
+    if bytes == 0 {
+        return 0;
+    }
+    let empty = {
+        let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(heaps) = heaps.as_mut() else { return 0 };
+        heaps.reap();
+        let mut remaining = bytes.div_ceil(HEAP);
+        heaps
+            .heaps
+            .extract_if(.., |heap| {
+                if remaining == 0 || heap.free.get(&0) != Some(&HEAP) {
+                    return false;
+                }
+                remaining -= 1;
+                true
+            })
+            .map(|heap| heap.heap)
+            .collect::<Vec<_>>()
+    };
+    let retired = empty.len() as u64 * HEAP;
+    crate::host::retire_all(empty);
+    retired
+}
+
 /// Heaps of textures held, and their used and free bytes (after freeing
 /// what nothing holds now), for the statistics line.
 pub(crate) fn stats() -> (usize, u64, u64) {
@@ -243,6 +272,8 @@ impl Placement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod pressure;
 
     /// A texture's range is not handed out again while anything else holds
     /// its resource (a view's slot, a list), and is once nothing does.

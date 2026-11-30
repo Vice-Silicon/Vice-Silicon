@@ -1956,9 +1956,9 @@ pub(crate) fn evict_due() -> bool {
 /// that the title has not used for [`IDLE_MS`], and past [`BUDGET_HIGH`] of
 /// the card's budget the least recently used ones until [`BUDGET_LOW`].
 /// Host copies of title memory nothing asked for in as long go too
-/// ([`crate::shadow::release_stale`]). On unified memory, after texture
-/// eviction, any remaining pressure also releases idle host copies of title
-/// memory, which the card's budget does not account for.
+/// ([`crate::shadow::release_stale`]). Unified memory pressure first frees
+/// empty placed heaps, then any pressure left after texture eviction also
+/// releases idle host copies of title memory outside the card's budget.
 #[cfg(windows)]
 pub(crate) fn evict_unused() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1975,6 +1975,8 @@ pub(crate) fn evict_unused() {
     });
     let ram = ram_over();
     let mut part = EvictClock(std::time::Instant::now());
+    // Free heaps already count as unused in the GPU budget above.
+    let ram_left = remaining_pressure(ram, crate::placement::trim_empty(ram));
     part.lap(EvictPart::Budget);
     // Read through the heap since the last pass: used (a slot's read mark is
     // reported as new only once, so its first read alone stamped it; run
@@ -1983,7 +1985,7 @@ pub(crate) fn evict_unused() {
     part.lap(EvictPart::ReadMarks);
     let candidates = candidates();
     part.lap(EvictPart::Candidates);
-    let pressure = over.max(ram);
+    let pressure = over.max(ram_left);
     let (_, texture_bytes) = evict_among(&candidates, &read, frame, now_ms(), pressure);
     drop(candidates);
     part.lap(EvictPart::GiveUp);
@@ -1993,7 +1995,7 @@ pub(crate) fn evict_unused() {
     // they also share the card's pool without counting in its usage, so the
     // card's pressure left after the textures went is theirs too. Elsewhere
     // only system memory pressure asks them to go, as before #754.
-    let copy_pressure = if unified() { remaining_pressure(pressure, texture_bytes) } else { ram };
+    let copy_pressure = if unified() { remaining_pressure(pressure, texture_bytes) } else { ram_left };
     crate::shadow::release_idle(frame, copy_pressure);
     part.lap(EvictPart::IdleCopies);
     crate::shadow::release_stale(frame);
@@ -2139,11 +2141,30 @@ const RAM_LOW: f64 = 0.10;
 #[cfg(windows)]
 const RAM_FREE: f64 = 0.15;
 
+#[cfg(all(windows, test))]
+thread_local! {
+    static TEST_RAM_OVER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Applies a synthetic pressure reading through the ordinary eviction pass.
+#[cfg(all(windows, test))]
+pub(crate) fn evict_with_ram_pressure_for_test(bytes: u64) {
+    TEST_RAM_OVER.with(|force| {
+        assert!(force.replace(Some(bytes)).is_none());
+        evict_unused();
+        force.set(None);
+    });
+}
+
 /// The bytes [`evict_unused`] gives up for the computer's free memory
 /// ([`RAM_LOW`]) or the macOS kernel's memory pressure
 /// ([`pressure_excess`]): none unless the card's memory is unified.
 #[cfg(windows)]
 fn ram_over() -> u64 {
+    #[cfg(test)]
+    if let Some(bytes) = TEST_RAM_OVER.with(std::cell::Cell::get) {
+        return bytes;
+    }
     if !unified() {
         return 0;
     }
