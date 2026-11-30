@@ -6208,26 +6208,56 @@ impl HostList {
         let mut slot_run: Option<&std::sync::Arc<crate::bindless::Viewed>> = None;
         let mut slot_indices: Vec<u32> = Vec::new();
         let mut locks_saved = 0u64;
-        // Functions, not closures: both paths add to `locks_saved` (#851).
-        fn flush_slots(
-            run: &mut Option<&std::sync::Arc<crate::bindless::Viewed>>,
+        // Functions, not closures: both paths add to `locks_saved` (#851), and
+        // under `VICTORY_SLOT_GROUP=check` the heap named by `run` goes into
+        // `records`, so both borrow from the same steps (`'a`).
+        fn flush_slots<'a>(
+            run: &mut Option<&'a std::sync::Arc<crate::bindless::Viewed>>,
             indices: &mut Vec<u32>,
             batch: &mut Batch,
             locks_saved: &mut u64,
+            records: Option<&mut SlotRecords<'a>>,
         ) {
             if let Some(viewed) = run.take()
                 && !indices.is_empty()
             {
-                crate::bindless::refresh_slots(viewed, indices, |s, a, l| batch.add(s, a, l));
+                let record = records.map(|records| {
+                    let at = match records.iter().position(|(h, _)| *h == SameHeap(viewed)) {
+                        Some(at) => at,
+                        None => {
+                            records.push((SameHeap(viewed), Vec::new()));
+                            records.len() - 1
+                        }
+                    };
+                    &mut records[at].1
+                });
+                crate::bindless::refresh_slots_recording(
+                    viewed,
+                    indices,
+                    |s, a, l| batch.add(s, a, l),
+                    record,
+                );
                 *locks_saved += (indices.len() - 1) as u64;
             }
             indices.clear();
         }
-        // `VICTORY_SLOT_GROUP=1` (`crate::slot_group`): a list's slots of
-        // each heap looked up once, before a step that needs today's order
-        // and at the list's end.
-        let group = crate::slot_group::mode() == crate::slot_group::Mode::On;
+        // `VICTORY_SLOT_GROUP` (`crate::slot_group`): `=1` looks a list's
+        // slots of each heap up once before a step that needs today's order
+        // and at the list's end; `=check` keeps today's runs and checks them
+        // against such lookups.
+        let group = crate::slot_group::mode();
         let mut groups: crate::slot_group::Groups<SameHeap<'_>> = Default::default();
+        let mut records: SlotRecords<'_> = Vec::new();
+        // `=check`: today's reads since the last barrier, read again under
+        // one take per heap.
+        fn check_records(records: &mut SlotRecords<'_>) {
+            for (SameHeap(viewed), recorded) in records.drain(..) {
+                crate::slot_group::took(recorded.len());
+                crate::bindless::compare_slots(viewed, &recorded, |differs, then, now| {
+                    crate::slot_group::compared(crate::slot_group::classify(differs, then, now));
+                });
+            }
+        }
         fn flush_groups(
             groups: &mut crate::slot_group::Groups<SameHeap<'_>>,
             batch: &mut Batch,
@@ -6239,12 +6269,32 @@ impl HostList {
             }
         }
         for step in steps {
-            if group {
-                if crate::slot_group::barrier(step_group_kind(step)) && !groups.is_empty() {
-                    flush_groups(&mut groups, batch, &mut locks_saved);
+            let kind = step_group_kind(step);
+            match group {
+                crate::slot_group::Mode::Off => {
+                    if kind != crate::slot_group::Kind::Slot {
+                        flush_slots(&mut slot_run, &mut slot_indices, batch, &mut locks_saved, None);
+                    }
                 }
-            } else if !matches!(step, Step::Slot(..)) {
-                flush_slots(&mut slot_run, &mut slot_indices, batch, &mut locks_saved);
+                crate::slot_group::Mode::On => {
+                    if crate::slot_group::barrier(kind) && !groups.is_empty() {
+                        flush_groups(&mut groups, batch, &mut locks_saved);
+                    }
+                }
+                crate::slot_group::Mode::Check => {
+                    if kind != crate::slot_group::Kind::Slot {
+                        flush_slots(
+                            &mut slot_run,
+                            &mut slot_indices,
+                            batch,
+                            &mut locks_saved,
+                            Some(&mut records),
+                        );
+                    }
+                    if crate::slot_group::barrier(kind) {
+                        check_records(&mut records);
+                    }
+                }
             }
             // Refreshes, slots, tables and constants (tens of thousands a
             // frame, each well under a microsecond) read no clock here: two
@@ -6360,7 +6410,7 @@ impl HostList {
                     continue;
                 }
                 Step::Slot(viewed, index) => {
-                    if group {
+                    if group == crate::slot_group::Mode::On {
                         if batch.need_slot(viewed, *index) {
                             groups.push(SameHeap(viewed), *index);
                         }
@@ -6368,7 +6418,14 @@ impl HostList {
                     }
                     if batch.need_slot(viewed, *index) {
                         if slot_run.is_some_and(|run| !std::sync::Arc::ptr_eq(run, viewed)) {
-                            flush_slots(&mut slot_run, &mut slot_indices, batch, &mut locks_saved);
+                            let check = group == crate::slot_group::Mode::Check;
+                            flush_slots(
+                                &mut slot_run,
+                                &mut slot_indices,
+                                batch,
+                                &mut locks_saved,
+                                check.then_some(&mut records),
+                            );
                         }
                         slot_run = Some(viewed);
                         slot_indices.push(*index);
@@ -6451,10 +6508,15 @@ impl HostList {
                 COPY_KINDS[kind + 2].fetch_add(copied as u64, Ordering::Relaxed);
             }
         }
-        if group {
-            flush_groups(&mut groups, batch, &mut locks_saved);
-        } else {
-            flush_slots(&mut slot_run, &mut slot_indices, batch, &mut locks_saved);
+        match group {
+            crate::slot_group::Mode::Off => {
+                flush_slots(&mut slot_run, &mut slot_indices, batch, &mut locks_saved, None)
+            }
+            crate::slot_group::Mode::On => flush_groups(&mut groups, batch, &mut locks_saved),
+            crate::slot_group::Mode::Check => {
+                flush_slots(&mut slot_run, &mut slot_indices, batch, &mut locks_saved, Some(&mut records));
+                check_records(&mut records);
+            }
         }
         if locks_saved > 0 {
             SLOT_LOCKS_SAVED.fetch_add(locks_saved, Ordering::Relaxed);
@@ -6471,6 +6533,10 @@ impl PartialEq for SameHeap<'_> {
         std::sync::Arc::ptr_eq(self.0, other.0)
     }
 }
+
+/// `VICTORY_SLOT_GROUP=check`: per heap, today's reads since the last
+/// barrier (`bindless::refresh_slots_recording`).
+type SlotRecords<'a> = Vec<(SameHeap<'a>, Vec<(u32, crate::bindless::SlotKey, [u64; 3])>)>;
 
 /// A step's kind for `crate::slot_group`'s rule.
 fn step_group_kind(step: &Step) -> crate::slot_group::Kind {

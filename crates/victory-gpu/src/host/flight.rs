@@ -741,6 +741,7 @@ pub(crate) fn prep_ranges_enabled() -> bool {
 /// The frame report's line for asynchronous submission, per frame over
 /// `frames` frames: nothing unless a flight was launched.
 pub(crate) fn log_frame(frames: f64) {
+    crate::slot_group::log(frames);
     let (flights, us) = take_flight_times();
     let worker = crate::queue::take_worker_us();
     let ahead = AHEAD.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
