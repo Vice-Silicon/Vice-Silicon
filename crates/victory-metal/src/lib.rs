@@ -21,6 +21,12 @@
 
 use std::ffi::{c_char, c_void};
 
+pub mod external;
+#[cfg(windows)]
+pub mod framegen;
+pub mod fx;
+pub mod interpolator;
+pub mod present;
 pub mod render;
 
 /// A Metal object as `winemetal` names it (`obj_handle_t`; 0 is none).
