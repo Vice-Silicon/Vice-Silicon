@@ -17,8 +17,8 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::backend::{
-    BackendKind, BufferState, ClearRect, HostBackend, HostCommands, HostCompute, HostGpu,
-    HostGraphics, HostMemory, HostPipelines, HostPresent, HostRect, HostRenderTargets,
+    BackendKind, BufferState, ClearRect, HostBackend, HostCommands, HostCompute, HostExecution,
+    HostGpu, HostGraphics, HostMemory, HostPipelines, HostPresent, HostRect, HostRenderTargets,
     HostTextures, IndexBufferView, TextureBox, TextureCopyLocation, TextureState, TitleBuffer,
     VertexBufferView, Viewport,
 };
@@ -8211,6 +8211,87 @@ impl HostRenderTargets for HostList {
     }
 }
 
+impl HostExecution for HostList {
+    type Buffer = ID3D12Resource;
+    type Texture = ID3D12Resource;
+    type DescriptorHeap = ID3D12DescriptorHeap;
+    type CommandSignature = ID3D12CommandSignature;
+
+    fn set_descriptor_heaps(&self, heaps: &[&ID3D12DescriptorHeap]) {
+        let d3d: Vec<_> = heaps.iter().map(|&h| Some(h.clone())).collect();
+        // SAFETY: an open command list and shader-visible heaps kept alive by the caller.
+        unsafe {
+            self.list.SetDescriptorHeaps(&d3d);
+        }
+    }
+
+    fn execute_indirect(
+        &self,
+        signature: &ID3D12CommandSignature,
+        max_count: u32,
+        args: &ID3D12Resource,
+        args_offset: u64,
+        count: Option<(&ID3D12Resource, u64)>,
+    ) {
+        // SAFETY: an open command list, cached command signature, and live argument/count buffers.
+        unsafe {
+            self.list.ExecuteIndirect(
+                signature,
+                max_count,
+                args,
+                args_offset,
+                count.map(|(buf, _)| buf),
+                count.map_or(0, |(_, off)| off),
+            );
+        }
+    }
+
+    fn resolve_subresource(
+        &self,
+        dst: &ID3D12Resource,
+        dst_subresource: u32,
+        src: &ID3D12Resource,
+        src_subresource: u32,
+        format: u32,
+        clip_region: Option<(u32, u32)>,
+    ) {
+        let format = DXGI_FORMAT(format as i32);
+        match clip_region {
+            None => {
+                // SAFETY: an open command list and live resolve textures in matching sizes.
+                unsafe {
+                    self.list
+                        .ResolveSubresource(dst, dst_subresource, src, src_subresource, format);
+                }
+            }
+            Some((width, height)) => {
+                if let Ok(list1) = self.list.cast::<ID3D12GraphicsCommandList1>() {
+                    let rect = RECT {
+                        left: 0,
+                        top: 0,
+                        right: width as i32,
+                        bottom: height as i32,
+                    };
+                    // SAFETY: an open `ID3D12GraphicsCommandList1` and live textures.
+                    unsafe {
+                        list1.ResolveSubresourceRegion(
+                            dst,
+                            dst_subresource,
+                            0,
+                            0,
+                            src,
+                            src_subresource,
+                            Some(&rect),
+                            format,
+                            D3D12_RESOLVE_MODE_AVERAGE,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Host {
     /// An unmapped `D3D12_HEAP_TYPE_READBACK` buffer of `size` bytes in
     /// `D3D12_RESOURCE_STATE_COPY_DEST`.
@@ -11983,6 +12064,123 @@ void main(uint3 id : SV_DispatchThreadID) {
                     [255, 0, 0, 255]
                 };
                 assert_eq!(got, &expected, "pixel ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn host_execution_heaps_and_resolve_roundtrip() {
+        use crate::backend::{HostCommands, HostExecution, HostGpu, HostMemory};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+
+        let Some(host) = super::host() else {
+            return;
+        };
+        let _mode = super::ModeGuard::new(false, false);
+
+        const W: u32 = 4;
+        const H: u32 = 4;
+        const ROW_PITCH: u32 = 256;
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 1,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        };
+        // SAFETY: valid 1-slot shader-visible CBV/SRV/UAV descriptor heap.
+        let heap: ID3D12DescriptorHeap =
+            unsafe { host.device.CreateDescriptorHeap(&heap_desc) }.expect("descriptor heap");
+
+        let default_heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let msaa_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(W),
+            Height: H,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let dst_desc = D3D12_RESOURCE_DESC {
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..msaa_desc
+        };
+        let mut msaa: Option<ID3D12Resource> = None;
+        let mut dst: Option<ID3D12Resource> = None;
+        // SAFETY: valid 4x MSAA and resolved 4x4 RGBA8 textures.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &msaa_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut msaa)
+                .unwrap();
+            host.device
+                .CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &dst_desc, D3D12_RESOURCE_STATE_RESOLVE_DEST, None, &mut dst)
+                .unwrap();
+        }
+        let (msaa, dst) = (msaa.unwrap(), dst.unwrap());
+        let rtv = host.rtv(&msaa, None);
+
+        let bytes = u64::from(ROW_PITCH) * u64::from(H);
+        let (readback, readback_ptr) = host.readback_buffer(bytes).expect("readback buffer");
+
+        let list = host.new_list().expect("new list");
+        list.set_descriptor_heaps(&[&heap]);
+        // SAFETY: an open command list and valid RTV/resolve resources.
+        unsafe {
+            list.list.ClearRenderTargetView(rtv, &[0.0, 1.0, 0.0, 1.0], None);
+            list.list.ResourceBarrier(&[super::transition(
+                &msaa,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+            )]);
+        }
+        list.resolve_subresource(&dst, 0, &msaa, 0, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32, None);
+        // SAFETY: readback copy from resolved texture.
+        unsafe {
+            list.list.ResourceBarrier(&[super::transition(
+                &dst,
+                D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&readback),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: W,
+                            Height: H,
+                            Depth: 1,
+                            RowPitch: ROW_PITCH,
+                        },
+                    },
+                },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&dst),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        }
+        HostCommands::close(&list);
+        host.execute(&[&list]);
+
+        for y in 0..H {
+            for x in 0..W {
+                // SAFETY: `host.execute` waited for completion; offset is within `bytes`.
+                let got = unsafe {
+                    std::slice::from_raw_parts(readback_ptr.add((y * ROW_PITCH + x * 4) as usize), 4)
+                };
+                assert_eq!(got, &[0, 255, 0, 255], "pixel ({x}, {y})");
             }
         }
     }
