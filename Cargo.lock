@@ -914,6 +914,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "victoryfx"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
+name = "victoryfx-unix"
+version = "0.1.0"
+dependencies = [
+ "victory-metal",
+]
+
+[[package]]
 name = "victorymsc"
 version = "0.1.0"
 dependencies = [
