@@ -934,6 +934,90 @@ fn a_mask_selected_on_a_waterfall_exits_scc_matches_the_console_on_every_gpu() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// `s_and_saveexec_b64` sets SCC from both words of the new EXEC. A scalar
+/// select can use it while EXEC is narrowed or even empty.
+#[test]
+fn saveexec_numeric_scc_uses_the_console_wave_on_32_lane_hardware() {
+    let hosts = Host::each_hardware();
+    let mut ran = false;
+    for (adapter, host) in &hosts {
+        if !host.wave32().expect("query wave width") {
+            continue;
+        }
+        for (threads, lane, narrow_waves) in [
+            (128, 8, true),
+            (128, 40, true),
+            (105, 104, true),
+            (96, 40, true),
+            (40, 40, true),
+            (32, 8, true),
+            (128, 40, false),
+        ] {
+            let mut words = PROLOGUE.to_vec();
+            words.extend([
+                0x3420_0085, // v_lshlrev_b32 v16, 5, v0
+                0x7D84_00FF,
+                lane,        // v_cmp_eq_u32 vcc, lane, v0
+                0xBE94_246A, // s_and_saveexec_b64 s[20:21], vcc
+                0x8516_8081, // s_cselect_b32 s22, 1, 0
+                0xBEFE_0414, // s_mov_b64 exec, s[20:21]
+                0x7E02_0216, // v_mov_b32 v1, s22
+                0x7E04_02FD, // v_mov_b32 v2, src_scc
+            ]);
+            words.extend(store(1, 0));
+            words.extend(store(2, 4));
+            words.push(S_ENDPGM);
+            let program = native(&words, true, threads, 0);
+            let options = super::Options {
+                narrow_waves,
+                ..scalar_first_lane_options()
+            };
+            let shader = super::translate_with(&compute_container(&program), options)
+                .expect("translate both numeric uses of the saveexec SCC");
+            let (root, pipeline) = host.compute_pipeline(&shader).expect("GPU pipeline");
+            let out = host
+                .dispatch(
+                    &root,
+                    &pipeline,
+                    &Dispatch {
+                        roots: vec![(
+                            0,
+                            Root::Constants(vec![0; shader.user_data_dwords() as usize]),
+                        )],
+                        views: &[
+                            View::Texture(1, 1, &[[0.0; 4]]),
+                            View::Buffer {
+                                data: &[0; 4],
+                                stride: Stride::Structured(16),
+                            },
+                            View::RawUav(threads * 8),
+                        ],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .expect("dispatch and readback");
+            assert_eq!(out[0].len(), (threads * 8) as usize);
+            for (thread, values) in out[0].as_chunks::<8>().0.iter().enumerate() {
+                let expected = u32::from(lane < threads && thread as u32 / 64 == lane / 64);
+                assert_eq!(
+                    values,
+                    &[expected, expected, 0, 0, 0, 0, 0, 0],
+                    "{adapter}, {threads} threads, compare lane {lane}, thread {thread}, narrow_waves={narrow_waves}"
+                );
+            }
+        }
+        ran = true;
+    }
+    if !ran {
+        assert!(
+            std::env::var_os("VICTORY_REQUIRE_GPU_TESTS").is_none(),
+            "requires a hardware D3D12 device with 32-lane waves"
+        );
+        eprintln!("no 32-lane hardware D3D12 device; skipped");
+    }
+}
+
 /// Lane reads and first-lane reads that may be in the other half pass
 /// between the halves where every lane of the group runs them together
 /// (once, or in a loop on a count every host wave computes alike), and are

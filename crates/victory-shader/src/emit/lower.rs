@@ -403,6 +403,8 @@ struct Lower<'a> {
     console_lanes: bool,
     /// A console wave64 program in host waves of 32 lanes (`halves`).
     halves: bool,
+    /// Saveexec SCC results consumed by another instruction in the block.
+    saveexec_scc: Set<Value>,
     /// Why such a program cannot run in halves.
     halves_refused: Option<Why>,
     /// Selective acyclic divergent-branch predication plan (`predicate`).
@@ -612,6 +614,42 @@ fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
     })
 }
 
+/// The nonzero test from a tracked AND of EXEC that code reads as scalar
+/// data in the same block. Structured SCC branches keep their lane tests.
+fn numeric_saveexec_scc(p: &Program, st: &Structured) -> Set<Value> {
+    let mut result = Set::default();
+    for block in &p.blocks {
+        for (i, inst) in block.insts.iter().enumerate() {
+            if inst.name() != "s_and_saveexec_b64"
+                || !inst
+                    .write(Reg::S(EXEC))
+                    .is_some_and(|exec| st.masks.contains_key(&exec))
+                || !inst
+                    .write(Reg::S(EXEC + 1))
+                    .is_some_and(|exec| st.highs.contains_key(&exec))
+            {
+                continue;
+            }
+            let Some(scc) = inst.write(Reg::Scc) else {
+                continue;
+            };
+            for consumer in &block.insts[i + 1..] {
+                // An instruction may read SCC and then overwrite it.
+                if consumer.read(Reg::Scc) == Some(scc)
+                    && !matches!(consumer.fields, Fields::Sopp { .. })
+                {
+                    result.insert(scc);
+                    break;
+                }
+                if consumer.write(Reg::Scc).is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    result
+}
+
 /// Vertex or mesh outputs of 16-bit values (see [`Lower::half_outputs`]),
 /// by row: whether two per dword.
 fn half_outputs(io: &StageIo) -> HashMap<u8, bool> {
@@ -756,6 +794,7 @@ impl<'a> Lower<'a> {
         }) || insts().any(|i| i.name().starts_with("image_bvh"));
         let mut console_lanes = false;
         let (mut halves, mut halves_refused) = (false, None);
+        let mut saveexec_scc = Set::default();
         let mut alike_cache: Option<HashSet<Value>> = None;
         // First-lane reads each 32-lane host half of a console wave makes
         // by itself (`first_lane`): reads only active lanes see, and those
@@ -772,10 +811,13 @@ impl<'a> Lower<'a> {
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
+            if x.host_wave32 && p.wave64 && !x.st.literal && !x.st.limited {
+                saveexec_scc = numeric_saveexec_scc(p, x.st);
+            }
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
-            console_lanes = x.st.literal || insts().any(|i| {
+            console_lanes = x.st.literal || !saveexec_scc.is_empty() || insts().any(|i| {
                 let n = i.name();
                 n.starts_with("ds_swizzle")
                     || n.contains("permute")
@@ -977,6 +1019,7 @@ impl<'a> Lower<'a> {
             src0: None,
             console_lanes,
             halves,
+            saveexec_scc,
             halves_refused,
             step: if !halves {
                 Vec::new()
@@ -4314,6 +4357,19 @@ impl<'a> Lower<'a> {
         let lo = dst_code.and_then(|c| inst.write(Reg::S(c)));
         let exec_pair = inst.write(Reg::S(EXEC)).is_some()
             && (!self.x.st.literal || inst.write(Reg::S(EXEC + 1)).is_some());
+        if scc.is_some_and(|v| self.saveexec_scc.contains(&v))
+            && self.step.get(self.cur_ir) == Some(&true)
+        {
+            // The lane predicate used for branches does not provide a
+            // numeric SCC. Both halves must see the same nonzero test.
+            let lo = self.mask_dword(inst.write(Reg::S(EXEC)).ok_or(LANE_MASK)?)?;
+            let hi = self.mask_dword(inst.write(Reg::S(EXEC + 1)).ok_or(LANE_MASK)?)?;
+            let mask = self.s.m.bin(self.cur, Bin::Or, lo, hi);
+            let zero = self.s.m.i32(0);
+            let any = self.s.m.cmp(self.cur, pred::NE, mask, zero);
+            self.set(scc, Val::Bit(any));
+            return Ok(());
+        }
         if exec_pair || self.is_mask(lo) {
             return Err(LANE_MASK);
         }
