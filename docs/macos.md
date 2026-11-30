@@ -300,7 +300,9 @@ A separate 6.10 GiB heap and reserved buffer worked on the same M1 Max. Readback
 
 ## Host presentation size
 
-Set `VICTORY_PRESENT_MAX=1280x720` to cap the host presentation pass and DXGI swap chain at 720p. Smaller pictures keep their native size. The cap preserves the picture’s aspect ratio and applies after the game’s rendering and upscaling.
+The swap chain follows the window's client size as Wine reports it. The compositor preserves the game's aspect ratio with black bars as needed and filters the scene and UI at their own resolutions.
+
+Set `VICTORY_PRESENT_MAX=1280x720` to cap the host presentation pass and swap chain at 720p. A smaller window or game texture can reduce that canvas further. The cap applies after the game renders and upscales its image.
 
 ## Host textures on Macs with 8 or 16 GB
 

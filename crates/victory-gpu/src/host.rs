@@ -885,14 +885,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// Run in isolation with VICTORY_PRESENT_MAX=1280x720. Exercise the
-    /// real swap chain and its resize path without opening a visible window.
+    /// Exercise the real swap chain with no cap or VICTORY_PRESENT_MAX=1280x720.
     #[test]
-    #[ignore = "requires DXGI and an explicit 720p presentation cap"]
-    fn capped_presentation_resizes_a_hidden_swap_chain() {
+    #[ignore = "requires DXGI and exclusive access to the test presenter"]
+    fn presentation_resizes_a_hidden_swap_chain() {
         use super::*;
         let host = host().expect("a host GPU");
-        assert_eq!(crate::composite::output_size(1920, 1080), (1280, 720));
+        let capped = std::env::var("VICTORY_PRESENT_MAX").as_deref() == Ok("1280x720");
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
         // SAFETY: a hidden Win32 control owned by this test thread.
         let hwnd = unsafe {
@@ -905,10 +904,11 @@ pub(crate) mod tests {
         let picture = crate::composite::result_texture(&host.device, 1920, 1080, format).unwrap();
         let ui = crate::composite::result_texture(&host.device, 3840, 2160, format).unwrap();
         let small = crate::composite::result_texture(&host.device, 640, 360, format).unwrap();
-        for (frame, (client, source, overlay, expected)) in [
-            ((1280, 720), &picture, None, (1280, 720)),
-            ((1280, 720), &picture, Some((&ui, state)), (1280, 720)),
+        for (frame, (client, source, overlay, capped_size)) in [
+            ((1920, 1080), &picture, None, (1280, 720)),
+            ((1920, 1080), &picture, Some((&ui, state)), (1280, 720)),
             ((1280, 720), &small, None, (640, 360)),
+            ((800, 450), &picture, None, (800, 450)),
             ((1024, 768), &picture, None, (960, 720)),
             ((1280, 540), &picture, Some((&ui, state)), (1280, 540)),
         ].into_iter().enumerate() {
@@ -923,6 +923,7 @@ pub(crate) mod tests {
             let chain = &presentation.presenter.as_ref().unwrap().swap_chain;
             // SAFETY: a live swap chain after presenting and waiting for the copy.
             let desc = unsafe { chain.GetDesc1() }.unwrap();
+            let expected = if capped { capped_size } else { (client.0 as u32, client.1 as u32) };
             assert_eq!((desc.Width, desc.Height), expected);
             // SAFETY: plain query after executing the presentation command list.
             unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
@@ -8022,7 +8023,7 @@ struct Presenter {
     copy: HostList,
     hwnd: HWND,
     meter: Meter,
-    /// The overlay blend pass, once tried (#15).
+    /// The scaling and overlay pass, once tried.
     compositor: Option<std::result::Result<crate::composite::Compositor, ()>>,
     /// The texture the blend pass writes.
     blended: Option<ID3D12Resource>,
@@ -8479,15 +8480,15 @@ impl Host {
         let p = presenter.as_mut()?;
         let target = client_size(p.hwnd).unwrap_or(native);
         let size = crate::composite::output_size_for_target(native, target);
-        let use_pass = !test_pattern && (overlay.is_some() || (size != native && can_sample));
+        let use_pass = !test_pattern && can_sample && (overlay.is_some() || size != native);
         let (width, height) = if use_pass { size } else { native };
         let format = if use_pass { crate::composite::result_format(picture_format) } else { picture_format };
-        // The blend pass and the texture it writes, made on first use.
+        // The presentation pass and the texture it writes, made on first use.
         let mut blended = None;
         if use_pass {
             if p.compositor.is_none() {
                 p.compositor = Some(crate::composite::Compositor::new(&self.device).map_err(|e| {
-                    tracing::warn!(error = %e, "no overlay blending: the pass did not compile");
+                    tracing::warn!(error = %e, "the presentation compositor could not be created");
                 }));
             }
             if let Some(Ok(compositor)) = &p.compositor {

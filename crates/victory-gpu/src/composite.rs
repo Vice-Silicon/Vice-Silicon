@@ -1,27 +1,22 @@
-//! Draws a presented overlay plane over the picture plane (#15).
+//! Fits the picture and its optional overlay into the presentation canvas.
 //!
 //! The title can present a scene and a UI plane at different resolutions.
 //! VIctory blends the other plane over the selected picture when
-//! `VICTORY_PRESENT_COMPOSITE=1`. The overlay uses straight alpha and
-//! nearest-texel sampling in picture coordinates. `VICTORY_PRESENT_MAX`
-//! fits the final picture into the requested size, with or without an overlay.
+//! `VICTORY_PRESENT_COMPOSITE=1`. Each plane is filtered at its own resolution.
+//! `VICTORY_PRESENT_MAX` caps the presentation canvas.
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Result, s};
 
-/// Whether the pass runs: on unless `VICTORY_PRESENT_COMPOSITE=0`.
+/// Whether to blend the overlay: on unless `VICTORY_PRESENT_COMPOSITE=0`.
 pub(crate) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_PRESENT_COMPOSITE").map_or(true, |v| v != "0"))
 }
 
-/// Fit the final presentation texture inside a requested host size, keeping
-/// its aspect ratio. Guest render targets and upscaler inputs keep their sizes.
-fn fit_output(width: u32, height: u32, limit: (u32, u32)) -> (u32, u32) {
-    if width <= limit.0 && height <= limit.1 {
-        return (width, height);
-    }
+/// Fit the image inside the canvas while keeping its aspect ratio.
+fn fit_picture((width, height): (u32, u32), limit: (u32, u32)) -> (u32, u32) {
     let (w, h) = (u64::from(width), u64::from(height));
     let (mw, mh) = (u64::from(limit.0), u64::from(limit.1));
     if mw * h <= mh * w {
@@ -31,72 +26,97 @@ fn fit_output(width: u32, height: u32, limit: (u32, u32)) -> (u32, u32) {
     }
 }
 
-pub(crate) fn output_size(width: u32, height: u32) -> (u32, u32) {
+/// Use the client dimensions so DXGI can present the composed image 1:1.
+pub(crate) fn output_size_for_target(source: (u32, u32), target: (u32, u32)) -> (u32, u32) {
     static LIMIT: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
-    let limit = LIMIT.get_or_init(|| {
+    let cap = LIMIT.get_or_init(|| {
         let value = std::env::var("VICTORY_PRESENT_MAX").ok()?;
-        let size = value.trim().split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+        let size = value
+            .trim()
+            .split_once('x')
+            .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
             .filter(|&(w, h)| w > 0 && h > 0);
         if size.is_none() {
             tracing::warn!(%value, "invalid VICTORY_PRESENT_MAX (expected positive WIDTHxHEIGHT)");
         }
         size
     });
-    limit.map_or((width, height), |limit| fit_output(width, height, limit))
+    size_for_target(source, target, *cap)
 }
 
-/// Choose a back-buffer size that fits both the title's render size and the
-/// actual client area, while matching the client area's aspect ratio. The
-/// compositor places the title image inside this canvas with black bars when
-/// the monitor and title have different proportions.
-pub(crate) fn output_size_for_target(source: (u32, u32), target: (u32, u32)) -> (u32, u32) {
-    let source_output = output_size(source.0, source.1);
-    let source_ratio = u64::from(source.0) * u64::from(target.1);
-    let target_ratio = u64::from(target.0) * u64::from(source.1);
-    let difference = source_ratio.abs_diff(target_ratio);
-    // Border and DPI rounding can shift a window's client ratio slightly.
-    // Keep those ordinary 16:9 windows on the direct-copy path.
-    if difference.saturating_mul(100) <= source_ratio.max(target_ratio) {
-        return source_output;
-    }
-    let limit = (
-        source_output.0.min(target.0),
-        source_output.1.min(target.1),
-    );
-    fit_output(target.0, target.1, limit)
+fn size_for_target(
+    source: (u32, u32),
+    target: (u32, u32),
+    cap: Option<(u32, u32)>,
+) -> (u32, u32) {
+    const MAX: u32 = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+    let limit = cap.map_or((MAX, MAX), |cap| {
+        // With an explicit cap, a smaller source also bounds presentation.
+        fit_picture(source, (cap.0.min(source.0), cap.1.min(source.1)))
+    });
+    fit_picture(target, (limit.0.min(target.0), limit.1.min(target.1)))
 }
 
 const SOURCE: &str = r#"
-cbuffer C : register(b0) { uint width; uint height; uint overWidth; uint overHeight; uint outWidth; uint outHeight; };
+cbuffer C : register(b0) {
+    uint2 pictureSize;
+    uint2 overlaySize;
+    uint2 outputSize;
+    uint2 fitSize;
+};
 Texture2D<float4> picture : register(t0);
 Texture2D<float4> overlay : register(t1);
 RWTexture2D<float4> result : register(u0);
+
+float2 sample_position(float2 uv, uint2 size) {
+    float2 extent = float2(size);
+    return clamp(uv * extent - 0.5, 0.0, extent - 1.0);
+}
+
+float4 premultiply(float4 color) {
+    return float4(color.rgb * color.a, color.a);
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= outWidth || id.y >= outHeight) return;
-    uint fitWidth;
-    uint fitHeight;
-    if (outWidth * height <= outHeight * width) {
-        fitWidth = outWidth;
-        fitHeight = max(1, height * outWidth / width);
-    } else {
-        fitHeight = outHeight;
-        fitWidth = max(1, width * outHeight / height);
-    }
-    uint2 origin = (uint2(outWidth, outHeight) - uint2(fitWidth, fitHeight)) / 2;
-    if (id.x < origin.x || id.y < origin.y || id.x >= origin.x + fitWidth || id.y >= origin.y + fitHeight) {
+    if (any(id.xy >= outputSize)) return;
+    uint2 origin = (outputSize - fitSize) / 2;
+    if (any(id.xy < origin) || any(id.xy >= origin + fitSize)) {
         result[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         return;
     }
     uint2 local = id.xy - origin;
-    uint2 pixel = min((2 * local + 1) * uint2(width, height) / (2 * uint2(fitWidth, fitHeight)), uint2(width - 1, height - 1));
-    float4 p = picture.Load(int3(pixel, 0));
-    if (overWidth == 0) {
+    float2 uv = (float2(local) + 0.5) / float2(fitSize);
+    float4 p;
+    if (all(pictureSize == fitSize)) {
+        p = picture.Load(int3(local, 0));
+    } else {
+        float2 texel = sample_position(uv, pictureSize);
+        int2 lo = int2(texel);
+        int2 hi = min(lo + 1, int2(pictureSize) - 1);
+        float2 weight = frac(texel);
+        float4 top = lerp(picture.Load(int3(lo, 0)), picture.Load(int3(hi.x, lo.y, 0)), weight.x);
+        float4 bottom = lerp(picture.Load(int3(lo.x, hi.y, 0)), picture.Load(int3(hi, 0)), weight.x);
+        p = lerp(top, bottom, weight.y);
+    }
+    if (overlaySize.x == 0) {
         result[id.xy] = p;
         return;
     }
-    float4 o = overlay.Load(int3(pixel.x * overWidth / width, pixel.y * overHeight / height, 0));
-    result[id.xy] = float4(lerp(p.rgb, o.rgb, o.a), 1.0);
+    float4 o;
+    if (all(overlaySize == fitSize)) {
+        o = premultiply(overlay.Load(int3(local, 0)));
+    } else {
+        float2 texel = sample_position(uv, overlaySize);
+        int2 lo = int2(texel);
+        int2 hi = min(lo + 1, int2(overlaySize) - 1);
+        float2 weight = frac(texel);
+        // Premultiply before filtering so clear texels cannot bleed into UI edges.
+        float4 top = lerp(premultiply(overlay.Load(int3(lo, 0))), premultiply(overlay.Load(int3(hi.x, lo.y, 0))), weight.x);
+        float4 bottom = lerp(premultiply(overlay.Load(int3(lo.x, hi.y, 0))), premultiply(overlay.Load(int3(hi, 0))), weight.x);
+        o = lerp(top, bottom, weight.y);
+    }
+    result[id.xy] = float4(p.rgb * (1.0 - o.a) + o.rgb, 1.0);
 }
 "#;
 
@@ -118,7 +138,7 @@ impl Compositor {
             Param::Table(&ranges),
             Param::Constants {
                 register: 0,
-                count: 6,
+                count: 8,
             },
         ];
         let (root, pso) = crate::compute::pipeline(SOURCE, s!("composite"), 0, &params)?;
@@ -185,7 +205,10 @@ impl Compositor {
                 let d = texture.GetDesc();
                 (d.Width as u32, d.Height)
             });
-            let constants = [p.Width as u32, p.Height, ow, oh, out.Width as u32, out.Height];
+            let picture = (p.Width as u32, p.Height);
+            let output = (out.Width as u32, out.Height);
+            let fit = fit_picture(picture, output);
+            let constants = [picture.0, picture.1, ow, oh, output.0, output.1, fit.0, fit.1];
             list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
             list.SetComputeRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
@@ -373,24 +396,34 @@ mod tests {
 
     #[test]
     fn the_presentation_cap_preserves_aspect_and_never_enlarges() {
-        let cap = (1280, 720);
-        assert_eq!(fit_output(1920, 1080, cap), cap);
-        assert_eq!(fit_output(3840, 2160, cap), cap);
-        assert_eq!(fit_output(1024, 768, cap), (960, 720));
-        assert_eq!(fit_output(2560, 1080, cap), (1280, 540));
-        assert_eq!(fit_output(640, 360, cap), (640, 360));
-        assert_eq!(fit_output(1, 1440, cap), (1, 720));
+        let cap = Some((1280, 720));
+        let source = (1920, 1080);
+        assert_eq!(size_for_target(source, (3840, 2160), cap), (1280, 720));
+        assert_eq!(size_for_target(source, (1024, 768), cap), (960, 720));
+        assert_eq!(size_for_target(source, (2560, 1080), cap), (1280, 540));
+        assert_eq!(size_for_target(source, (640, 360), cap), (640, 360));
+        assert_eq!(size_for_target((640, 360), (1280, 720), cap), (640, 360));
+        assert_eq!(size_for_target(source, (1, 1440), cap), (1, 720));
     }
 
     #[test]
-    fn the_720p_output_samples_the_whole_picture_and_overlay() {
-        check_presented_pixels((1280, 720), (1280, 720));
+    fn uncapped_presentation_uses_the_client_size() {
+        let source = (1280, 720);
+        for client in [(3840, 2160), (1920, 1200), (640, 360), (1023, 575)] {
+            assert_eq!(size_for_target(source, client, None), client);
+        }
+    }
+
+    #[test]
+    fn scaling_filters_each_plane_at_its_own_resolution() {
+        check_presented_pixels((12, 6), (12, 6));
+        check_presented_pixels((32, 16), (32, 16));
     }
 
     #[test]
     fn different_client_aspects_center_the_picture_and_overlay_inside_black_bars() {
-        check_presented_pixels((960, 720), (960, 540));
-        check_presented_pixels((1280, 540), (960, 540));
+        check_presented_pixels((12, 10), (12, 6));
+        check_presented_pixels((20, 6), (12, 6));
     }
 
     fn check_presented_pixels((w, h): (u32, u32), (image_w, image_h): (u32, u32)) {
@@ -400,12 +433,14 @@ mod tests {
         let left = (w - image_w) / 2;
         let top = (h - image_h) / 2;
         let stride = (w * 4).next_multiple_of(256);
-        let picture_pixel = |x: u32, y: u32| [x as u8, y as u8, 37, 77];
-        let overlay_pixel = |x: u32, y: u32| [21, x as u8, y as u8, if (x + y).is_multiple_of(3) { 255 } else { 0 }];
+        let picture_pixel = |x: u32, y: u32| [16 * x as u8, 32 * y as u8, 37, 77];
+        let overlay_pixel = |x: u32, y: u32| [21, 8 * x as u8, 16 * y as u8, 255];
         let upload = host.new_list().unwrap();
         let mut keep = Vec::new();
-        let picture = texture(1920, 1080, &(0..1920 * 1080).map(|n| picture_pixel(n % 1920, n / 1920)).collect::<Vec<_>>(), &upload.list, &mut keep);
-        let overlay = texture(3840, 2160, &(0..3840 * 2160).map(|n| overlay_pixel(n % 3840, n / 3840)).collect::<Vec<_>>(), &upload.list, &mut keep);
+        let picture_texels: Vec<_> = (0..128).map(|n| picture_pixel(n % 16, n / 16)).collect();
+        let overlay_texels: Vec<_> = (0..512).map(|n| overlay_pixel(n % 32, n / 32)).collect();
+        let picture = texture(16, 8, &picture_texels, &upload.list, &mut keep);
+        let overlay = texture(32, 16, &overlay_texels, &upload.list, &mut keep);
         upload.close();
         host.execute(&[&upload]);
         for blend in [false, true] {
@@ -452,18 +487,23 @@ mod tests {
                 for x in 0..w {
                     let mut expected = [0, 0, 0, 255];
                     if (left..left + image_w).contains(&x) && (top..top + image_h).contains(&y) {
-                        let sx = (2 * (x - left) + 1) * 1920 / (2 * image_w);
-                        let sy = (2 * (y - top) + 1) * 1080 / (2 * image_h);
-                        expected = picture_pixel(sx, sy);
-                        if blend {
-                            let overlay = overlay_pixel(sx * 2, sy * 2);
-                            if overlay[3] == 255 { expected = overlay; }
-                            expected[3] = 255;
-                        }
+                        let u = (f64::from(x - left) + 0.5) / f64::from(image_w);
+                        let v = (f64::from(y - top) + 0.5) / f64::from(image_h);
+                        // Bilinear sampling of a linear gradient is the
+                        // gradient evaluated at the clamped sample position.
+                        let sample = |t: f64, size: f64, step: f64| {
+                            ((t * size - 0.5).clamp(0.0, size - 1.0) * step).round() as u8
+                        };
+                        expected = if blend {
+                            [21, sample(u, 32.0, 8.0), sample(v, 16.0, 16.0), 255]
+                        } else {
+                            [sample(u, 16.0, 16.0), sample(v, 8.0, 32.0), 37, 77]
+                        };
                     }
                     // SAFETY: x and y are inside the mapped output footprint.
                     let actual = unsafe { *data.cast::<[u8; 4]>().add((y * stride / 4 + x) as usize) };
-                    assert_eq!(actual, expected, "pixel {x},{y}, overlay {blend}");
+                    assert!(actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
+                        "pixel {x},{y}, overlay {blend}: {actual:?} vs {expected:?}");
                 }
             }
             // SAFETY: this test owns the finished readback.
@@ -473,8 +513,7 @@ mod tests {
     }
 
     /// A 4x4 red picture under a 2x2 overlay whose top-left texel is opaque
-    /// green, top-right half-transparent blue and the rest clear: each
-    /// overlay texel covers a 2x2 block of the picture.
+    /// green, top-right half-transparent blue and the rest clear.
     #[test]
     fn the_overlay_is_blended_over_the_picture() {
         let Some(host) = crate::host::host() else {
@@ -486,7 +525,7 @@ mod tests {
         let list = &run.list;
         let mut keep = Vec::new();
         let picture = texture(4, 4, &[[255, 0, 0, 255]; 16], list, &mut keep);
-        let clear = [9, 9, 9, 0];
+        let clear = [255, 255, 255, 0];
         let overlay = texture(
             2,
             2,
@@ -525,20 +564,15 @@ mod tests {
         unsafe { back.Map(0, None, Some(&mut data)) }.unwrap();
         // SAFETY: inside the mapped buffer: 4 rows at a 256-byte pitch.
         let texel = |x: usize, y: usize| unsafe { *data.cast::<[u8; 4]>().add(y * 64 + x) };
-        for (x, y) in [(0, 0), (1, 1)] {
-            assert_eq!(
-                texel(x, y),
-                [0, 255, 0, 255],
-                "opaque overlay at ({x}, {y})"
-            );
-        }
+        assert_eq!(texel(0, 0), [0, 255, 0, 255]);
         let half = texel(3, 0);
         assert!(
             half[0].abs_diff(127) <= 1 && half[1] == 0 && half[2].abs_diff(128) <= 1,
             "half blue over red: {half:?}"
         );
-        for (x, y) in [(0, 2), (3, 3)] {
-            assert_eq!(texel(x, y), [255, 0, 0, 255], "clear overlay at ({x}, {y})");
-        }
+        assert_eq!(texel(3, 3), [255, 0, 0, 255]);
+        let mixed = texel(1, 1);
+        assert!(mixed.iter().zip([88, 143, 24, 255]).all(|(a, b)| a.abs_diff(b) <= 1),
+            "filter the alpha-weighted colors at the boundary with clear texels: {mixed:?}");
     }
 }
