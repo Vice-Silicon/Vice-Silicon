@@ -264,6 +264,12 @@ ordinary release builds and require an explicit `1`; no diagnostics build is nee
 | `crates/` | VIctory's runtime: loader, console runtime, GPU layer, shader recompiler and formats |
 | `docs/architecture.md` | How VIctory itself is put together |
 
+The code is almost all Rust: about 286,000 lines, 98% of the repository. GitHub also shows about 2% shell and 0.1% HLSL, and both are there on purpose.
+
+The shell scripts, about 4,500 lines, drive other programs rather than doing work of their own. `setup.sh` and the scripts in `tools/macos/` install Homebrew packages, open the Game Porting Toolkit image, build CrossOver Wine and its libraries with their own configure and make, and start Wine. Rust would only call the same commands. The largest share is the test fleet in `tools/fleet/` (about 2,400 lines), which runs on volunteers' Macs with nothing but the system shell, git and the GitHub CLI, so it works before Rust is installed. It could move into `cargo xtask` one day, and it has its own test suite (`tools/fleet/test.sh`) until then.
+
+The HLSL is code that runs on the GPU, which Rust cannot be compiled for here. VIctory turns the game's console shaders into DXIL from Rust, but a few small shaders of its own (the indirect argument clamp in `crates/victory-gpu/src/indirect-clamp.hlsl`, the plane compositing, the ambient light stand-in, and some test shaders) are written in HLSL and compiled at run time by the Direct3D shader compiler. Most of them are short strings inside the Rust files, and only three are files of their own.
+
 ## Acknowledgement
 
 This project is built on top of [VIctory](https://github.com/Marvisak/VIctory) by Marvisak. The loader, the console runtime, the GPU layer and the shader recompiler all come from VIctory, and its full history is kept in this repository. This project adds the macOS side: the Mac build, the Wine and D3DMetal setup, and the fixes that the Mac needed. VIctory is licensed under GPL-3.0, so this project is too.
