@@ -21,6 +21,8 @@
 
 use std::ffi::{c_char, c_void};
 
+pub mod render;
+
 /// A Metal object as `winemetal` names it (`obj_handle_t`; 0 is none).
 pub type Handle = u64;
 
@@ -38,10 +40,13 @@ pub struct ConstMemoryPointer {
     pub ptr: *const c_void,
 }
 
-/// `WMTResourceOptions`: CPU and GPU share the memory.
-pub const STORAGE_SHARED: u32 = 0;
+/// `WMTResourceOptions` (64-bit in the header, as Metal's
+/// `MTLResourceOptions`): CPU and GPU share the memory.
+pub const STORAGE_SHARED: u64 = 0;
+/// `WMTResourceOptions`: only the GPU reaches the memory.
+pub const STORAGE_PRIVATE: u64 = 32;
 /// `WMTResourceOptions`: hazards not tracked by Metal (we place barriers).
-pub const HAZARD_UNTRACKED: u32 = 256;
+pub const HAZARD_UNTRACKED: u64 = 256;
 
 /// `WMTBufferInfo`: with `memory.ptr` set, the buffer is made over that
 /// memory without a copy (`newBufferWithBytesNoCopy`); its GPU address comes
@@ -50,7 +55,7 @@ pub const HAZARD_UNTRACKED: u32 = 256;
 #[derive(Debug)]
 pub struct BufferInfo {
     pub length: u64,
-    pub options: u32,
+    pub options: u64,
     pub memory: MemoryPointer,
     pub gpu_address: u64,
 }
@@ -81,9 +86,174 @@ pub struct ComputePipelineInfo {
 /// `WMTComputeCommandType` values used here.
 pub mod compute {
     pub const DISPATCH: u16 = 1;
+    pub const DISPATCH_INDIRECT: u16 = 2;
     pub const SET_PSO: u16 = 3;
     pub const SET_BUFFER: u16 = 4;
+    pub const USE_RESOURCE: u16 = 6;
+    pub const WAIT_FOR_FENCE: u16 = 10;
+    pub const UPDATE_FENCE: u16 = 11;
     pub const MEMORY_BARRIER: u16 = 12;
+}
+
+/// `WMTBlitCommandType` values used here.
+pub mod blit {
+    pub const COPY_BUFFER_TO_BUFFER: u16 = 1;
+    pub const COPY_BUFFER_TO_TEXTURE: u16 = 2;
+    pub const COPY_TEXTURE_TO_BUFFER: u16 = 3;
+    pub const COPY_TEXTURE_TO_TEXTURE: u16 = 4;
+    pub const WAIT_FOR_FENCE: u16 = 6;
+    pub const UPDATE_FENCE: u16 = 7;
+    pub const FILL_BUFFER: u16 = 8;
+}
+
+/// `WMTBarrierScope`.
+pub mod scope {
+    pub const BUFFERS: u8 = 1;
+    pub const TEXTURES: u8 = 2;
+    pub const RENDER_TARGETS: u8 = 4;
+}
+
+/// `WMTCommandBufferProperty`: GPU times in nanoseconds of the host clock
+/// (`GPUStartTime` and `GPUEndTime`, which Metal gives in seconds), and
+/// when the CPU began and finished scheduling the command buffer
+/// (`kernelStartTime`, `kernelEndTime`), on the same clock.
+pub mod property {
+    pub const KERNEL_START_TIME: u32 = 0;
+    pub const KERNEL_END_TIME: u32 = 1;
+    pub const GPU_START_TIME: u32 = 2;
+    pub const GPU_END_TIME: u32 = 3;
+}
+
+/// `WMTOrigin`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Origin {
+    pub x: u64,
+    pub y: u64,
+    pub z: u64,
+}
+
+/// `wmtcmd_blit_copy_from_buffer_to_texture`.
+#[repr(C)]
+#[derive(Debug)]
+pub struct CmdCopyBufferToTexture {
+    pub base: CmdBase,
+    pub src: Handle,
+    pub src_offset: u64,
+    pub bytes_per_row: u32,
+    pub bytes_per_image: u32,
+    pub size: Size,
+    pub dst: Handle,
+    pub slice: u32,
+    pub level: u32,
+    pub origin: Origin,
+}
+
+/// `wmtcmd_blit_copy_from_texture_to_buffer`.
+#[repr(C)]
+#[derive(Debug)]
+pub struct CmdCopyTextureToBuffer {
+    pub base: CmdBase,
+    pub src: Handle,
+    pub slice: u32,
+    pub level: u32,
+    pub origin: Origin,
+    pub size: Size,
+    pub dst: Handle,
+    pub offset: u64,
+    pub bytes_per_row: u32,
+    pub bytes_per_image: u32,
+}
+
+/// `wmtcmd_blit_copy_from_texture_to_texture`.
+#[repr(C)]
+#[derive(Debug)]
+pub struct CmdCopyTextureToTexture {
+    pub base: CmdBase,
+    pub src: Handle,
+    pub src_slice: u32,
+    pub src_level: u32,
+    pub src_origin: Origin,
+    pub src_size: Size,
+    pub dst: Handle,
+    pub dst_slice: u32,
+    pub dst_level: u32,
+    pub dst_origin: Origin,
+}
+
+/// `WMTTextureInfo`: `bits` packs the texture type (bits 0-7), mip level
+/// count (8-15), sample count (16-23) and usage (24-31), as the header's
+/// bit-fields do.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TextureInfo {
+    pub pixel_format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub array_length: u32,
+    pub bits: u32,
+    pub options: u64,
+    pub reserved: u32,
+    pub mach_port: u32,
+    pub gpu_resource_id: u64,
+}
+
+impl TextureInfo {
+    pub fn bits(kind: u32, mips: u32, samples: u32, usage: u32) -> u32 {
+        (kind & 0xff) | (mips & 0xff) << 8 | (samples & 0xff) << 16 | (usage & 0xff) << 24
+    }
+}
+
+/// `WMTTextureType`.
+pub mod texture_type {
+    pub const D1: u32 = 0;
+    pub const D1_ARRAY: u32 = 1;
+    pub const D2: u32 = 2;
+    pub const D2_ARRAY: u32 = 3;
+    pub const D2_MS: u32 = 4;
+    pub const CUBE: u32 = 5;
+    pub const CUBE_ARRAY: u32 = 6;
+    pub const D3: u32 = 7;
+    pub const D2_MS_ARRAY: u32 = 8;
+    pub const BUFFER: u32 = 9;
+}
+
+/// `WMTTextureUsage`.
+pub mod texture_usage {
+    pub const SHADER_READ: u32 = 1;
+    pub const SHADER_WRITE: u32 = 2;
+    pub const RENDER_TARGET: u32 = 4;
+    pub const PIXEL_FORMAT_VIEW: u32 = 16;
+    pub const SHADER_ATOMIC: u32 = 32;
+}
+
+/// `WMTTextureSwizzleChannels` (red, green, blue, alpha as they are).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Swizzle(pub [u8; 4]);
+
+pub const IDENTITY: Swizzle = Swizzle([2, 3, 4, 5]);
+
+/// `WMTSamplerInfo` (its enums are a byte each).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SamplerInfo {
+    pub min_filter: u8,
+    pub mag_filter: u8,
+    pub mip_filter: u8,
+    pub r_address_mode: u8,
+    pub s_address_mode: u8,
+    pub t_address_mode: u8,
+    pub border_color: u8,
+    pub compare_function: u8,
+    pub lod_min_clamp: f32,
+    pub lod_max_clamp: f32,
+    pub max_anisotropy: u32,
+    pub normalized_coords: bool,
+    pub lod_average: bool,
+    pub support_argument_buffers: bool,
+    pub gpu_resource_id: u64,
 }
 
 /// `wmtcmd_base`: every command starts so; `next` chains them.
@@ -114,12 +284,77 @@ pub struct CmdSetBuffer {
     pub index: u8,
 }
 
+/// `wmtcmd_compute_useresource`: a resource the encoder's work reaches
+/// through an argument buffer, with how (`USAGE_*`).
+#[repr(C)]
+#[derive(Debug)]
+pub struct CmdUseResource {
+    pub base: CmdBase,
+    pub resource: Handle,
+    pub usage: u32,
+}
+
+/// `WMTResourceUsage`.
+pub const USAGE_READ: u32 = 1;
+pub const USAGE_WRITE: u32 = 2;
+pub const USAGE_SAMPLE: u32 = 4;
+
+/// `wmtcmd_blit_copy_from_buffer_to_buffer`.
+#[repr(C)]
+#[derive(Debug)]
+pub struct CmdCopyBuffer {
+    pub base: CmdBase,
+    pub src: Handle,
+    pub src_offset: u64,
+    pub dst: Handle,
+    pub dst_offset: u64,
+    pub length: u64,
+}
+
 /// `wmtcmd_compute_dispatch` (threadgroups).
 #[repr(C)]
 #[derive(Debug)]
 pub struct CmdDispatch {
     pub base: CmdBase,
     pub size: Size,
+}
+
+/// `wmtcmd_compute_dispatch_indirect`: threadgroups read from a buffer
+/// (`MTLDispatchThreadgroupsIndirectArguments`, D3D12's dispatch arguments).
+#[repr(C)]
+#[derive(Debug)]
+pub struct CmdDispatchIndirect {
+    pub base: CmdBase,
+    pub buffer: Handle,
+    pub offset: u64,
+}
+
+/// `wmtcmd_compute_fence_op` and `wmtcmd_blit_fence_op`: waiting for or
+/// updating an `MTLFence` (the kind says which, and of which encoder).
+#[repr(C)]
+#[derive(Debug)]
+pub struct CmdFence {
+    pub base: CmdBase,
+    pub fence: Handle,
+}
+
+/// `wmtcmd_compute_memory_barrier` (`scope::*`).
+#[repr(C)]
+#[derive(Debug)]
+pub struct CmdMemoryBarrier {
+    pub base: CmdBase,
+    pub scope: u8,
+}
+
+/// `wmtcmd_blit_fillbuffer`: `length` bytes of `value` from `offset`.
+#[repr(C)]
+#[derive(Debug)]
+pub struct CmdFillBuffer {
+    pub base: CmdBase,
+    pub buffer: Handle,
+    pub offset: u64,
+    pub length: u64,
+    pub value: u8,
 }
 
 const _: () = {
@@ -129,6 +364,25 @@ const _: () = {
     assert!(size_of::<CmdSetPso>() == 48);
     assert!(size_of::<CmdSetBuffer>() == 40);
     assert!(size_of::<CmdDispatch>() == 40);
+    assert!(size_of::<CmdDispatchIndirect>() == 32);
+    assert!(size_of::<CmdFence>() == 24);
+    assert!(size_of::<CmdMemoryBarrier>() == 24);
+    assert!(size_of::<CmdFillBuffer>() == 48);
+    assert!(std::mem::offset_of!(CmdFillBuffer, value) == 40);
+    assert!(size_of::<CmdCopyBuffer>() == 56);
+    assert!(size_of::<CmdUseResource>() == 32);
+    assert!(size_of::<CmdCopyBufferToTexture>() == 104);
+    assert!(size_of::<CmdCopyTextureToBuffer>() == 104);
+    assert!(size_of::<CmdCopyTextureToTexture>() == 120);
+    assert!(size_of::<TextureInfo>() == 48);
+    // Offsets as mingw lays the header out (`options` is 64-bit: as a
+    // 32-bit field, its high half was padding left as it was on the stack).
+    assert!(std::mem::offset_of!(BufferInfo, options) == 8);
+    assert!(std::mem::offset_of!(BufferInfo, memory) == 16);
+    assert!(std::mem::offset_of!(TextureInfo, options) == 24);
+    assert!(std::mem::offset_of!(TextureInfo, mach_port) == 36);
+    assert!(std::mem::offset_of!(TextureInfo, gpu_resource_id) == 40);
+    assert!(size_of::<SamplerInfo>() == 32);
 };
 
 impl CmdBase {
@@ -174,10 +428,28 @@ pub struct Winemetal {
     pub MTLCommandQueue_commandBuffer: unsafe extern "C" fn(Handle) -> Handle,
     pub MTLCommandBuffer_computeCommandEncoder: unsafe extern "C" fn(Handle, bool) -> Handle,
     pub MTLComputeCommandEncoder_encodeCommands: unsafe extern "C" fn(Handle, *const CmdBase),
+    pub MTLCommandBuffer_blitCommandEncoder: unsafe extern "C" fn(Handle) -> Handle,
+    pub MTLBlitCommandEncoder_encodeCommands: unsafe extern "C" fn(Handle, *const CmdBase),
+    pub MTLDevice_newTexture: unsafe extern "C" fn(Handle, *mut TextureInfo) -> Handle,
+    pub MTLBuffer_newTexture: unsafe extern "C" fn(Handle, *mut TextureInfo, u64, u64) -> Handle,
+    pub MTLTexture_newTextureView:
+        unsafe extern "C" fn(Handle, u32, u32, u16, u16, u16, u16, Swizzle, *mut u64) -> Handle,
+    pub MTLDevice_newSamplerState: unsafe extern "C" fn(Handle, *mut SamplerInfo) -> Handle,
     pub MTLCommandEncoder_endEncoding: unsafe extern "C" fn(Handle),
     pub MTLCommandBuffer_commit: unsafe extern "C" fn(Handle),
     pub MTLCommandBuffer_waitUntilCompleted: unsafe extern "C" fn(Handle),
     pub MTLCommandBuffer_status: unsafe extern "C" fn(Handle) -> CommandBufferStatus,
+    pub MTLCommandBuffer_renderCommandEncoder:
+        unsafe extern "C" fn(Handle, *mut render::RenderPassInfo) -> Handle,
+    pub MTLRenderCommandEncoder_encodeCommands: unsafe extern "C" fn(Handle, *const CmdBase),
+    pub MTLDevice_newDepthStencilState:
+        unsafe extern "C" fn(Handle, *const render::DepthStencilInfo) -> Handle,
+    pub MTLCommandBuffer_error: unsafe extern "C" fn(Handle) -> Handle,
+    pub NSObject_description: unsafe extern "C" fn(Handle) -> Handle,
+    pub NSString_getCString: unsafe extern "C" fn(Handle, *mut c_char, u64, u64) -> u32,
+    pub MTLDevice_newFence: unsafe extern "C" fn(Handle) -> Handle,
+    /// `property::*` of a command buffer.
+    pub MTLCommandBuffer_property: unsafe extern "C" fn(Handle, u32) -> u64,
 }
 
 #[cfg(windows)]
@@ -228,10 +500,24 @@ impl Winemetal {
             MTLComputeCommandEncoder_encodeCommands: export!(
                 MTLComputeCommandEncoder_encodeCommands
             ),
+            MTLCommandBuffer_blitCommandEncoder: export!(MTLCommandBuffer_blitCommandEncoder),
+            MTLBlitCommandEncoder_encodeCommands: export!(MTLBlitCommandEncoder_encodeCommands),
+            MTLDevice_newTexture: export!(MTLDevice_newTexture),
+            MTLBuffer_newTexture: export!(MTLBuffer_newTexture),
+            MTLTexture_newTextureView: export!(MTLTexture_newTextureView),
+            MTLDevice_newSamplerState: export!(MTLDevice_newSamplerState),
             MTLCommandEncoder_endEncoding: export!(MTLCommandEncoder_endEncoding),
             MTLCommandBuffer_commit: export!(MTLCommandBuffer_commit),
             MTLCommandBuffer_waitUntilCompleted: export!(MTLCommandBuffer_waitUntilCompleted),
             MTLCommandBuffer_status: export!(MTLCommandBuffer_status),
+            MTLCommandBuffer_renderCommandEncoder: export!(MTLCommandBuffer_renderCommandEncoder),
+            MTLRenderCommandEncoder_encodeCommands: export!(MTLRenderCommandEncoder_encodeCommands),
+            MTLDevice_newDepthStencilState: export!(MTLDevice_newDepthStencilState),
+            MTLCommandBuffer_error: export!(MTLCommandBuffer_error),
+            NSObject_description: export!(NSObject_description),
+            NSString_getCString: export!(NSString_getCString),
+            MTLDevice_newFence: export!(MTLDevice_newFence),
+            MTLCommandBuffer_property: export!(MTLCommandBuffer_property),
         })
     }
 
@@ -251,6 +537,38 @@ impl Winemetal {
             (self.NSObject_release)(all);
             (device != 0).then_some(device)
         }
+    }
+
+    /// A new buffer of `len` bytes with resource `options`, its GPU address,
+    /// and its CPU address where the CPU reaches it (null for private ones).
+    ///
+    /// Shared buffers take whole 16 KiB pages: Metal puts small ones several
+    /// to a page, and when this process's code (translated by Rosetta) wrote
+    /// into one, making the next froze the thread in a loop of faults that
+    /// never came back (M3's test, 512- and 1,536-byte buffers, then 72
+    /// bytes). Their reported length stays the one asked for by the caller.
+    pub fn new_buffer(
+        &self,
+        device: Handle,
+        len: u64,
+        options: u64,
+    ) -> Option<(Handle, u64, *mut u8)> {
+        let len = if options & STORAGE_PRIVATE == 0 {
+            len.next_multiple_of(16 << 10)
+        } else {
+            len
+        };
+        let mut info = BufferInfo {
+            length: len,
+            options,
+            memory: MemoryPointer {
+                ptr: std::ptr::null_mut(),
+            },
+            gpu_address: 0,
+        };
+        // SAFETY: a winemetal call; `info` outlives it.
+        let buffer = unsafe { (self.MTLDevice_newBuffer)(device, &mut info) };
+        (buffer != 0).then_some((buffer, info.gpu_address, info.memory.ptr.cast()))
     }
 
     /// A buffer over `len` bytes of our memory at `ptr`, shared with the
@@ -273,6 +591,49 @@ impl Winemetal {
         // SAFETY: by the caller; `info` outlives the call.
         let buffer = unsafe { (self.MTLDevice_newBuffer)(device, &mut info) };
         (buffer != 0 && info.memory.ptr == ptr).then_some((buffer, info.gpu_address))
+    }
+
+    /// `function` of the metallib `bytes`, retained (the library goes; the
+    /// function keeps what it needs of it).
+    pub fn function(
+        &self,
+        device: Handle,
+        bytes: &[u8],
+        function: &std::ffi::CStr,
+    ) -> Result<Handle, &'static str> {
+        // SAFETY: winemetal calls; `bytes` and `function` outlive them.
+        unsafe {
+            let data = (self.DispatchData_alloc_init)(bytes.as_ptr() as u64, bytes.len() as u64);
+            let mut error = 0;
+            let library = (self.MTLDevice_newLibrary)(device, data, &mut error);
+            (self.NSObject_release)(data);
+            if library == 0 {
+                return Err("the metallib was refused");
+            }
+            let f = (self.MTLLibrary_newFunction)(library, function.as_ptr());
+            (self.NSObject_release)(library);
+            if f == 0 {
+                Err("no such function in the metallib")
+            } else {
+                Ok(f)
+            }
+        }
+    }
+
+    /// The Metal library of the metallib `bytes`, retained.
+    pub fn library(&self, device: Handle, bytes: &[u8]) -> Result<Handle, &'static str> {
+        // SAFETY: winemetal calls; `bytes` outlives them.
+        unsafe {
+            let data = (self.DispatchData_alloc_init)(bytes.as_ptr() as u64, bytes.len() as u64);
+            let mut error = 0;
+            let library = (self.MTLDevice_newLibrary)(device, data, &mut error);
+            (self.NSObject_release)(data);
+            if library == 0 {
+                Err("the metallib was refused")
+            } else {
+                Ok(library)
+            }
+        }
     }
 
     /// A compute pipeline for `function` of the metallib `bytes`.
@@ -373,5 +734,766 @@ impl Winemetal {
             (self.NSObject_release)(pool);
             status
         }
+    }
+}
+
+/// One compute dispatch's bindings for [`Winemetal::compute`].
+pub struct Compute<'a> {
+    pub pso: Handle,
+    /// Threads per group.
+    pub threads: [u64; 3],
+    /// Buffers bound by index (the converter's: 0 the resource heap, 1 the
+    /// sampler heap, 2 the top-level argument buffer).
+    pub buffers: &'a [(u8, Handle)],
+    /// Resources reached through argument buffers, with their `USAGE_*`.
+    pub used: &'a [(Handle, u32)],
+    pub groups: [u64; 3],
+}
+
+#[cfg(windows)]
+impl Winemetal {
+    /// Why the command buffer `cmdbuf` failed: its `NSError`'s description
+    /// (`Error Domain=MTLCommandBufferErrorDomain Code=3 "... (... PageFault)"`,
+    /// say), or `None` where it has none. Call it while the command buffer is
+    /// alive (before its autorelease pool goes).
+    pub fn command_buffer_error(&self, cmdbuf: Handle) -> Option<String> {
+        const UTF8: u64 = 4;
+        let mut text = vec![0u8; 2048];
+        // SAFETY: winemetal calls; the error and its description are
+        // autoreleased, so a pool of ours holds them until they are copied.
+        unsafe {
+            let pool = (self.NSAutoreleasePool_alloc_init)();
+            let error = (self.MTLCommandBuffer_error)(cmdbuf);
+            let description = if error == 0 {
+                0
+            } else {
+                (self.NSObject_description)(error)
+            };
+            if description != 0 {
+                (self.NSString_getCString)(
+                    description,
+                    text.as_mut_ptr().cast(),
+                    text.len() as u64,
+                    UTF8,
+                );
+            }
+            (self.NSObject_release)(pool);
+            if description == 0 {
+                return None;
+            }
+        }
+        let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+        Some(String::from_utf8_lossy(&text[..end]).into_owned())
+    }
+
+    /// Runs one compute dispatch on a command buffer of `queue` and waits
+    /// for it; its status at the end.
+    pub fn compute(&self, queue: Handle, c: &Compute) -> CommandBufferStatus {
+        self.compute_checked(queue, c).0
+    }
+
+    /// As [`Winemetal::compute`], with why the command buffer failed where
+    /// it did not complete ([`Winemetal::command_buffer_error`]).
+    pub fn compute_checked(
+        &self,
+        queue: Handle,
+        c: &Compute,
+    ) -> (CommandBufferStatus, Option<String>) {
+        self.compute_labeled(queue, c, None)
+    }
+
+    /// As [`Winemetal::compute_checked`]; with `debug`, on a command buffer
+    /// of victorymsc's that records encoder status ([`Msc::command_buffer`]),
+    /// whose command buffer and encoder are labelled with the text, and why
+    /// it failed told with its encoders' states ([`Msc::report`]).
+    pub fn compute_labeled(
+        &self,
+        queue: Handle,
+        c: &Compute,
+        debug: Option<(&Msc, &str)>,
+    ) -> (CommandBufferStatus, Option<String>) {
+        let size = |s: [u64; 3]| Size {
+            width: s[0],
+            height: s[1],
+            depth: s[2],
+        };
+        let mut set_pso = CmdSetPso {
+            base: CmdBase::new(compute::SET_PSO),
+            pso: c.pso,
+            threadgroup_size: size(c.threads),
+        };
+        let mut buffers: Vec<CmdSetBuffer> = c
+            .buffers
+            .iter()
+            .map(|&(index, buffer)| CmdSetBuffer {
+                base: CmdBase::new(compute::SET_BUFFER),
+                buffer,
+                offset: 0,
+                index,
+            })
+            .collect();
+        let mut used: Vec<CmdUseResource> = c
+            .used
+            .iter()
+            .map(|&(resource, usage)| CmdUseResource {
+                base: CmdBase::new(compute::USE_RESOURCE),
+                resource,
+                usage,
+            })
+            .collect();
+        let dispatch = CmdDispatch {
+            base: CmdBase::new(compute::DISPATCH),
+            size: size(c.groups),
+        };
+        // The chain, linked once nothing moves: pipeline, buffers, used
+        // resources, dispatch.
+        let mut chain: Vec<*mut CmdBase> = vec![&raw mut set_pso.base];
+        chain.extend(buffers.iter_mut().map(|b| &raw mut b.base));
+        chain.extend(used.iter_mut().map(|u| &raw mut u.base));
+        let last = (&raw const dispatch.base).cast::<std::ffi::c_void>();
+        for w in chain.windows(2) {
+            // SAFETY: pointers to the commands above, alive until the end.
+            unsafe { (*w[0]).next.ptr = w[1].cast_const().cast() };
+        }
+        // SAFETY: as above; the chain's last command before the dispatch.
+        unsafe { (**chain.last().expect("the pipeline at least")).next.ptr = last };
+        // SAFETY: winemetal calls on objects of ours; the chain lives on
+        // this stack until `encodeCommands` returns; the command buffer and
+        // encoder are held by this thread's autorelease pool until the end.
+        unsafe {
+            let pool = (self.NSAutoreleasePool_alloc_init)();
+            let cmdbuf = debug
+                .and_then(|(msc, _)| msc.command_buffer(queue))
+                .unwrap_or_else(|| (self.MTLCommandQueue_commandBuffer)(queue));
+            let encoder = (self.MTLCommandBuffer_computeCommandEncoder)(cmdbuf, false);
+            if let Some((msc, label)) = debug {
+                msc.label(cmdbuf, label);
+                msc.label(encoder, label);
+            }
+            (self.MTLComputeCommandEncoder_encodeCommands)(encoder, &set_pso.base);
+            (self.MTLCommandEncoder_endEncoding)(encoder);
+            (self.MTLCommandBuffer_commit)(cmdbuf);
+            (self.MTLCommandBuffer_waitUntilCompleted)(cmdbuf);
+            let status = (self.MTLCommandBuffer_status)(cmdbuf);
+            let why = if status == CommandBufferStatus::Completed {
+                None
+            } else {
+                debug
+                    .and_then(|(msc, _)| msc.report(cmdbuf))
+                    .or_else(|| self.command_buffer_error(cmdbuf))
+            };
+            (self.NSObject_release)(pool);
+            (status, why)
+        }
+    }
+}
+
+/// `IRDescriptorTableEntry` of Apple's Metal Shader Converter runtime: one
+/// slot of a descriptor heap or table in a Metal buffer.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DescriptorEntry {
+    pub gpu_va: u64,
+    pub texture_view_id: u64,
+    pub metadata: u64,
+}
+
+const _: () = assert!(size_of::<DescriptorEntry>() == 24);
+
+impl DescriptorEntry {
+    /// A buffer (`IRDescriptorTableSetBuffer`): its address, its size in
+    /// bytes in the metadata's low 32 bits.
+    pub fn buffer(gpu_va: u64, size: u64) -> Self {
+        DescriptorEntry {
+            gpu_va,
+            texture_view_id: 0,
+            metadata: size & 0xffff_ffff,
+        }
+    }
+
+    /// A texture (`IRDescriptorTableSetTexture`): its `gpuResourceID`, the
+    /// minimum LOD clamp's bits low and `metadata` high.
+    pub fn texture(resource_id: u64, min_lod_clamp: f32, metadata: u32) -> Self {
+        DescriptorEntry {
+            gpu_va: 0,
+            texture_view_id: resource_id,
+            metadata: u64::from(min_lod_clamp.to_bits()) | u64::from(metadata) << 32,
+        }
+    }
+
+    /// A sampler (`IRDescriptorTableSetSampler`): its `gpuResourceID`, the LOD
+    /// bias's bits.
+    pub fn sampler(resource_id: u64, lod_bias: f32) -> Self {
+        DescriptorEntry {
+            gpu_va: resource_id,
+            texture_view_id: 0,
+            metadata: u64::from(lod_bias.to_bits()),
+        }
+    }
+}
+
+/// The converter's buffer indices (`metal_irconverter_runtime.h`).
+pub mod bind {
+    pub const RESOURCE_HEAP: u8 = 0;
+    pub const SAMPLER_HEAP: u8 = 1;
+    pub const ARGUMENT_BUFFER: u8 = 2;
+}
+
+/// A shader converted for Metal by [`Msc::convert`].
+#[derive(Debug)]
+pub struct Converted {
+    /// The converter's `IRShaderStage`.
+    pub stage: u32,
+    pub metallib: Vec<u8>,
+    /// The reflection as JSON.
+    pub reflection: String,
+    /// A vertex shader's stage-in function as a Metal library, when it was
+    /// converted for a geometry shader ([`Msc::convert_ex`]); else empty.
+    pub stage_in: Vec<u8>,
+}
+
+impl Converted {
+    /// The top-level argument buffer's entries: (byte offset, size, type).
+    pub fn argument_buffer(&self) -> Vec<(u64, u64, String)> {
+        let Some(start) = self.reflection.find("\"TopLevelArgumentBuffer\":[") else {
+            return Vec::new();
+        };
+        let rest = &self.reflection[start..];
+        let end = rest.find(']').unwrap_or(rest.len());
+        rest[..end]
+            .split('{')
+            .skip(1)
+            .filter_map(|e| {
+                let num = |key: &str| -> Option<u64> {
+                    let at = e.find(&format!("\"{key}\":"))? + key.len() + 3;
+                    e[at..]
+                        .split(|c: char| !c.is_ascii_digit())
+                        .next()?
+                        .parse()
+                        .ok()
+                };
+                let kind = e
+                    .find("\"Type\":\"")
+                    .map(|at| e[at + 8..].split('"').next().unwrap_or("").to_string());
+                Some((num("EltOffset")?, num("Size")?, kind.unwrap_or_default()))
+            })
+            .collect()
+    }
+
+    /// The numbers of the array `key` (a mesh or amplification shader's
+    /// `num_threads`, say).
+    pub fn numbers(&self, key: &str) -> Option<Vec<u64>> {
+        let at = self.reflection.find(&format!("\"{key}\":["))? + key.len() + 4;
+        self.reflection[at..]
+            .split(']')
+            .next()?
+            .split(',')
+            .map(|n| n.trim().parse::<u64>().ok())
+            .collect()
+    }
+
+    /// The number `key` at the top of the reflection
+    /// (`max_payload_size_in_bytes`, say).
+    pub fn number(&self, key: &str) -> Option<i64> {
+        let at = self.reflection.find(&format!("\"{key}\":"))? + key.len() + 3;
+        let rest = self.reflection[at..].trim_start();
+        let end = rest
+            .find(|c: char| c != '-' && !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        rest[..end].parse().ok()
+    }
+
+    /// A vertex shader's inputs: each semantic as the converter names it
+    /// (lowercase name and index: `texcoord0`) and its attribute, counted
+    /// from `kIRStageInAttributeStartIndex`.
+    pub fn vertex_inputs(&self) -> Vec<(String, u32)> {
+        let Some(start) = self.reflection.find("\"vertex_inputs\":[") else {
+            return Vec::new();
+        };
+        let rest = &self.reflection[start..];
+        let end = rest.find(']').unwrap_or(rest.len());
+        rest[..end]
+            .split('{')
+            .skip(1)
+            .filter_map(|e| {
+                let at = e.find("\"index\":")? + 8;
+                let index = e[at..]
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()?
+                    .parse()
+                    .ok()?;
+                let at = e.find("\"name\":\"")? + 8;
+                let name = e[at..].split('"').next()?.to_string();
+                Some((name, index))
+            })
+            .collect()
+    }
+
+    /// Threads per group of a compute shader (`tg_size`).
+    pub fn threads(&self) -> Option<[u64; 3]> {
+        let at = self.reflection.find("\"tg_size\":[")? + 11;
+        let mut it = self.reflection[at..]
+            .split(']')
+            .next()?
+            .split(',')
+            .map(|n| n.trim().parse::<u64>());
+        Some([it.next()?.ok()?, it.next()?.ok()?, it.next()?.ok()?])
+    }
+}
+
+/// `victorymsc.dll` (`crates/victorymsc`): Apple's Metal Shader Converter
+/// on the Mac side of this Wine process.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Msc {
+    convert: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+    release: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+    pipeline: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+    residency: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+    /// `victory_msc_debug`, where this victorymsc has it.
+    debug: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+    /// Geometry conversions and heap sizes: `None` from an older victorymsc.
+    convert_ex: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+    release_ex: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+    size_and_align: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+}
+
+/// What a stage is converted for ([`Msc::convert_ex`]).
+#[derive(Clone, Copy, Debug)]
+pub enum Purpose<'a> {
+    /// A pixel shader that blends with its second output (`SRC1_*`).
+    DualSourcePixel,
+    /// The vertex shader before a geometry shader whose input primitives
+    /// are `topology` (`IRInputTopology`: points 1, lines 2, triangles 3),
+    /// reading vertex buffers laid out as `layout` says.
+    Vertex {
+        topology: u32,
+        layout: &'a [LayoutElement],
+    },
+    /// The geometry shader.
+    Geometry { topology: u32 },
+}
+
+/// A vertex input for the stage-in function of a vertex shader before a
+/// geometry shader (`crates/victorymsc-unix`'s `LayoutElement`): the
+/// semantic's NUL-terminated name and `IRInputElementDescriptor1`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct LayoutElement {
+    pub name: *const c_char,
+    pub semantic_index: u32,
+    /// `DXGI_FORMAT`.
+    pub format: u32,
+    pub slot: u32,
+    pub offset: u32,
+    /// 0 per vertex, 1 per instance.
+    pub class: u32,
+    pub step_rate: u32,
+}
+
+const _: () = assert!(size_of::<LayoutElement>() == 32);
+
+/// `crates/victorymsc-unix`'s `ConvertExParams`.
+#[repr(C)]
+struct ConvertExParams {
+    base: ConvertParams,
+    purpose: u32,
+    topology: u32,
+    layout: *const LayoutElement,
+    layout_count: u64,
+    stage_in: *mut u8,
+    stage_in_size: u64,
+}
+
+const _: () = assert!(size_of::<ConvertExParams>() == 360);
+
+/// What a resource takes in a Metal heap (`crates/victorymsc-unix`'s
+/// `SizeParams`): a buffer (`kind` 0) of `length` bytes, or a texture
+/// (`kind` 1) as `MTLTextureDescriptor` describes one; with
+/// `MTLResourceOptions`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SizeParams {
+    pub device: u64,
+    pub kind: u32,
+    pub texture_type: u32,
+    pub pixel_format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub array_length: u32,
+    pub mips: u32,
+    pub samples: u32,
+    pub usage: u32,
+    pub options: u64,
+    pub length: u64,
+    pub size: u64,
+    pub align: u64,
+    pub error: [u8; 256],
+}
+
+const _: () = assert!(size_of::<SizeParams>() == 336);
+
+impl Default for SizeParams {
+    fn default() -> Self {
+        SizeParams {
+            device: 0,
+            kind: 0,
+            texture_type: 0,
+            pixel_format: 0,
+            width: 1,
+            height: 1,
+            depth: 1,
+            array_length: 1,
+            mips: 1,
+            samples: 1,
+            usage: 0,
+            options: 0,
+            length: 0,
+            size: 0,
+            align: 0,
+            error: [0; 256],
+        }
+    }
+}
+
+/// A request to victorymsc's debugging call (`crates/victorymsc-unix`'s
+/// `DebugParams`, field for field).
+#[repr(C)]
+struct DebugParams {
+    op: u32,
+    reserved: u32,
+    object: u64,
+    text: *const c_char,
+    out: *mut u8,
+    out_len: u64,
+    result: u64,
+}
+
+const _: () = assert!(size_of::<DebugParams>() == 48);
+
+/// A batch of changes to a queue's residency set for `victorymsc`
+/// (`crates/victorymsc-unix`'s `ResidencyParams`, field for field).
+#[repr(C)]
+pub struct ResidencyParams {
+    pub device: u64,
+    pub queue: u64,
+    /// The set: 0 until the first batch makes it (and adds it to the queue).
+    pub set: u64,
+    pub add: *const u64,
+    pub adds: u64,
+    pub remove: *const u64,
+    pub removes: u64,
+    pub error: [u8; 256],
+}
+
+const _: () = assert!(size_of::<ResidencyParams>() == 312);
+
+/// The block `victorymsc` fills (`crates/victorymsc-unix`'s `ConvertParams`).
+#[repr(C)]
+struct ConvertParams {
+    dxil: *const u8,
+    dxil_size: u64,
+    entry: *const c_char,
+    root_signature: *const c_void,
+    stage: u32,
+    reserved: u32,
+    metallib: *mut u8,
+    metallib_size: u64,
+    reflection: *mut c_char,
+    error: [u8; 256],
+}
+
+const _: () = assert!(size_of::<ConvertParams>() == 320);
+
+#[cfg(windows)]
+impl Msc {
+    /// `victorymsc.dll`, or `None` where it is not installed
+    /// (`tools/macos/build-victorymsc.sh`).
+    pub fn get() -> Option<&'static Msc> {
+        static LOADED: std::sync::OnceLock<Option<Msc>> = std::sync::OnceLock::new();
+        LOADED
+            .get_or_init(|| {
+                use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+                // SAFETY: NUL-terminated names; the exports have the
+                // signature the fields declare (crates/victorymsc).
+                unsafe {
+                    let module = LoadLibraryA(c"victorymsc.dll".as_ptr().cast());
+                    if module.is_null() {
+                        return None;
+                    }
+                    let convert = GetProcAddress(module, c"victory_msc_convert".as_ptr().cast())?;
+                    let release = GetProcAddress(module, c"victory_msc_release".as_ptr().cast())?;
+                    let pipeline = GetProcAddress(module, c"victory_msc_pipeline".as_ptr().cast())?;
+                    let residency =
+                        GetProcAddress(module, c"victory_msc_residency".as_ptr().cast())?;
+                    let debug = GetProcAddress(module, c"victory_msc_debug".as_ptr().cast());
+                    type F = unsafe extern "system" fn(*mut std::ffi::c_void) -> i32;
+                    type G = unsafe extern "system" fn() -> isize;
+                    let optional = |name: &std::ffi::CStr| {
+                        GetProcAddress(module, name.as_ptr().cast())
+                            .map(|f| std::mem::transmute::<G, F>(f))
+                    };
+                    Some(Msc {
+                        convert: std::mem::transmute::<G, F>(convert),
+                        release: std::mem::transmute::<G, F>(release),
+                        pipeline: std::mem::transmute::<G, F>(pipeline),
+                        residency: std::mem::transmute::<G, F>(residency),
+                        debug: debug.map(|d| std::mem::transmute::<G, F>(d)),
+                        convert_ex: optional(c"victory_msc_convert_ex"),
+                        release_ex: optional(c"victory_msc_release_ex"),
+                        size_and_align: optional(c"victory_msc_size_and_align"),
+                    })
+                }
+            })
+            .as_ref()
+    }
+
+    /// The render pipeline `p` describes, owned by the caller, or why
+    /// Metal refused it.
+    ///
+    /// # Safety
+    /// `p`'s device and functions are live Metal objects.
+    pub unsafe fn render_pipeline(&self, p: &mut render::PipelineParams) -> Result<Handle, String> {
+        // SAFETY: by the caller; the block outlives the call.
+        if unsafe { (self.pipeline)((&raw mut *p).cast()) } != 0 {
+            let end = p
+                .error
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(p.error.len());
+            return Err(String::from_utf8_lossy(&p.error[..end]).into_owned());
+        }
+        Ok(p.pso)
+    }
+
+    fn debug_call(
+        &self,
+        op: u32,
+        object: Handle,
+        text: *const c_char,
+        out: &mut [u8],
+    ) -> Option<u64> {
+        let debug = self.debug?;
+        let mut p = DebugParams {
+            op,
+            reserved: 0,
+            object,
+            text,
+            out: out.as_mut_ptr(),
+            out_len: out.len() as u64,
+            result: 0,
+        };
+        // SAFETY: victorymsc's call with a block that outlives it; the
+        // caller's object is live.
+        (unsafe { debug((&raw mut p).cast()) } == 0).then_some(p.result)
+    }
+
+    /// A command buffer of `queue` that records each encoder's execution
+    /// status, autoreleased into this thread's pool (as winemetal's
+    /// `MTLCommandQueue_commandBuffer`), or `None` where victorymsc cannot.
+    pub fn command_buffer(&self, queue: Handle) -> Option<Handle> {
+        self.debug_call(0, queue, std::ptr::null(), &mut [])
+            .filter(|&c| c != 0)
+    }
+
+    /// Labels a command buffer or an encoder.
+    pub fn label(&self, object: Handle, text: &str) {
+        if let Ok(t) = std::ffi::CString::new(text) {
+            self.debug_call(1, object, t.as_ptr(), &mut []);
+        }
+    }
+
+    /// Opens a debug group on an encoder (closed by [`Msc::pop_group`]).
+    pub fn push_group(&self, encoder: Handle, text: &str) {
+        if let Ok(t) = std::ffi::CString::new(text) {
+            self.debug_call(2, encoder, t.as_ptr(), &mut []);
+        }
+    }
+
+    /// Closes the encoder's innermost debug group.
+    pub fn pop_group(&self, encoder: Handle) {
+        self.debug_call(3, encoder, std::ptr::null(), &mut []);
+    }
+
+    /// Why the command buffer `cmdbuf` failed, with each encoder's label,
+    /// state (completed, affected, pending, FAULTED) and the debug groups
+    /// open where it stopped, where it records them ([`Msc::command_buffer`]).
+    pub fn report(&self, cmdbuf: Handle) -> Option<String> {
+        let mut out = vec![0u8; 4096];
+        self.debug_call(4, cmdbuf, std::ptr::null(), &mut out)?;
+        let end = out.iter().position(|&b| b == 0).unwrap_or(out.len());
+        Some(String::from_utf8_lossy(&out[..end]).into_owned())
+    }
+
+    /// Adds `add` to and removes `remove` from the residency set of `queue`
+    /// in `set` (made, and added to the queue, while `*set` is 0), then
+    /// commits it.
+    ///
+    /// # Safety
+    /// The device, queue, set and allocations are live Metal objects.
+    pub unsafe fn residency(
+        &self,
+        device: Handle,
+        queue: Handle,
+        set: &mut Handle,
+        add: &[Handle],
+        remove: &[Handle],
+    ) -> Result<(), String> {
+        let mut p = ResidencyParams {
+            device,
+            queue,
+            set: *set,
+            add: add.as_ptr(),
+            adds: add.len() as u64,
+            remove: remove.as_ptr(),
+            removes: remove.len() as u64,
+            error: [0; 256],
+        };
+        // SAFETY: by the caller; the block and arrays outlive the call.
+        let failed = unsafe { (self.residency)((&raw mut p).cast()) } != 0;
+        *set = p.set;
+        if failed {
+            let end = p
+                .error
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(p.error.len());
+            return Err(String::from_utf8_lossy(&p.error[..end]).into_owned());
+        }
+        Ok(())
+    }
+
+    /// `dxil` (entry point `entry`) as a Metal library, laid out as the root
+    /// signature `root_signature` says (a `D3D12_VERSIONED_ROOT_SIGNATURE_DESC`,
+    /// or null for the converter's own layout).
+    ///
+    /// # Safety
+    /// A non-null `root_signature` and what it points to are valid for the call.
+    pub unsafe fn convert(
+        &self,
+        dxil: &[u8],
+        entry: &std::ffi::CStr,
+        root_signature: *const c_void,
+    ) -> Result<Converted, String> {
+        let mut p = ConvertParams {
+            dxil: dxil.as_ptr(),
+            dxil_size: dxil.len() as u64,
+            entry: entry.as_ptr(),
+            root_signature,
+            stage: 0,
+            reserved: 0,
+            metallib: std::ptr::null_mut(),
+            metallib_size: 0,
+            reflection: std::ptr::null_mut(),
+            error: [0; 256],
+        };
+        // SAFETY: the block and its inputs outlive the call; outputs are
+        // copied before they are released.
+        unsafe {
+            if (self.convert)((&raw mut p).cast()) != 0 {
+                let end = p
+                    .error
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(p.error.len());
+                return Err(String::from_utf8_lossy(&p.error[..end]).into_owned());
+            }
+            let out = Converted {
+                stage: p.stage,
+                metallib: std::slice::from_raw_parts(p.metallib, p.metallib_size as usize).to_vec(),
+                reflection: std::ffi::CStr::from_ptr(p.reflection)
+                    .to_string_lossy()
+                    .into_owned(),
+                stage_in: Vec::new(),
+            };
+            (self.release)((&raw mut p).cast());
+            Ok(out)
+        }
+    }
+
+    /// Whether this victorymsc converts stages for what their pipelines
+    /// need ([`Msc::convert_ex`]: geometry shaders, dual-source blending).
+    pub fn converts_ex(&self) -> bool {
+        self.convert_ex.is_some() && self.release_ex.is_some()
+    }
+
+    /// As [`Msc::convert`], for what the stage's pipeline needs: with a
+    /// geometry shader, which runs as Metal's object and mesh stages, a
+    /// vertex shader comes with its stage-in function
+    /// ([`Converted::stage_in`]).
+    ///
+    /// # Safety
+    /// As [`Msc::convert`]; `layout`'s names are NUL-terminated strings
+    /// valid for the call.
+    pub unsafe fn convert_ex(
+        &self,
+        dxil: &[u8],
+        entry: &std::ffi::CStr,
+        root_signature: *const c_void,
+        purpose: Purpose,
+    ) -> Result<Converted, String> {
+        let (Some(convert), Some(release)) = (self.convert_ex, self.release_ex) else {
+            return Err("this victorymsc converts stages of its own only".into());
+        };
+        let (kind, topology, layout) = match purpose {
+            Purpose::Vertex { topology, layout } => (1, topology, layout),
+            Purpose::Geometry { topology } => (2, topology, &[][..]),
+            Purpose::DualSourcePixel => (3, 0, &[][..]),
+        };
+        let mut p = ConvertExParams {
+            base: ConvertParams {
+                dxil: dxil.as_ptr(),
+                dxil_size: dxil.len() as u64,
+                entry: entry.as_ptr(),
+                root_signature,
+                stage: 0,
+                reserved: 0,
+                metallib: std::ptr::null_mut(),
+                metallib_size: 0,
+                reflection: std::ptr::null_mut(),
+                error: [0; 256],
+            },
+            purpose: kind,
+            topology,
+            layout: layout.as_ptr(),
+            layout_count: layout.len() as u64,
+            stage_in: std::ptr::null_mut(),
+            stage_in_size: 0,
+        };
+        // SAFETY: the block and its inputs outlive the call; outputs are
+        // copied before they are released.
+        unsafe {
+            if convert((&raw mut p).cast()) != 0 {
+                let e = &p.base.error;
+                let end = e.iter().position(|&b| b == 0).unwrap_or(e.len());
+                return Err(String::from_utf8_lossy(&e[..end]).into_owned());
+            }
+            let b = &p.base;
+            let out = Converted {
+                stage: b.stage,
+                metallib: std::slice::from_raw_parts(b.metallib, b.metallib_size as usize).to_vec(),
+                reflection: std::ffi::CStr::from_ptr(b.reflection)
+                    .to_string_lossy()
+                    .into_owned(),
+                stage_in: if p.stage_in.is_null() {
+                    Vec::new()
+                } else {
+                    std::slice::from_raw_parts(p.stage_in, p.stage_in_size as usize).to_vec()
+                },
+            };
+            release((&raw mut p).cast());
+            Ok(out)
+        }
+    }
+
+    /// The size and alignment Metal gives the resource `p` describes in a
+    /// heap, or `None` (an older victorymsc, or Metal's refusal).
+    ///
+    /// # Safety
+    /// `p.device` is a live Metal device.
+    pub unsafe fn size_and_align(&self, p: &mut SizeParams) -> Option<(u64, u64)> {
+        let f = self.size_and_align?;
+        // SAFETY: by the caller; the block outlives the call.
+        (unsafe { f((&raw mut *p).cast()) } == 0).then_some((p.size, p.align))
     }
 }
