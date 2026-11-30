@@ -19,6 +19,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -439,20 +440,36 @@ fn pooled(required: usize, preferred: usize) -> Option<Vec<u8>> {
 /// Returns a snapshot buffer to the pool, which keeps the largest up to
 /// [`POOL_BYTES`] in all: a world submission snapshots several copies, and
 /// fresh buffers cost a page fault per 4 KiB touched (millions per frame).
-/// What no snapshot used for a while goes at the present ([`trim_pool`]).
+/// What no snapshot used for a while goes at the present ([`trim_pools`]).
 fn give_back(v: Vec<u8>) {
     let now = std::time::Instant::now();
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.give(v, now, POOL_BYTES);
 }
 
-/// At each present: frees the largest pooled buffer no snapshot took lately
-/// (the peak of a heavy frame, which `pooled` never picks again once lighter
-/// frames fit smaller ones), outside the pool's lock.
-pub(crate) fn trim_pool() {
-    let now = std::time::Instant::now();
+/// At each present, release at most one cold buffer from the snapshot
+/// pool and at most one from the exact-view arena.
+pub(crate) fn trim_pools() {
+    trim_pools_at(Instant::now());
+}
+
+fn trim_pools_at(now: Instant) {
     let freed = POOL.lock().unwrap_or_else(|e| e.into_inner()).trim(now);
     drop(freed);
+
+    // A recording thread may be making a D3D12 buffer under this lock.
+    // A later present can retry instead of waiting for it.
+    let mut arena = match ARENA.try_lock() {
+        Ok(arena) => arena,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    let freed = arena.take_cold_chunk(now);
+    drop(arena);
+    if let Some(chunk) = freed {
+        tracing::debug!(bytes = chunk.size, "released a cold exact-view arena buffer");
+        crate::host::release_later(Box::new(chunk.buffer));
+    }
 }
 
 /// Snapshot memory kept for reuse at most.
@@ -2871,9 +2888,11 @@ pub(crate) fn log_views(frames: f64) {
         .count();
     let (chunks, held) = {
         let a = arena();
-        // SAFETY: live buffers.
-        let size = |c: &(ID3D12Resource, usize, u64, BTreeMap<u64, u64>)| unsafe { c.0.GetDesc() }.Width;
-        let held: u64 = a.chunks.iter().map(|c| size(c) - c.3.values().sum::<u64>()).sum();
+        let held: u64 = a
+            .chunks
+            .values()
+            .map(|chunk| chunk.size - chunk.free.values().sum::<u64>())
+            .sum();
         (a.chunks.len(), held)
     };
     if asks > 0 {
@@ -2939,15 +2958,29 @@ struct Slice {
 /// of memory each (~5,000 live).
 #[derive(Default)]
 struct Arena {
-    /// Each buffer, its mapping and host address, and its free runs
-    /// (offset → bytes).
-    chunks: Vec<(ID3D12Resource, usize, u64, BTreeMap<u64, u64>)>,
+    /// Chunk IDs never move when another chunk gives up its buffer.
+    chunks: BTreeMap<usize, ArenaChunk>,
+    next_chunk: usize,
+}
+
+struct ArenaChunk {
+    buffer: ID3D12Resource,
+    data: usize,
+    gpu: u64,
+    size: u64,
+    /// Free runs, offset to length in bytes.
+    free: BTreeMap<u64, u64>,
+    /// Time of the last slice's return, for reclamation after a view spike.
+    empty_since: Option<Instant>,
 }
 
 /// Bytes of each arena buffer (a larger copy gets one of its size).
 const CHUNK: u64 = 16 << 20;
 
-static ARENA: Mutex<Arena> = Mutex::new(Arena { chunks: Vec::new() });
+static ARENA: Mutex<Arena> = Mutex::new(Arena {
+    chunks: BTreeMap::new(),
+    next_chunk: 0,
+});
 
 fn arena() -> std::sync::MutexGuard<'static, Arena> {
     ARENA.lock().unwrap_or_else(|e| e.into_inner())
@@ -2971,7 +3004,10 @@ impl Arena {
                 (start + len <= at + n).then_some((at, n, start))
             })
         };
-        let found = self.chunks.iter().enumerate().find_map(|(c, chunk)| fits(&chunk.3).map(|f| (c, f)));
+        let found = self
+            .chunks
+            .iter()
+            .find_map(|(&id, chunk)| fits(&chunk.free).map(|run| (id, run)));
         let (chunk, (at, n, start)) = match found {
             Some(found) => found,
             None => {
@@ -2980,27 +3016,50 @@ impl Arena {
                 crate::host::name(&buffer, || format!("title views {size:#x}"));
                 // SAFETY: a live buffer.
                 let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-                let free = BTreeMap::from([(0, size)]);
-                self.chunks.push((buffer, data as usize, gpu, free));
-                let c = self.chunks.len() - 1;
-                (c, fits(&self.chunks[c].3)?)
+                let id = self.next_chunk;
+                self.next_chunk += 1;
+                self.chunks.insert(
+                    id,
+                    ArenaChunk {
+                        buffer,
+                        data: data as usize,
+                        gpu,
+                        size,
+                        free: BTreeMap::from([(0, size)]),
+                        empty_since: None,
+                    },
+                );
+                (id, (0, size, 0))
             }
         };
-        let (buffer, data, gpu, free) = &mut self.chunks[chunk];
-        free.remove(&at);
+        let entry = self
+            .chunks
+            .get_mut(&chunk)
+            .expect("arena chunk selected above");
+        entry.empty_since = None;
+        entry.free.remove(&at);
         if start > at {
-            free.insert(at, start - at);
+            entry.free.insert(at, start - at);
         }
         if at + n > start + len {
-            free.insert(start + len, at + n - start - len);
+            entry.free.insert(start + len, at + n - start - len);
         }
         let slice = Slice { chunk, offset: start, len };
-        Some((buffer.clone(), (*data + start as usize) as *mut u8, *gpu + start, slice))
+        Some((
+            entry.buffer.clone(),
+            (entry.data + start as usize) as *mut u8,
+            entry.gpu + start,
+            slice,
+        ))
     }
 
     /// A run goes back, joined to its free neighbours.
     fn give_back(&mut self, slice: Slice) {
-        let Some((_, _, _, free)) = self.chunks.get_mut(slice.chunk) else { return };
+        let chunk = self
+            .chunks
+            .get_mut(&slice.chunk)
+            .expect("live slice keeps its chunk");
+        let free = &mut chunk.free;
         let (mut at, mut n) = (slice.offset, slice.len);
         if let Some((&before, &m)) = free.range(..at).next_back()
             && before + m == at
@@ -3012,6 +3071,25 @@ impl Arena {
             n += m;
         }
         free.insert(at, n);
+        if at == 0 && n == chunk.size {
+            chunk.empty_since = Some(Instant::now());
+        }
+    }
+
+    /// Remove an empty chunk only after the reuse window. Its slices came
+    /// back when their last Shadow owners (lists and descriptor slots, also
+    /// while retired) disappeared, so no GPU work can still use its buffer.
+    fn take_cold_chunk(&mut self, now: Instant) -> Option<ArenaChunk> {
+        let (&id, _) = self
+            .chunks
+            .iter()
+            .filter(|(_, chunk)| {
+                chunk.empty_since.is_some_and(|at| {
+                    now.saturating_duration_since(at) > crate::recent::WINDOW
+                })
+            })
+            .max_by_key(|(_, chunk)| chunk.size)?;
+        self.chunks.remove(&id)
     }
 }
 
@@ -3569,6 +3647,8 @@ pub(crate) fn near(va: u64) -> String {
     text
 }
 
+#[cfg(test)]
+mod arena_tests;
 #[cfg(test)]
 mod parallel_copy_tests;
 #[cfg(test)]
@@ -4159,7 +4239,7 @@ pub(crate) mod tests {
             arena.give_back(s);
         }
         assert_eq!(arena.chunks.len(), 1);
-        assert_eq!(arena.chunks[0].3.len(), 1, "one free run again");
+        assert_eq!(arena.chunks[&0].free.len(), 1, "one free run again");
         // Larger than a buffer: one of its own.
         let (_, _, _, d) = arena.take(CHUNK + 1, 4).unwrap();
         assert_eq!((arena.chunks.len(), d.chunk), (2, 1));

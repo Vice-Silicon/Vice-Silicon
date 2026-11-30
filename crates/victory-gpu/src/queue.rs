@@ -1667,7 +1667,7 @@ fn show(planes: u32, found: &[Vec<This>], drained: bool) {
     #[cfg(not(windows))]
     let _ = (planes, found, drained);
     #[cfg(windows)]
-    crate::shadow::trim_pool();
+    crate::shadow::trim_pools();
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
