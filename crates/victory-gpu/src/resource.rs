@@ -1682,6 +1682,20 @@ fn shared_texture(
             map.retain(|_, w| w.strong_count() > 0);
         }
         map.insert(k, std::sync::Arc::downgrade(&t));
+        // Whether each title texture of the memory is still its memory's
+        // (`current`) may change: what `texture_at` remembered of them
+        // goes (under `MEMORY`, so a lookup after it sees the new texture).
+        let at = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
+        for r in at
+            .get(&address)
+            .into_iter()
+            .flatten()
+            .map(|&r| resource(r as This))
+        {
+            if memory_key(address, &r.desc) == Some(k) {
+                r.host_changed();
+            }
+        }
     }
     Ok(t)
 }
@@ -3252,6 +3266,24 @@ pub(crate) fn placed_made(address: u64, desc: &[u32; 14]) -> bool {
     existing.is_some_and(|r| current(r as This) && made_copy(r as This).is_some())
 }
 
+#[cfg(windows)]
+type PlacedSeen = std::collections::HashMap<
+    (u64, [u32; 14]),
+    (usize, u64),
+    std::hash::BuildHasherDefault<crate::list_copies::PtrHasher>,
+>;
+
+#[cfg(windows)]
+thread_local! {
+    /// [`texture_at`]'s answers on this thread, with the resource's host
+    /// texture generation read before it was found current. Resources in
+    /// [`PLACED_TEXTURES`] are never freed.
+    static PLACED_SEEN: std::cell::RefCell<PlacedSeen> = std::cell::RefCell::default();
+}
+
+#[cfg(windows)]
+const PLACED_SEEN_MAX: usize = 16384;
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
@@ -3265,6 +3297,21 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if d.dimension == BUFFER {
         return None;
     }
+    // What this thread found here before, if the resource's host texture
+    // generation is the one read then: its host texture and its memory's
+    // stayed (`shared_texture` moves the generation of every resource of a
+    // memory whose host texture it replaces), so the lookup below would
+    // find it again, without the two global locks it takes.
+    let seen = crate::list_copies::on() && !placed_twin_enabled();
+    if seen
+        && let Some(r) = PLACED_SEEN.with_borrow(|m| {
+            m.get(&(address, *desc))
+                .filter(|&&(r, generation)| host_gen(r as This) == generation)
+                .map(|&(r, _)| r)
+        })
+    {
+        return Some(r as This);
+    }
     if let Some(twin) = written_twin(address, &d) {
         let raw = twin.get();
         log_placed_twin(address, &d, &resource(raw).desc);
@@ -3275,10 +3322,20 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // more uses) is made again, sharing the new one.
     // shortcut: the old one is kept (view heap slots made from it view its
     // host texture until the title rewrites them).
-    if let Some(&r) = map.get(&(address, *desc))
-        && current(r as This)
-    {
-        return Some(r as This);
+    if let Some(&r) = map.get(&(address, *desc)) {
+        // Read before `current` asks: a change after it moves it on.
+        let generation = host_gen(r as This);
+        if current(r as This) {
+            if seen {
+                PLACED_SEEN.with_borrow_mut(|m| {
+                    if m.len() >= PLACED_SEEN_MAX {
+                        m.clear();
+                    }
+                    m.insert((address, *desc), (r, generation));
+                });
+            }
+            return Some(r as This);
+        }
     }
     let mut out = std::ptr::null();
     let made = create_at_address(

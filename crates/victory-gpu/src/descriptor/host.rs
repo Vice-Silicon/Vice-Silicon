@@ -636,6 +636,11 @@ pub(crate) struct HostHeap {
     /// the title views through a fraction of the slots, and a dense table
     /// of them all was 37.7 MB, written when the heap was made.
     kept: Mutex<Holds>,
+    /// The host resource each slot of [`HostHeap::kept`] holds (raw
+    /// pointer, 0 for none), written with it under its lock: a draw asks
+    /// it for every texture slot it reads ([`HostHeap::needs_remake`]),
+    /// from every title thread, and needs no lock for that.
+    kept_raw: RawHolds,
     /// Unordered views of textures left null by [`HostHeap::evict`]
     /// (`VICTORY_EVICT_HEAP_UAV`), made again by
     /// [`HostHeap::remake_unordered`] once shaders write through heaps.
@@ -856,6 +861,7 @@ impl HostHeap {
             ready: (0..count).map(|_| AtomicU64::new(0)).collect(),
             staging: std::sync::OnceLock::new(),
             kept: Mutex::new(Holds::new((count + extra) as usize, evict_index())),
+            kept_raw: RawHolds::new((count + extra) as usize),
             nulled_unordered: Mutex::new(Vec::new()),
             next: Mutex::new((0, vec![0; (extra as usize).div_ceil(64)])),
             pairs: Mutex::new((count + extra, Vec::new())),
@@ -1328,6 +1334,7 @@ impl HostHeap {
             let old = std::mem::replace(slot, resource);
             let new = slot.as_ref().map(|(r, _)| windows::core::Interface::as_raw(r) as usize);
             kept.moved(index, old.as_ref().map(|(r, _)| windows::core::Interface::as_raw(r) as usize), new);
+            self.kept_raw.set(index as usize, new.unwrap_or(0));
             #[cfg(feature = "diagnostics")]
             let slot = kept.slot(index as usize, false).expect("the slot just written");
             self.note_widened(old_widened.as_ref(), false);
@@ -1404,6 +1411,7 @@ impl HostHeap {
                 let old = std::mem::replace(slot, resource);
                 let new = slot.as_ref().map(|(r, _)| windows::core::Interface::as_raw(r) as usize);
                 kept.moved(index, old.as_ref().map(|(r, _)| windows::core::Interface::as_raw(r) as usize), new);
+                self.kept_raw.set(index as usize, new.unwrap_or(0));
                 #[cfg(feature = "diagnostics")]
                 if let Some((old, _)) = &old
                     && !self.sampler
@@ -2525,12 +2533,16 @@ impl HostHeap {
         if self.ready[index as usize].load(Ordering::Acquire) == 0 {
             return true;
         }
-        let held = self
-            .kept
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(index as usize)
-            .map(|(res, _)| windows::core::Interface::as_raw(res));
+        let held = if crate::list_copies::on() {
+            Some(self.kept_raw.get(index as usize) as *mut std::ffi::c_void)
+                .filter(|p| !p.is_null())
+        } else {
+            self.kept
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(index as usize)
+                .map(|(res, _)| windows::core::Interface::as_raw(res))
+        };
         let Some(held) = held else {
             return true;
         };
@@ -3533,6 +3545,46 @@ thread_local! {
 struct Holds {
     slots: Paged<Held>,
     by: Option<SlotIndex>,
+}
+
+/// Slots to a page of [`RawHolds`].
+const RAW_PAGE: usize = 256;
+
+/// [`HostHeap::kept_raw`]: a word per slot, read without a lock; pages
+/// made when a slot of theirs first holds something.
+struct RawHolds(Box<[std::sync::OnceLock<Box<[std::sync::atomic::AtomicUsize]>>]>);
+
+impl RawHolds {
+    fn new(len: usize) -> Self {
+        Self(
+            (0..len.div_ceil(RAW_PAGE))
+                .map(|_| std::sync::OnceLock::new())
+                .collect(),
+        )
+    }
+
+    /// Under [`HostHeap::kept`]'s lock.
+    fn set(&self, index: usize, raw: usize) {
+        let Some(page) = self.0.get(index / RAW_PAGE) else {
+            return;
+        };
+        if raw == 0 && page.get().is_none() {
+            return;
+        }
+        let words = page.get_or_init(|| {
+            (0..RAW_PAGE)
+                .map(|_| std::sync::atomic::AtomicUsize::new(0))
+                .collect()
+        });
+        words[index % RAW_PAGE].store(raw, Ordering::Release);
+    }
+
+    fn get(&self, index: usize) -> usize {
+        self.0
+            .get(index / RAW_PAGE)
+            .and_then(std::sync::OnceLock::get)
+            .map_or(0, |words| words[index % RAW_PAGE].load(Ordering::Acquire))
+    }
 }
 
 impl Holds {
