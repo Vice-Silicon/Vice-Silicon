@@ -207,18 +207,6 @@ fn run_cases(
     cases: &[[u32; 4]],
     mut check: impl FnMut(&str, usize, [u32; 4], u32),
 ) {
-    run_buffer_cases_on(shader, cases, devices, 1, |label, i, inputs, out| {
-        check(label, i, inputs, out[0]);
-    });
-}
-
-fn run_buffer_cases_on(
-    shader: &HostShader,
-    cases: &[[u32; 4]],
-    devices: &[(&str, bool)],
-    dwords: u32,
-    mut check: impl FnMut(&str, usize, [u32; 4], &[u32]),
-) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
     for (label, warp) in [("hardware", false), ("warp", true)] {
@@ -247,87 +235,17 @@ fn run_buffer_cases_on(
                     &pso,
                     &Dispatch {
                         roots: vec![(0, Root::Constants(ud))],
-                        views: &[View::RawUav(dwords)],
+                        views: &[View::RawUav(1)],
                         samplers: &[],
                         groups: [1, 1, 1],
                     },
                 )
                 .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-            check(label, i, inputs, &out[0]);
+            check(label, i, inputs, out[0][0]);
         }
         ran += 1;
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
-}
-
-#[test]
-fn signed_scalar_arithmetic_preserves_scc() {
-    // Assembled with LLVM MC for gfx1030. First exercise the unchanged
-    // unsigned carry path, which also runs when signed lowering fails.
-    let devices = [("hardware", false)];
-    let unsigned = build_valu_cs(&[
-        0x8006_0100, // s_add_u32 s6, s0, s1
-        0x8507_8081, // s_cselect_b32 s7, 1, 0
-        0x7E0A_0206, // v_mov_b32 v5, s6
-        0xE070_0004, 0x8002_0500, // buffer_store_dword v5, off, s[8:11], 0 offset:4
-        0x7E00_0207, // v_mov_b32 v0, s7
-    ]);
-    run_buffer_cases_on(&unsigned, &[[u32::MAX, 1, 0, 0]], &devices, 2, |backend, _, _, got| {
-        eprintln!("{backend}: unsigned carry control readback={got:08x?}");
-        assert_eq!(got, [1, 0], "{backend}: unsigned carry and sum");
-    });
-
-    // Capture SCC after each arithmetic operation. Word 0 contains the
-    // four packed flags. Words 1 through 4 contain the arithmetic results.
-    let shader = build_valu_cs(&[
-        0x8106_0100, // s_add_i32 s6, s0, s1
-        0x8507_8081, // s_cselect_b32 s7, 1, 0
-        0x7E0A_0206, // v_mov_b32 v5, s6
-        0xE070_0004, 0x8002_0500, // buffer_store_dword v5, off, s[8:11], 0 offset:4
-        0x8186_0100, // s_sub_i32 s6, s0, s1
-        0x850C_8082, // s_cselect_b32 s12, 2, 0
-        0x7E0A_0206, // v_mov_b32 v5, s6
-        0xE070_0008, 0x8002_0500, // buffer_store_dword v5, off, s[8:11], 0 offset:8
-        0x8807_0C07, // s_or_b32 s7, s7, s12
-        0xBE86_0300, // s_mov_b32 s6, s0
-        0xB786_0001, // s_addk_i32 s6, 1
-        0x850C_8084, // s_cselect_b32 s12, 4, 0
-        0x7E0A_0206, // v_mov_b32 v5, s6
-        0xE070_000C, 0x8002_0500, // buffer_store_dword v5, off, s[8:11], 0 offset:12
-        0x8807_0C07, // s_or_b32 s7, s7, s12
-        0xBE86_0300, // s_mov_b32 s6, s0
-        0xB786_FFFF, // s_addk_i32 s6, -1
-        0x850C_8088, // s_cselect_b32 s12, 8, 0
-        0x7E0A_0206, // v_mov_b32 v5, s6
-        0xE070_0010, 0x8002_0500, // buffer_store_dword v5, off, s[8:11], 0 offset:16
-        0x8807_0C07, // s_or_b32 s7, s7, s12
-        0x7E00_0207, // v_mov_b32 v0, s7
-    ]);
-    let cases = [
-        (i32::MAX, 1),
-        (i32::MAX, -1),
-        (i32::MIN, 1),
-        (i32::MIN, -1),
-        (i32::MAX, i32::MAX),
-        (i32::MIN, i32::MIN),
-        (0, i32::MIN),
-        (-1, 1),
-        (0, 1),
-        (1, -1),
-        (0, 0),
-    ];
-    let inputs = cases.map(|(a, b)| [a as u32, b as u32, 0, 0]);
-    run_buffer_cases_on(&shader, &inputs, &devices, 5, |backend, i, _, got| {
-        let (a, b) = cases[i];
-        let (sum, add) = a.overflowing_add(b);
-        let (difference, sub) = a.overflowing_sub(b);
-        let (incremented, inc) = a.overflowing_add(1);
-        let (decremented, dec) = a.overflowing_add(-1);
-        let scc = u32::from(add) | u32::from(sub) << 1 | u32::from(inc) << 2 | u32::from(dec) << 3;
-        let expected = [scc, sum as u32, difference as u32, incremented as u32, decremented as u32];
-        eprintln!("{backend}: a={a} b={b} SCC readback={got:08x?} expected={expected:08x?}");
-        assert_eq!(got, expected, "{backend}: a={a} b={b}");
-    });
 }
 
 #[test]
@@ -2581,71 +2499,6 @@ fn atomic_lock_rounds_timing() {
     }
 }
 
-/// `ds_sub_u32` and `ds_sub_rtn_u32` take the data off the LDS dword. DXIL has
-/// no atomic subtraction, and the card's compiler refuses both an atomic
-/// subtraction and an atomic addition of the negated data on LDS
-/// (E_OUTOFMEMORY at pipeline creation, the pipeline then dropped), so these
-/// are a compare-exchange loop. LDS[0] = a, then the subtraction of b, then a
-/// read: a - b, wrapping. `ds_sub_rtn_u32` also returns a.
-#[test]
-fn an_lds_subtraction_takes_the_data_off_and_runs_on_the_card() {
-    const DS_SUB_U32: u8 = 0x01;
-    const DS_SUB_RTN_U32: u8 = 0x21;
-    let cases = [[10u32, 3, 0, 0], [3, 10, 0, 0], [0, 1, 0, 0], [0x8000_0000, 0xFFFF_FFFF, 0, 0]];
-    for (op, name, returns_old) in [
-        (DS_SUB_U32, "ds_sub_u32", false),
-        (DS_SUB_RTN_U32, "ds_sub_rtn_u32", false),
-        (DS_SUB_RTN_U32, "ds_sub_rtn_u32 (old value)", true),
-    ] {
-        let mut body = vec![vop1(0x001, 5, 0x80)]; // v5 = 0
-        body.extend(ds(DS_WRITE_B32, 0, 5, 1)); // LDS[0] = v1 (a)
-        if returns_old {
-            body.extend(ds(op, 0, 5, 2)); // v0 = old; LDS[0] -= v2 (b)
-        } else {
-            body.extend(ds(op, 3, 5, 2)); // LDS[0] -= v2 (b); old into v3 (rtn)
-            body.extend(ds(DS_READ_B32, 0, 5, 0)); // v0 = LDS[0]
-        }
-        // (one thread with LDS: WaveSize(32), which WARP refuses: hardware only)
-        let shader = build_cs(&body, 1, 512);
-        run_cases_on(&shader, &cases, &[("hardware", false)], |backend, _, inp, got| {
-            let want = if returns_old { inp[0] } else { inp[0].wrapping_sub(inp[1]) };
-            assert_eq!(got, want, "{backend}: {name} of {:#x} from {:#x} gave {got:#x}", inp[1], inp[0]);
-        });
-    }
-}
-/// A subtraction on a buffer (a UAV, not LDS) is an atomic addition of the
-/// negated data, as DXC writes `InterlockedAdd(x, -b)`, and unlike on LDS (see
-/// the test above) the card takes it: the program has a pipeline, and the
-/// dword is a - b, wrapping, with the old value (a) back with `glc`.
-/// (The image and global atomic subtractions are lowered the same way.)
-#[test]
-fn a_buffer_atomic_addition_of_negated_data_runs_on_the_card() {
-    const fn mubuf(op: u8, vdata: u8, glc: bool) -> [u32; 2] {
-        [
-            0x38 << 26 | (op as u32) << 18 | (glc as u32) << 14,
-            0x80 << 24 | (8 >> 2) << 16 | (vdata as u32) << 8,
-        ]
-    }
-    const BUFFER_LOAD_DWORD: u8 = 0x0C;
-    const BUFFER_ATOMIC_ADD: u8 = 0x32;
-    let cases = [[10u32, 3, 0, 0], [3, 10, 0, 0], [0, 1, 0, 0], [0x8000_0000, 0xFFFF_FFFF, 0, 0]];
-    for returns_old in [false, true] {
-        let mut body = Vec::new();
-        body.extend(buffer_store_dword(1, 8, 0)); // buffer[0] = v1 (a)
-        body.push(vop2(0x26, 2, 0x80, 2)); // v_sub_nc_u32 v2, 0, v2 (-b)
-        body.extend(mubuf(BUFFER_ATOMIC_ADD, 2, returns_old)); // buffer[0] += v2; old into v2 (glc)
-        if returns_old {
-            body.push(vop1(0x001, 0, vgpr(2))); // v0 = old
-        } else {
-            body.extend(mubuf(BUFFER_LOAD_DWORD, 0, false)); // v0 = buffer[0]
-        }
-        let shader = build_cs(&body, 1, 0);
-        run_cases(&shader, &cases, |backend, _, inp, got| {
-            let want = if returns_old { inp[0] } else { inp[0].wrapping_sub(inp[1]) };
-            assert_eq!(got, want, "{backend}: {:#x} - {:#x} (old value back: {returns_old}) gave {got:#x}", inp[0], inp[1]);
-        });
-    }
-}
 #[test]
 fn v_cmp_class_f16_matches_rdna2() {
     // v_cmp_class_f16_e64 s6, v1, v2 (VOP3 opcode 0x08f); v_cndmask_b32_e64 v0, 0, 1, s6

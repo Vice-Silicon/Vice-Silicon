@@ -27,6 +27,7 @@ mod barriers;
 mod bvh;
 mod descriptor_records;
 mod f64;
+mod overflow;
 mod first_lane;
 mod format_load;
 /// Format loads that move 16-bit halves without the d16 form, a child
@@ -4631,12 +4632,7 @@ impl<'a> Lower<'a> {
                 let overflow = if name == "s_add_u32" {
                     self.s.m.cmp(c, pred::IULT, r, a)
                 } else {
-                    // Signed overflow: the sum's sign differs from both inputs.
-                    let ar = self.s.m.bin(c, Bin::Xor, a, r);
-                    let br = self.s.m.bin(c, Bin::Xor, b, r);
-                    let signs = self.s.m.bin(c, Bin::And, ar, br);
-                    let zero = self.s.m.i32(0);
-                    self.s.m.cmp(c, pred::SLT, signs, zero)
+                    self.signed_overflow(c, a, b, r, false)
                 };
                 (r, Some(overflow))
             }
@@ -4646,12 +4642,7 @@ impl<'a> Lower<'a> {
                 let overflow = if name == "s_sub_u32" {
                     self.s.m.cmp(c, pred::IULT, a, b)
                 } else {
-                    // Signed overflow: the operands differ in sign and the difference flips a's.
-                    let ab = self.s.m.bin(c, Bin::Xor, a, b);
-                    let ar = self.s.m.bin(c, Bin::Xor, a, r);
-                    let signs = self.s.m.bin(c, Bin::And, ab, ar);
-                    let zero = self.s.m.i32(0);
-                    self.s.m.cmp(c, pred::SLT, signs, zero)
+                    self.signed_overflow(c, a, b, r, true)
                 };
                 (r, Some(overflow))
             }

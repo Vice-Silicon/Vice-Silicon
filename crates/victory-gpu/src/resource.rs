@@ -4107,11 +4107,31 @@ mod tests {
         });
         let two_bc7 = [
             ResourceDesc1 {
-                desc: bc7_desc,
+                dimension: bc7_desc.dimension,
+                alignment: bc7_desc.alignment,
+                width: bc7_desc.width,
+                height: bc7_desc.height,
+                depth_or_array_size: bc7_desc.depth_or_array_size,
+                mip_levels: bc7_desc.mip_levels,
+                format: bc7_desc.format,
+                sample_count: bc7_desc.sample_count,
+                sample_quality: bc7_desc.sample_quality,
+                layout: bc7_desc.layout,
+                flags: bc7_desc.flags,
                 mip_region: [0; 3],
             },
             ResourceDesc1 {
-                desc: bc7_desc,
+                dimension: bc7_desc.dimension,
+                alignment: bc7_desc.alignment,
+                width: bc7_desc.width,
+                height: bc7_desc.height,
+                depth_or_array_size: bc7_desc.depth_or_array_size,
+                mip_levels: bc7_desc.mip_levels,
+                format: bc7_desc.format,
+                sample_count: bc7_desc.sample_count,
+                sample_quality: bc7_desc.sample_quality,
+                layout: bc7_desc.layout,
+                flags: bc7_desc.flags,
                 mip_region: [0; 3],
             },
         ];
