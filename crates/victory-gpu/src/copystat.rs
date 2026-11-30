@@ -151,6 +151,116 @@ pub(crate) fn add(c: C, n: u64) {
     COUNT[c as usize].fetch_add(n, Relaxed);
 }
 
+const TEXTURE_READ_SIZES: [(usize, &str); 5] = [
+    (4 << 10, "up to 4 KiB"),
+    (64 << 10, "over 4 to 64 KiB"),
+    (256 << 10, "over 64 to 256 KiB"),
+    (1 << 20, "over 256 KiB to 1 MiB"),
+    (usize::MAX, "over 1 MiB"),
+];
+
+#[derive(Default)]
+struct TextureReadBucket {
+    calls: u64,
+    bytes: u64,
+    elapsed_us: u64,
+    at_least_1ms: u64,
+    at_least_4ms: u64,
+    failed: u64,
+    failed_us: u64,
+    longest_us: u64,
+}
+
+#[derive(Default)]
+struct TextureReadProbe([Mutex<TextureReadBucket>; TEXTURE_READ_SIZES.len()]);
+
+impl TextureReadProbe {
+    fn record(&self, bytes: usize, elapsed_us: u64, whole: bool) {
+        let index = TEXTURE_READ_SIZES.partition_point(|&(limit, _)| limit < bytes);
+        let mut bucket = self.0[index].lock().unwrap_or_else(|e| e.into_inner());
+        bucket.calls += 1;
+        bucket.bytes += bytes as u64;
+        bucket.elapsed_us += elapsed_us;
+        bucket.at_least_1ms += u64::from(elapsed_us >= 1_000);
+        bucket.at_least_4ms += u64::from(elapsed_us >= 4_000);
+        bucket.longest_us = bucket.longest_us.max(elapsed_us);
+        if !whole {
+            bucket.failed += 1;
+            bucket.failed_us += elapsed_us;
+        }
+    }
+
+    fn take(&self, index: usize) -> TextureReadBucket {
+        std::mem::take(&mut *self.0[index].lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+fn texture_read_probe() -> Option<&'static TextureReadProbe> {
+    static PROBE: std::sync::OnceLock<Option<TextureReadProbe>> = std::sync::OnceLock::new();
+    PROBE
+        .get_or_init(|| crate::switch::on("VICTORY_TEXTURE_READ_PROBE").then(TextureReadProbe::default))
+        .as_ref()
+}
+
+/// The initial ReadProcessMemory call. Retries use the existing fallback counters.
+pub(crate) fn texture_read(bytes: usize, elapsed_us: u64, whole: bool) {
+    if let Some(probe) = texture_read_probe() {
+        probe.record(bytes, elapsed_us, whole);
+    }
+}
+
+fn log_texture_reads(frames: f64) {
+    let Some(probe) = texture_read_probe() else {
+        return;
+    };
+    let per_frame = |n: u64| n as f64 / frames;
+    for (index, (_, size)) in TEXTURE_READ_SIZES.iter().enumerate() {
+        let bucket = probe.take(index);
+        if bucket.calls == 0 {
+            continue;
+        }
+        tracing::info!(
+            "texture read probe per frame ({size}): {:.1} calls, {:.2} MiB requested, {:.2} ms elapsed, \
+             {:.1} calls >=1 ms, {:.1} >=4 ms, {:.1} failed ({:.2} ms); longest {:.2} ms",
+            per_frame(bucket.calls),
+            per_frame(bucket.bytes) / (1 << 20) as f64,
+            per_frame(bucket.elapsed_us) / 1e3,
+            per_frame(bucket.at_least_1ms),
+            per_frame(bucket.at_least_4ms),
+            per_frame(bucket.failed),
+            per_frame(bucket.failed_us) / 1e3,
+            bucket.longest_us as f64 / 1e3,
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn texture_read_probe_records_size_boundaries_slow_reads_and_failures() {
+    let probe = TextureReadProbe::default();
+    probe.record(4 << 10, 999, true);
+    probe.record((4 << 10) + 1, 1_000, true);
+    probe.record(64 << 10, 4_000, false);
+    probe.record((64 << 10) + 1, 3_999, true);
+    probe.record(256 << 10, 4_001, true);
+    probe.record((256 << 10) + 1, 1, true);
+    probe.record(1 << 20, 1, true);
+    probe.record((1 << 20) + 1, 1, true);
+    assert_eq!(probe.take(0).at_least_1ms, 0);
+    let bucket = probe.take(1);
+    assert_eq!(bucket.calls, 2);
+    assert_eq!(bucket.bytes, (68 << 10) + 1);
+    assert_eq!(bucket.elapsed_us, 5_000);
+    assert_eq!((bucket.at_least_1ms, bucket.at_least_4ms), (2, 1));
+    assert_eq!((bucket.failed, bucket.failed_us, bucket.longest_us), (1, 4_000, 4_000));
+    let bucket = probe.take(2);
+    assert_eq!((bucket.calls, bucket.at_least_4ms, bucket.longest_us), (2, 1, 4_001));
+    assert_eq!(probe.take(3).calls, 2);
+    assert_eq!(probe.take(4).calls, 1);
+    let drained = probe.take(1);
+    assert_eq!((drained.calls, drained.failed, drained.longest_us), (0, 0, 0));
+}
+
 /// A counter's count so far, for the tests.
 #[cfg(test)]
 pub(crate) fn count(c: C) -> u64 {
@@ -408,6 +518,7 @@ pub(crate) fn log(frames: f64) {
             (hard - HARD.swap(hard, Relaxed).min(hard)) as f64 / frames
         },
     );
+    log_texture_reads(frames);
     let held: Vec<String> = crate::watch::held_times()
         .iter()
         .map(|(line, total, longest)| format!("watch.rs:{line} {:.1} ms (longest {longest:.1})", total / frames))

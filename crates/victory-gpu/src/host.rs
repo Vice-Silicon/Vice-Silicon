@@ -7107,6 +7107,21 @@ fn taken(from: usize, to: usize, memory: (usize, usize)) -> (usize, usize) {
 /// its copy has failed (asked before each, the world's 80 copies per frame
 /// cost 60 ms).
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    copy_mapped_inner(dst, src, len, title_dst, false);
+}
+
+/// Reads a mapped span of a tracked texture into scratch memory at submission.
+pub(crate) fn copy_tracked_texture(dst: &mut [u8], src: *const u8) {
+    copy_mapped_inner(dst.as_mut_ptr(), src, dst.len(), false, true);
+}
+
+fn copy_mapped_inner(
+    dst: *mut u8,
+    src: *const u8,
+    len: usize,
+    title_dst: bool,
+    _tracked_texture: bool,
+) {
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
@@ -7127,10 +7142,13 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     let moved = std::time::Instant::now();
     let whole = read(src, dst, len);
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(
-        crate::copystat::C::MoveUs,
-        moved.elapsed().as_micros() as u64,
-    );
+    {
+        let elapsed_us = moved.elapsed().as_micros() as u64;
+        crate::copystat::add(crate::copystat::C::MoveUs, elapsed_us);
+        if _tracked_texture {
+            crate::copystat::texture_read(len, elapsed_us, whole);
+        }
+    }
     if whole {
         return;
     }
