@@ -838,6 +838,7 @@ dependencies = [
  "victory-formats",
  "victory-game",
  "victory-gpu",
+ "victory-metal",
  "victory-pipeline",
  "victory-shader",
  "windows",
