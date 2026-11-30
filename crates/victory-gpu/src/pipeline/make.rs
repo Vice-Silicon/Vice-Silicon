@@ -14,8 +14,13 @@
 //! Pipelines a draw waits for go ahead of those started early (at the
 //! title's creation, because an earlier run drew them).
 //!
+//! Compute dispatches are not dropped that way: they wait for their
+//! pipelines, which go first (`schedule`), since compute work feeds what
+//! later frames build on (a first world frame that lost 36 to 102 of them
+//! left GTA VI's interiors nearly black for the rest of a run).
+//!
 //! shortcut: the budget (half a second of waiting per title frame) is a
-//! guess; a pass the title runs only once and whose pipeline takes longer
+//! guess; a draw the title makes only once and whose pipeline takes longer
 //! is lost.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -231,7 +236,7 @@ fn log(what: &str, key: &str, rest: impl FnOnce() -> String) {
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 /// Per-frame graphics and compute wait budgets.
-static BUDGETS: WaitBudgets = WaitBudgets::new();
+static BUDGETS: std::sync::LazyLock<WaitBudgets> = std::sync::LazyLock::new(WaitBudgets::new);
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
@@ -354,10 +359,15 @@ pub(crate) fn early(p: &Arc<Pending>) {
 }
 
 /// Waits for `p` while frame `frame` has budget left. Compute pipelines with
-/// `VICTORY_SYNC_COMPUTE_PSO` enabled wait against a dedicated bounded
-/// wall-clock window so cold one-time dispatches are not dropped behind
-/// graphics compilation.
+/// `VICTORY_SYNC_COMPUTE_PSO` enabled wait until they are made (unless the
+/// compiler stalls on one, or `VICTORY_COMPUTE_FRAME_BUDGET` bounds the
+/// frame's compute waits), so a cold frame does not lose title compute work
+/// that later frames build on.
 fn wait(p: &Pending, frame: u64) {
+    /// A compute wait this long is reported.
+    const LONG_COMPUTE_WAIT: Duration = Duration::from_millis(500);
+    /// Compute waits that long, since the start.
+    static LONG_COMPUTE_WAITS: AtomicU64 = AtomicU64::new(0);
     let outcome = BUDGETS.wait_for(
         frame,
         p.compute,
@@ -366,13 +376,24 @@ fn wait(p: &Pending, frame: u64) {
         &DONE,
     );
     if outcome.compute_timed_out && !p.compute_dropped.swap(true, Ordering::Relaxed) {
-        tracing::info!(
+        tracing::warn!(
             shaders = ?p.shaders,
             frame,
             waited_ms = outcome.waited.as_millis() as u64,
             budget_secs = COMPUTE_BUDGET.as_secs(),
-            "compute dispatch dropped: pipeline was not ready within the frame compute wait budget"
+            "compute dispatch dropped: pipeline was not ready within the compute wait budget"
         );
+    }
+    if outcome.used_compute_budget && outcome.ready && outcome.waited >= LONG_COMPUTE_WAIT {
+        let n = LONG_COMPUTE_WAITS.fetch_add(1, Ordering::Relaxed);
+        if n < 64 || n.is_power_of_two() {
+            tracing::info!(
+                shaders = ?p.shaders,
+                frame,
+                waited_ms = outcome.waited.as_millis() as u64,
+                "a compute dispatch waited for its cold pipeline (not dropped)"
+            );
+        }
     }
     if outcome.pipeline_timed_out && !p.compute_given_up.swap(true, Ordering::Relaxed) {
         tracing::warn!(
