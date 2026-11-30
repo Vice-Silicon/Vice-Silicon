@@ -3494,6 +3494,34 @@ fn take_idle(
     gone
 }
 
+/// Takes `copy` out of the tables, as an eviction does: the next view or
+/// list asking for its memory makes a copy again (lists holding it keep
+/// it). `false` if it was in none (already gone).
+pub(crate) fn drop_copy(copy: &Arc<Shadow>) -> bool {
+    let mut gone = false;
+    {
+        let mut map = buffers();
+        for (_, entry) in map.range_mut((copy.start, 0)..=(copy.start, usize::MAX)) {
+            if entry.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, copy)) {
+                entry.shadow = None;
+                gone = true;
+            }
+        }
+    }
+    if !gone {
+        let mut loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (copy.start, copy.len);
+        if loose.get(&key).is_some_and(|s| Arc::ptr_eq(s, copy)) {
+            loose.remove(&key);
+            gone = true;
+        }
+    }
+    if gone {
+        changed();
+    }
+    gone
+}
+
 /// Remembers where the copies `gone` were, to count those made again, and
 /// returns how many there are and their bytes.
 fn note_released(gone: &[Arc<Shadow>]) -> (usize, u64, u64) {

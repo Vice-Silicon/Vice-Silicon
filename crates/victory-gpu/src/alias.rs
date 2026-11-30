@@ -392,6 +392,9 @@ impl PhysicalHeap {
                 Quality: 0,
             },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            // Shaders write title buffers read through it in place
+            // (`VICTORY_PHYSICAL_RUNS`).
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
         let mut heap = None;
@@ -495,6 +498,8 @@ thread_local! {
 pub struct Tile {
     pub(crate) heap: ID3D12Heap,
     pub(crate) index: u32,
+    /// The heap's placed buffer, whose byte `index * PAGE` is the tile's.
+    pub(crate) backing: ID3D12Resource,
 }
 
 impl Tile {
@@ -510,6 +515,7 @@ impl PhysicalHeap {
         (offset.is_multiple_of(PAGE) && offset < self.len).then(|| Tile {
             heap: self._heap.clone(),
             index: (offset / PAGE) as u32,
+            backing: self.backing.clone(),
         })
     }
 }

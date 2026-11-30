@@ -51,6 +51,65 @@ struct Tiled {
     copy: Weak<Shadow>,
     buffer: ID3D12Resource,
     tiles: Vec<Option<Tile>>,
+    /// The copy reads one run of a heap's own buffer ([`physical_runs`]):
+    /// its pages cannot follow a remap, so a remap under it takes the copy
+    /// out instead, made again at its next use.
+    direct: bool,
+}
+
+/// `VICTORY_PHYSICAL_RUNS=1` (off by default; with `VICTORY_PHYSICAL_TILES=1`):
+/// a title buffer whose pages are one run of consecutive pages of a GPU
+/// heap reads the heap's own placed buffer there, with no reserved buffer
+/// over tiles. Shaders read reserved buffers slower: on an M5 Pro, reading
+/// more title memory through them took the GPU from 118 to 195 ms a frame.
+pub(crate) fn physical_runs() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PHYSICAL_RUNS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PHYSICAL_RUNS"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`physical_runs`] on this test's thread.
+    pub(crate) static TEST_PHYSICAL_RUNS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Copies made over physical pages since the last report: on one run of a
+/// heap's buffer, over tiles, and ones on a run a remap took out.
+static MADE: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The frame report's line for copies over physical pages, per frame over
+/// `frames` (none while there are none).
+pub(crate) fn log_made(frames: f64) {
+    let m = MADE
+        .each_ref()
+        .map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    if m.iter().any(|&n| n > 0.0) {
+        tracing::info!(
+            "copies over physical pages made per frame: on one run of a heap's buffer {:.2}, over tiles {:.2}; on a run a remap took out {:.2}",
+            m[0],
+            m[1],
+            m[2]
+        );
+    }
+}
+
+/// The heap byte offset of `tiles` if they are one run of consecutive tiles
+/// of a single heap, whose placed buffer then holds them in order.
+fn one_run(tiles: &[Option<Tile>]) -> Option<(&Tile, u64)> {
+    let first = tiles.first()?.as_ref()?;
+    tiles
+        .iter()
+        .enumerate()
+        .all(|(n, t)| {
+            t.as_ref()
+                .is_some_and(|t| t.heap == first.heap && t.index == first.index + n as u32)
+        })
+        .then(|| (first, u64::from(first.index) * PAGE as u64))
 }
 
 static TILED: Mutex<Vec<Tiled>> = Mutex::new(Vec::new());
@@ -76,6 +135,42 @@ pub(crate) fn make(start: u64, len: u64) -> Option<Arc<Shadow>> {
         || tiles.iter().any(Option::is_none)
     {
         return None;
+    }
+    if physical_runs()
+        && let Some((tile, at)) = one_run(&tiles)
+    {
+        let backing = tile.backing.clone();
+        let base = at + (start - (first * PAGE) as u64);
+        // SAFETY: a live buffer.
+        let gpu = unsafe { backing.GetGPUVirtualAddress() };
+        let copy = Shadow::new_aliased(
+            backing.clone(),
+            start as *mut u8,
+            gpu + base,
+            start,
+            len,
+            base,
+        );
+        let mut list = tiled();
+        list.retain(|t| t.copy.strong_count() > 0);
+        list.push(Tiled {
+            first,
+            copy: Arc::downgrade(&copy),
+            buffer: backing,
+            tiles,
+            direct: true,
+        });
+        drop(list);
+        MADE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static DIRECT: std::sync::Once = std::sync::Once::new();
+        DIRECT.call_once(|| {
+            tracing::info!(
+                start = format_args!("{start:#x}"),
+                len,
+                "first title buffer read on one run of a physical heap's own buffer (VICTORY_PHYSICAL_RUNS=1)"
+            );
+        });
+        return Some(copy);
     }
     let host = crate::host::host()?;
     let desc = D3D12_RESOURCE_DESC {
@@ -113,8 +208,10 @@ pub(crate) fn make(start: u64, len: u64) -> Option<Arc<Shadow>> {
             copy: Arc::downgrade(&copy),
             buffer,
             tiles,
+            direct: false,
         });
     }
+    MADE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| tracing::info!(start = format_args!("{start:#x}"), len, "first title buffer read on its physical pages in place"));
     Some(copy)
@@ -133,9 +230,26 @@ pub fn physical_retiled(at: usize, len: usize, tiles: &[Option<Tile>]) {
     };
     let (from, to) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     let queue = host.queue();
+    let mut moved = Vec::new();
     for t in list.iter_mut() {
         let (a, b) = (from.max(t.first), to.min(t.first + t.tiles.len()));
         if a >= b {
+            continue;
+        }
+        if t.direct {
+            let changed = (a..b).any(|page| {
+                match (
+                    &t.tiles[page - t.first],
+                    tiles.get(page - from).and_then(Option::as_ref),
+                ) {
+                    (Some(was), Some(now)) => was.heap != now.heap || was.index != now.index,
+                    _ => true,
+                }
+            });
+            // Kept listed (its tiles hold the heaps) until the copy goes.
+            if changed && let Some(copy) = t.copy.upgrade() {
+                moved.push(copy);
+            }
             continue;
         }
         for page in a..b {
@@ -152,6 +266,12 @@ pub fn physical_retiled(at: usize, len: usize, tiles: &[Option<Tile>]) {
             });
         }
         map(&queue, &t.buffer, (a - t.first) as u32, &t.tiles[a - t.first..b - t.first]);
+    }
+    drop(list);
+    for copy in moved {
+        if crate::shadow::drop_copy(&copy) {
+            MADE[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 

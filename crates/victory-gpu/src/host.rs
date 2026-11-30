@@ -7998,6 +7998,7 @@ impl Meter {
             #[cfg(windows)]
             crate::descriptor::log_sync(report_frames);
             crate::shadow::log_refreshed(report_frames);
+            crate::tiled::log_made(report_frames);
             crate::alias::log_unaliased();
             {
                 let k = COPY_KINDS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
@@ -10578,10 +10579,149 @@ mod tiled_tests {
         assert_eq!([read(0), read(3)], [0x1000, 0x1003]);
 
         crate::shadow::unregister(resource, at as u64);
-        SHOWN.lock().unwrap().clear();
+        // Only this test's pages: the tests run side by side.
+        SHOWN
+            .lock()
+            .unwrap()
+            .retain(|(a, _)| *a < at || *a >= at + 4 * PAGE);
         crate::alias::TEST_PHYSICAL_TILES.with(|c| c.set(None));
     }
 
+    /// `VICTORY_PHYSICAL_RUNS=1`: title memory of three pages showing heap
+    /// tiles 1, 2, 3 in order reads the heap's own buffer from tile 1; once
+    /// the title maps tile 0 at its second page, that copy is taken out and
+    /// the next one, over tiles, shows the new page.
+    #[test]
+    fn a_buffer_on_one_run_of_a_heap_reads_its_buffer() {
+        let Some(host) = super::host() else {
+            return; // no host GPU here
+        };
+        let _mode = super::flight::ModeGuard::new(false, false);
+        crate::alias::TEST_PHYSICAL_TILES.with(|c| c.set(Some(true)));
+        if !crate::alias::physical_tiles() {
+            crate::alias::TEST_PHYSICAL_TILES.with(|c| c.set(None));
+            return; // not Rosetta and D3DMetal
+        }
+        crate::tiled::TEST_PHYSICAL_RUNS.with(|c| c.set(Some(true)));
+        crate::tiled::on_physical_tiles(lookup);
+        let heap = PhysicalHeap::new(&host.device, 4 * PAGE).expect("a CPU-visible heap");
+        // SAFETY: a fresh reservation of three pages, never freed (its
+        // addresses stay the test's).
+        let at = unsafe {
+            windows_sys::Win32::System::Memory::VirtualAlloc(
+                std::ptr::null(),
+                3 * PAGE,
+                windows_sys::Win32::System::Memory::MEM_RESERVE
+                    | windows_sys::Win32::System::Memory::MEM_COMMIT,
+                windows_sys::Win32::System::Memory::PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(at, 0);
+        for k in 0..3 {
+            // SAFETY: our reservation's page and the heap's tile.
+            let mapped = unsafe { heap.alias_view(at + k * PAGE, (k + 1) * PAGE, PAGE) };
+            assert!(mapped, "remap page {k}");
+            SHOWN
+                .lock()
+                .unwrap()
+                .push((at + k * PAGE, heap.tile((k + 1) * PAGE).unwrap()));
+        }
+        for k in 0..3 {
+            // SAFETY: mapped read-write.
+            unsafe { ((at + k * PAGE) as *mut u32).write_volatile(0x2000 + k as u32) };
+        }
+        let resource = 0x7e57_1000_usize;
+        crate::shadow::register(resource, at as u64, (3 * PAGE) as u64);
+        let copy = crate::shadow::find(at as u64, (3 * PAGE) as u64).expect("a copy");
+        assert!(copy.is_aliased(), "the copy reads the pages in place");
+        assert_eq!(
+            copy.offset(at as u64),
+            PAGE as u64,
+            "on the heap's own buffer, from tile 1"
+        );
+
+        let (out, out_ptr) = host.mapped_buffer(64, true).expect("readback");
+        let read = |copy: &crate::shadow::Shadow, page: usize| {
+            // SAFETY: mapped readback memory, no copy into it in flight.
+            unsafe { out_ptr.cast::<u32>().write_volatile(0xDEAD_DEAD) };
+            let list = host.new_list().unwrap();
+            list.copy_buffer(
+                &out,
+                0,
+                &copy.buffer,
+                copy.offset((at + page * PAGE) as u64),
+                4,
+            );
+            list.keep(&out);
+            HostCommands::close(&list);
+            host.execute(&[&list]);
+            // SAFETY: the copy has run.
+            unsafe { out_ptr.cast::<u32>().read_volatile() }
+        };
+        for k in 0..3 {
+            assert_eq!(
+                read(&copy, k),
+                0x2000 + k as u32,
+                "page {k} as the GPU reads it"
+            );
+        }
+        // What the GPU writes the title reads at once.
+        let (src, src_ptr) = host.upload_buffer(64).expect("upload");
+        // SAFETY: mapped upload memory.
+        unsafe { src_ptr.cast::<u32>().write_volatile(0xFEED) };
+        let list = host.new_list().unwrap();
+        list.copy_buffer(
+            &copy.buffer,
+            copy.offset((at + 2 * PAGE + 8) as u64),
+            &src,
+            0,
+            4,
+        );
+        list.keep(&src);
+        HostCommands::close(&list);
+        host.execute(&[&list]);
+        // SAFETY: mapped read-write.
+        let seen = unsafe { ((at + 2 * PAGE + 8) as *const u32).read_volatile() };
+        assert_eq!(seen, 0xFEED);
+
+        // The title maps tile 0 at its second page: the copy on the run goes.
+        // SAFETY: tile 0 holds what the title wrote nowhere yet: zeros.
+        assert!(unsafe { heap.alias_view(at + PAGE, 0, PAGE) });
+        {
+            let mut shown = SHOWN.lock().unwrap();
+            shown.retain(|(a, _)| *a != at + PAGE);
+            shown.push((at + PAGE, heap.tile(0).unwrap()));
+        }
+        // SAFETY: mapped read-write.
+        unsafe { ((at + PAGE) as *mut u32).write_volatile(0x2100) };
+        crate::tiled::physical_retiled(at + PAGE, PAGE, &[heap.tile(0)]);
+        let again = crate::shadow::find(at as u64, (3 * PAGE) as u64).expect("a copy again");
+        assert!(
+            !std::sync::Arc::ptr_eq(&copy, &again),
+            "the copy on the run was taken out"
+        );
+        assert!(
+            again.is_aliased(),
+            "the new copy reads the pages in place too"
+        );
+        assert_eq!(
+            again.offset(at as u64),
+            0,
+            "over tiles, not one run any more"
+        );
+        assert_eq!(
+            [read(&again, 0), read(&again, 1), read(&again, 2)],
+            [0x2000, 0x2100, 0x2002]
+        );
+
+        crate::shadow::unregister(resource, at as u64);
+        SHOWN
+            .lock()
+            .unwrap()
+            .retain(|(a, _)| *a < at || *a >= at + 3 * PAGE);
+        crate::tiled::TEST_PHYSICAL_RUNS.with(|c| c.set(None));
+        crate::alias::TEST_PHYSICAL_TILES.with(|c| c.set(None));
+    }
     /// A buffer with a page that is not GPU memory is copied as before.
     #[test]
     fn a_buffer_off_gpu_pages_is_copied() {
