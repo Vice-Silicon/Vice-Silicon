@@ -674,6 +674,59 @@ pub(crate) fn prewarm_pixel() -> Vec<u8> {
     container(0, &p, &[(b"OSG1", osg)])
 }
 
+/// A synthetic full-screen triangle whose standalone mesh output is over
+/// Metal's aligned limit. The matching constant-color pixel shader uses
+/// none of the extra attributes.
+#[cfg(test)]
+pub(crate) fn linked_mesh_fixture() -> Vec<u8> {
+    const ATTRIBUTES: [&str; 15] = [
+        "TEXCOORD0", "TEXCOORD1", "TEXCOORD2", "TEXCOORD3", "TEXCOORD4",
+        "TEXCOORD5", "TEXCOORD6", "TEXCOORD7", "TEXCOORD8", "TEXCOORD9",
+        "TEXCOORD10", "TEXCOORD11", "TEXCOORD12", "TEXCOORD13", "TEXCOORD14",
+    ];
+    let mut a = Asm(vec![
+        0xD765_0001, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0x0001_00C1,
+        0x3604_0281, // v_and_b32 v2, 1, v1
+        0x3606_0282, // v_and_b32 v3, 2, v1
+        0x7E04_0D02, // v_cvt_f32_u32 v2, v2
+        0x7E06_0D03, // v_cvt_f32_u32 v3, v3
+        0x1008_04F6, // v_mul_f32 v4, 4.0, v2
+        0x0608_08F3, // v_add_f32 v4, -1.0, v4
+        0x100A_06F4, // v_mul_f32 v5, 2.0, v3
+        0x060A_0AF3, // v_add_f32 v5, -1.0, v5
+        0x7E0C_02F0, // v_mov_b32 v6, 0.5
+        0x7E0E_02F2, // v_mov_b32 v7, 1.0
+        0x7E12_02FF, // v_mov_b32 v9, triangle indices 0, 1, 2
+        1 << 10 | 2 << 20,
+    ]);
+    let mut stage_data = vec![0u8; 0x450];
+    let mut elements = vec![Element("SV_Position", 1, 0, 0xf)];
+    for (param, name) in ATTRIBUTES.into_iter().enumerate() {
+        let mask = if param == 0 { 0x7 } else { 0xf };
+        let row = param as u32 + 1;
+        elements.push(Element(name, 0, row, mask));
+        a.export(32 + param as u32, u32::from(mask), false, false, [4, 5, 6, 7]);
+        put(&mut stage_data, 0xc8 + 6 * param, &[6, row as u8, param as u8, 0, 0, 0]);
+    }
+    a.export(20, 1, true, false, [9, 0, 0, 0]);
+    a.export(12, 15, true, false, [4, 5, 6, 7]);
+    a.end();
+    put(&mut stage_data, 0x188, &(ATTRIBUTES.len() as u32).to_le_bytes());
+    // 32 threads, 128 max vertices, 128 max primitives, no user SGPRs, triangles.
+    put(&mut stage_data, 0x448, &[32, 0, 128, 0, 128, 0, 0, 2]);
+    let program = Program {
+        stage: 0x48,
+        code: a.0,
+        vgprs: 12,
+        sgprs: 16,
+        layout: vec![],
+        used: vec![],
+        stage_data,
+    };
+    container(13, &program, &[(b"OSG1", signature(&elements, false))])
+}
+
 pub(crate) fn pack_id_bytes(id: u32) -> Vec<u8> {
     pack_id(id).into_iter().flat_map(u32::to_le_bytes).collect()
 }

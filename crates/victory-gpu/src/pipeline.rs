@@ -712,6 +712,10 @@ struct LinkedPair {
 #[cfg(windows)]
 type LinkedKey = ([u8; 32], Option<[u8; 32]>, bool);
 
+#[cfg(all(windows, test))]
+#[path = "pipeline/linked_tests.rs"]
+mod linked_tests;
+
 #[cfg(windows)]
 impl Shader {
     fn container_bytes(&self) -> Vec<u8> {
@@ -753,23 +757,41 @@ pub(crate) fn translate_linked(
     ps: Option<&Shader>,
     per_vertex_center: bool,
 ) -> Option<(Arc<Shader>, Option<Arc<Shader>>)> {
-    static LINKED: Mutex<Option<HashMap<LinkedKey, Option<LinkedPair>>>> = Mutex::new(None);
+    type LinkedCache = HashMap<LinkedKey, Arc<OnceLock<Option<LinkedPair>>>>;
+    static LINKED: Mutex<Option<LinkedCache>> = Mutex::new(None);
     let key = (ms.full_hash, ps.map(|p| p.full_hash), per_vertex_center);
-    if let Some(hit) = LINKED
+    let entry = LINKED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .entry(key)
+        .or_default()
+        .clone();
+    #[cfg(test)]
+    linked_tests::cache_ready(key);
+    // Different graphics pipelines can share these stages. Keep the map
+    // lock out of their translation so unrelated pairs can still start.
+    entry
+        .get_or_init(|| {
+            #[cfg(test)]
+            linked_tests::count_translation(key);
+            build_linked_pair(ms, ps, per_vertex_center)
+        })
         .as_ref()
-        .and_then(|m| m.get(&key))
-    {
-        return hit
-            .as_ref()
-            .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
-    }
+        .map(|pair| (pair.mesh.clone(), pair.pixel.clone()))
+}
+
+#[cfg(windows)]
+fn build_linked_pair(
+    ms: &Shader,
+    ps: Option<&Shader>,
+    per_vertex_center: bool,
+) -> Option<LinkedPair> {
     let mesh_bytes = ms.container_bytes();
     let pixel_bytes = ps.map(Shader::container_bytes);
     let mut options = crate::shader_cache::runtime_options();
     options.per_vertex_center = per_vertex_center;
-    let result = match victory_shader::emit::translate_linked(
+    match victory_shader::emit::translate_linked(
         &mesh_bytes,
         pixel_bytes.as_deref(),
         options,
@@ -816,16 +838,7 @@ pub(crate) fn translate_linked(
             );
             None
         }
-    };
-    let out = result
-        .as_ref()
-        .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
-    LINKED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .insert(key, result);
-    out
+    }
 }
 
 /// Re-translates a pixel shader with `per_vertex_center` so a mesh pipeline

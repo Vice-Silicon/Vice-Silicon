@@ -88,6 +88,11 @@ fn build() -> &'static [u8; 32] {
 /// (made here if it is not yet: the cache belongs to the GPU it was filled
 /// on, as the pipeline library does); none without one.
 fn host_wave32() -> bool {
+    #[cfg(test)]
+    if std::env::var_os("VICTORY_TEST_CPU_SHADER_TRANSLATION").is_some() {
+        // The isolated linked-cache fixture translates without opening a D3D12 device.
+        return false;
+    }
     crate::host::host().is_some_and(crate::backend::HostGpu::wave32)
 }
 
