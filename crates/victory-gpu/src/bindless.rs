@@ -1185,9 +1185,9 @@ fn seen(view: &View) -> Option<Seen> {
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
     if let View::Shader(resource, _) = view
-        && let Some(texture) = crate::resource::made_copy(*resource as This)
+        && let Some(title_written) = made_title_written(*resource as This)
     {
-        return texture.title_written().then_some(Seen::Texture(*resource));
+        return title_written.then_some(Seen::Texture(*resource));
     }
     // The copy the host view reads.
     let (shadow, address, len) = match *view {
@@ -1203,6 +1203,42 @@ fn seen(view: &View) -> Option<Seen> {
     }
     let len = len.min(shadow.left(address));
     Some(Seen::Buffer(shadow, address, len, uav))
+}
+
+/// Whether `resource`'s host texture, if made, takes its contents from
+/// title memory ([`crate::resource::made_copy`], `title_written`). Asked
+/// for every slot a draw makes: each thread keeps the answers while the
+/// resource's host texture generation stands (`VICTORY_LIST_FAST`), so the
+/// resource's lock and a reference on its host texture are not taken each
+/// time (it makes nothing either way).
+fn made_title_written(resource: This) -> Option<bool> {
+    type Seen = std::collections::HashMap<
+        usize,
+        (u64, Option<bool>),
+        std::hash::BuildHasherDefault<crate::list_copies::PtrHasher>,
+    >;
+    thread_local! {
+        static SEEN: std::cell::RefCell<Seen> = std::cell::RefCell::default();
+    }
+    if !crate::list_copies::on() {
+        return crate::resource::made_copy(resource).map(|t| t.title_written());
+    }
+    let generation = crate::resource::host_gen(resource);
+    if let Some(answer) = SEEN.with_borrow(|m| {
+        m.get(&(resource as usize))
+            .filter(|(g, _)| *g == generation)
+            .map(|&(_, a)| a)
+    }) {
+        return answer;
+    }
+    let answer = crate::resource::made_copy(resource).map(|t| t.title_written());
+    SEEN.with_borrow_mut(|m| {
+        if m.len() >= 16384 {
+            m.clear();
+        }
+        m.insert(resource as usize, (generation, answer));
+    });
+    answer
 }
 
 fn left_kind(view: &View) -> (usize, u64, u64) {
