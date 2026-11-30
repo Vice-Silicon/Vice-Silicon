@@ -630,6 +630,10 @@ pub(super) struct Job {
     state: AtomicU8,
     done: (Mutex<bool>, Condvar),
     closed: Instant,
+    /// `VICTORY_DEFER_ORDER=thread`: the recording its thread closed next,
+    /// given to the pool once this one is done, so that no thread of the
+    /// pool waits for this one.
+    next: Mutex<Option<Arc<Job>>>,
 }
 
 // SAFETY: `work` is touched by the one thread that won `state` (queued to
@@ -679,6 +683,24 @@ impl Job {
         let mut done = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
         *done = true;
         self.done.1.notify_all();
+        drop(done);
+        // The thread's next recording may go now.
+        let next = self.next.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(next) = next {
+            pool::push(next);
+        }
+        true
+    }
+
+    /// Gives the pool `next` once this one is done (thread order): false if
+    /// it is done already.
+    fn chain(&self, next: &Arc<Job>) -> bool {
+        let mut slot = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        // `try_run` marks it done before it takes `next`.
+        if self.state.load(Acquire) == DONE {
+            return false;
+        }
+        *slot = Some(next.clone());
         true
     }
 
@@ -751,24 +773,31 @@ pub(super) fn close(this: This) -> bool {
         .map(|j| std::mem::take(unsafe { &mut (*j.work.get()).cmds }))
         .unwrap_or_default();
     std::mem::swap(&mut cmds, &mut r.cmds);
+    let before = order_by_thread()
+        .then(|| LAST.with(|l| l.replace(None)))
+        .flatten();
     let job = Arc::new(Job {
         list: this as usize,
         work: UnsafeCell::new(Work {
             cmds,
             pins: std::mem::take(&mut r.pins),
-            after: order_by_thread()
-                .then(|| LAST.with(|l| l.replace(None)))
-                .flatten(),
+            after: before.clone(),
         }),
         state: AtomicU8::new(QUEUED),
         done: (Mutex::new(false), Condvar::new()),
         closed: Instant::now(),
+        next: Mutex::new(None),
     });
     if order_by_thread() {
         LAST.with(|l| l.set(Some(job.clone())));
     }
     *d.job.lock().unwrap_or_else(|e| e.into_inner()) = Some(job.clone());
-    pool::push(job);
+    // In thread order it goes to the pool once the thread's recording
+    // before it is translated.
+    let chained = before.is_some_and(|b| b.chain(&job));
+    if !chained {
+        pool::push(job);
+    }
     true
 }
 
