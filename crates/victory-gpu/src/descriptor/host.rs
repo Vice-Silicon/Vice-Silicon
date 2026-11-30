@@ -269,18 +269,28 @@ fn fast_heap_sync() -> bool {
 }
 
 /// Policy for mirroring placed-texture slots during non-draw updates
-/// (`VICTORY_PLACED_AT_ONCE`, off by default).
+/// (`VICTORY_PLACED_AT_ONCE`, `keep` by default).
+///
+/// A null slot reads as black: with `0`, the first draws to read a texture
+/// the title placed again (streamed in) saw black until the remake landed,
+/// some hundred slots a frame in GTA VI's cell (posters and books black in
+/// one frame, fine in the next; the frame replays with them, run 62).
+/// `all` left none null for draws and the posters whole, but it made every
+/// placed texture, read or not: 80,000 host textures and 25 GB at the peak
+/// against 13,500 and 7.6 GB (runs 64 and 61). `keep` makes no texture
+/// nothing reads and leaves a slot null only where it held no view yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PlacedAtOnce {
-    /// Unset, empty, or `0`: leave placed-texture slots null until a draw or
+    /// `0` or `off`: leave placed-texture slots null until a draw or
     /// shader read triggers creation.
     Off,
     /// `1`: make the slot at once when the placed texture's host texture
     /// already exists (creating no new host texture).
     Made,
-    /// `keep`: like `1`, and when the new texture is not made yet, keep any
-    /// existing host view (and its write mark) in the slot instead of writing
-    /// a null view until a shader read or draw remakes it on demand.
+    /// `keep` (and unset, or anything else): like `1`, and when the new
+    /// texture is not made yet, keep any existing host view (and its write
+    /// mark) in the slot instead of writing a null view until a shader read
+    /// or draw remakes it on demand.
     Keep,
     /// `all`: make every placed-texture slot at once.
     All,
@@ -289,10 +299,10 @@ pub(crate) enum PlacedAtOnce {
 impl PlacedAtOnce {
     fn parse(value: Option<&str>) -> Self {
         match value.map(str::trim) {
+            Some("0" | "off") => Self::Off,
             Some("1") => Self::Made,
-            Some("keep") => Self::Keep,
             Some("all") => Self::All,
-            _ => Self::Off,
+            _ => Self::Keep,
         }
     }
 
@@ -315,13 +325,13 @@ fn placed_at_once() -> PlacedAtOnce {
     *MODE.get_or_init(|| {
         let mode = PlacedAtOnce::parse(std::env::var("VICTORY_PLACED_AT_ONCE").ok().as_deref());
         match mode {
-            PlacedAtOnce::Off => {}
+            PlacedAtOnce::Off => tracing::info!(
+                "VICTORY_PLACED_AT_ONCE=0: placed-texture slots left null until a draw or shader reads them"
+            ),
             PlacedAtOnce::Made => tracing::info!(
                 "VICTORY_PLACED_AT_ONCE=1: making rewritten placed-texture slots at once when their host texture already exists"
             ),
-            PlacedAtOnce::Keep => tracing::info!(
-                "VICTORY_PLACED_AT_ONCE=keep: making existing placed textures at once and keeping prior host views until read"
-            ),
+            PlacedAtOnce::Keep => {}
             PlacedAtOnce::All => tracing::info!(
                 "VICTORY_PLACED_AT_ONCE=all: making every rewritten placed-texture slot at once"
             ),
@@ -5481,6 +5491,9 @@ mod tests {
 
     #[test]
     fn placed_uav_textures_create_real_host_uavs() {
+        // Non-draw updates leave the slots for a draw to make (`0`; the
+        // default `keep` makes those whose texture exists at once).
+        let _guard = PlacedAtOnceGuard::set(PlacedAtOnce::Off);
         let Some(host) = host() else {
             return;
         };
@@ -5947,9 +5960,20 @@ mod tests {
 
     #[test]
     fn placed_at_once_env_parsing() {
-        for off in [None, Some(""), Some("0"), Some("yes"), Some("true"), Some("2"), Some("Keep")] {
+        for off in [Some("0"), Some(" 0 "), Some("off")] {
             assert_eq!(PlacedAtOnce::parse(off), PlacedAtOnce::Off, "{off:?}");
             assert!(!PlacedAtOnce::parse(off).makes_existing());
+        }
+        // Unset and anything else keep prior views (the default).
+        for keep in [
+            None,
+            Some(""),
+            Some("yes"),
+            Some("true"),
+            Some("2"),
+            Some("Keep"),
+        ] {
+            assert_eq!(PlacedAtOnce::parse(keep), PlacedAtOnce::Keep, "{keep:?}");
         }
         assert_eq!(PlacedAtOnce::parse(Some("1")), PlacedAtOnce::Made);
         assert_eq!(PlacedAtOnce::parse(Some(" 1 ")), PlacedAtOnce::Made);
@@ -5962,7 +5986,7 @@ mod tests {
                 .all(|m| m.makes_existing())
         );
         if std::env::var_os("VICTORY_PLACED_AT_ONCE").is_none() {
-            assert_eq!(placed_at_once(), PlacedAtOnce::Off);
+            assert_eq!(placed_at_once(), PlacedAtOnce::Keep);
         }
     }
 
