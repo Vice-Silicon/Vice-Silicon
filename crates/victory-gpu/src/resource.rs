@@ -2119,6 +2119,7 @@ pub(crate) fn evict_unused() {
     part.lap(EvictPart::StaleCopies);
     if over > 0 || ram > 0 {
         crate::texback::trim_idle();
+        crate::host::trim_idle_clamp_group_buffers();
     }
     part.lap(EvictPart::Trim);
 }

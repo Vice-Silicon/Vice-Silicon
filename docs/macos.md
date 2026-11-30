@@ -399,6 +399,7 @@ None of these changes the default, except `VICTORY_OUTPUT`, which sets the title
 
 | Switch | What it does |
 | --- | --- |
+| `VICTORY_CLAMP_GROUP_BUFFER_POOL=1` | With `VICTORY_CLAMP_GROUPS=1`, shares group output buffers across command lists after each list finishes and resets. Idle buffers retain at most 16 MiB and are released under memory pressure. The default keeps the buffers with their original lists. |
 | `VICTORY_NO_HANG_WATCHDOG=1` | Turns off the title's hang watchdog. Once a second it crashes the title on purpose when a thread's heartbeat is too old or the main thread has not finished a frame for 30 checks, and a world load from slow storage outlasts that (#135). It applies only to the known Series build 1.0.2.1 and only where the original bytes match. |
 | `VICTORY_DSTORAGE_WORKERS=<n>` | Reads with `n` workers (1 to 256) instead of one per core, for storage with a long wait per read such as a network share. |
 | `VICTORY_DSTORAGE_HANDLES=0` | Disables per-worker DirectStorage file handles and falls back to one mutex-guarded handle per open file. By default each worker opens its own OS file description so concurrent `seek_read` calls under Wine do not race on a shared file cursor. |

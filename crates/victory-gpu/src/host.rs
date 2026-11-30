@@ -2521,11 +2521,125 @@ const GROUP_OUT: u64 = crate::indirect::GROUP_JOBS as u64 * crate::indirect::GRO
 /// The bytes of a buffer of group passes' outputs: eight passes.
 const GROUP_CHUNK: u64 = 8 * GROUP_OUT;
 
+/// Clamp group buffers all have one layout and capacity. Cap the shared idle
+/// set at 16 MiB and let the memory-pressure pass discard it.
+const IDLE_GROUP_CHUNKS: usize = ((16 << 20) / GROUP_CHUNK) as usize;
+static CLAMP_GROUP_SPARE: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+
+fn clamp_group_pool_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CLAMP_GROUP_BUFFER_POOL"))
+}
+
+fn take_clamp_group_buffer(host: &Host) -> Option<ID3D12Resource> {
+    if clamp_group_pool_enabled()
+        && let Some(buffer) = CLAMP_GROUP_SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop()
+    {
+        return Some(buffer);
+    }
+    let (buffer, _) = host.shared_buffer(GROUP_CHUNK)?;
+    name(&buffer, || format!("indirect clamp groups {GROUP_CHUNK:#x}"));
+    Some(buffer)
+}
+
+fn recycle_clamp_group_buffers(mut chunks: Vec<GroupChunk>) {
+    if chunks.is_empty() {
+        return;
+    }
+    {
+        let mut spare = CLAMP_GROUP_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let keep = chunks.len().min(IDLE_GROUP_CHUNKS - spare.len());
+        spare.extend(chunks.drain(..keep).map(|chunk| chunk.buffer));
+    }
+    if !chunks.is_empty() {
+        release_later(Box::new(chunks));
+    }
+}
+
+pub(crate) fn trim_idle_clamp_group_buffers() {
+    if clamp_group_pool_enabled() {
+        let spare = {
+            let mut pool = CLAMP_GROUP_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *pool)
+        };
+        if !spare.is_empty() {
+            release_later(Box::new(spare));
+        }
+    }
+}
+
 /// A buffer of group passes' outputs, and whether a pass of this recording
 /// left it readable as arguments (else it is common).
 struct GroupChunk {
     buffer: ID3D12Resource,
     readable: bool,
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12 and VICTORY_CLAMP_GROUP_BUFFER_POOL=1"]
+fn reset_recycles_clamp_group_output_for_a_different_list() {
+    assert!(clamp_group_pool_enabled());
+    let host = host().expect("D3D12 host");
+    trim_idle_clamp_group_buffers();
+    crate::indirect::with_clamp_sync(false, || {
+        let record = |list: &HostList, x: u32| {
+            let (source, data) = host.shared_buffer(64 << 10).unwrap();
+            // SAFETY: this buffer has never been submitted and its mapped
+            // storage has room for three aligned dispatch arguments.
+            let address = unsafe {
+                data.cast::<[u32; 3]>().write([x, 2, 3]);
+                source.GetGPUVirtualAddress()
+            };
+            let (seat, opened) = list
+                .clamp_group_seat((&source, address), (address, 12), Vec::new)
+                .expect("a clamp group");
+            assert!(opened);
+            list.clamp_group_join(&seat, address, (2, 12)).unwrap()
+        };
+        let read = |(buffer, offset): &(ID3D12Resource, u64)| {
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: the list ran to completion and wrote the 12-byte
+            // dispatch record at an aligned in-bounds offset.
+            unsafe {
+                buffer.Map(0, None, Some(&mut mapped)).unwrap();
+                let words = mapped.cast::<u8>().add(*offset as usize).cast::<[u32; 3]>().read();
+                buffer.Unmap(0, None);
+                words
+            }
+        };
+
+        let first = host.new_list().unwrap();
+        let first_output = record(&first, 7);
+        first.close();
+        host.execute(&[&first]);
+        assert_eq!(read(&first_output), [7, 2, 3]);
+
+        // A closed, executed list can still be resubmitted. Keep its buffer
+        // separate from the next recording until its allocator resets.
+        let second = host.new_list().unwrap();
+        let second_output = record(&second, 11);
+        assert_ne!(first_output.0.as_raw(), second_output.0.as_raw());
+        host.execute(&[&first]);
+        assert_eq!(read(&first_output), [7, 2, 3]);
+        first.reset();
+
+        let third = host.new_list().unwrap();
+        let third_output = record(&third, 13);
+        assert_eq!(first_output.0.as_raw(), third_output.0.as_raw());
+        assert_ne!(second_output.0.as_raw(), third_output.0.as_raw());
+        second.close();
+        third.close();
+        host.execute(&[&second, &third]);
+        assert_eq!(read(&second_output), [11, 2, 3]);
+        assert_eq!(read(&third_output), [13, 2, 3]);
+        second.reset();
+        third.reset();
+    });
+    trim_idle_clamp_group_buffers();
+    assert!(CLAMP_GROUP_SPARE.lock().unwrap().is_empty());
+    // SAFETY: plain query of the live host device.
+    assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
 }
 
 /// A group pass recorded in a list, which executions recorded after it
@@ -4316,7 +4430,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         self.timed.lock().unwrap_or_else(|e| e.into_inner()).take();
         self.trim_scratch();
-        self.reset_hoisted_clamps();
+        let clamp_groups = self.reset_hoisted_clamps();
         self.reset_inline_arguments();
         self.marked.store(false, Ordering::Relaxed);
         self.work.store(0, Ordering::Relaxed);
@@ -4334,6 +4448,10 @@ impl HostList {
         for back in texture_backs {
             back.recycle();
         }
+        // Close returned submitted group output to COMMON (or left it in
+        // COMMON with narrow barriers). An unsubmitted list ran no moves.
+        // Only after Reset can a different list record into these buffers.
+        recycle_clamp_group_buffers(clamp_groups);
         self.changed_deferred();
     }
 
@@ -5329,9 +5447,9 @@ impl HostList {
         crate::indirect::note_barriers(barriers.len());
     }
 
-    /// Resets hoisted clamp tracking after the list finishes running, keeping
-    /// the chunks needed by the last cycle (plus one) for zero-allocation reuse.
-    fn reset_hoisted_clamps(&self) {
+    /// Resets hoisted clamp tracking after the list finishes running. Returns
+    /// opt-in group output buffers for recycling once the command list resets.
+    fn reset_hoisted_clamps(&self) -> Vec<GroupChunk> {
         if let Some(Some((_, data))) = self.budget.get() {
             // SAFETY: the list's own mapped budget word; the list is not
             // running. Cleared so a list reset unsubmitted counts nothing.
@@ -5346,7 +5464,7 @@ impl HostList {
             }
             BUDGET_SPENT[1].fetch_max(spent, Ordering::Relaxed);
         }
-        let (spent_chunks, spent_oversized) = {
+        let ((spent_chunks, spent_oversized), group_buffers) = {
             let mut clamps = self.clamps.lock().unwrap_or_else(|e| e.into_inner());
             clamps.pending.clear();
             clamps.budget_gpu = 0;
@@ -5354,22 +5472,21 @@ impl HostList {
             clamps.cut = false;
             // A list reset unclosed ran none of its passes: all common.
             clamps.group = None;
-            clamps
-                .group_chunks
-                .iter_mut()
-                .for_each(|c| c.readable = false);
-            let kept = (clamps.group_current + 2).min(clamps.group_chunks.len());
-            let spent_groups: Vec<ID3D12Resource> = clamps
-                .group_chunks
-                .split_off(kept)
-                .into_iter()
-                .map(|c| c.buffer)
-                .collect();
-            if !spent_groups.is_empty() {
-                release_later(Box::new(spent_groups));
-            }
+            let group_buffers = if !clamps.group_chunks.is_empty() && clamp_group_pool_enabled() {
+                std::mem::take(&mut clamps.group_chunks)
+            } else {
+                for chunk in &mut clamps.group_chunks {
+                    chunk.readable = false;
+                }
+                let kept = (clamps.group_current + 2).min(clamps.group_chunks.len());
+                let spent = clamps.group_chunks.split_off(kept);
+                if !spent.is_empty() {
+                    release_later(Box::new(spent));
+                }
+                Vec::new()
+            };
             (clamps.group_current, clamps.group_used) = (0, 0);
-            clamps.arena.reset()
+            (clamps.arena.reset(), group_buffers)
         };
         if !spent_chunks.is_empty() {
             release_later(Box::new(spent_chunks));
@@ -5377,6 +5494,7 @@ impl HostList {
         if !spent_oversized.is_empty() {
             release_later(Box::new(spent_oversized));
         }
+        group_buffers
     }
 
     /// Resets the inline indirect argument scratch arena after the list
@@ -5893,10 +6011,7 @@ impl HostList {
             (clamps.group_current, clamps.group_used) = (clamps.group_current + 1, 0);
         }
         if clamps.group_current == clamps.group_chunks.len() {
-            let (buffer, _) = host.shared_buffer(GROUP_CHUNK)?;
-            name(&buffer, || {
-                format!("indirect clamp groups {GROUP_CHUNK:#x}")
-            });
+            let buffer = take_clamp_group_buffer(host)?;
             clamps.group_chunks.push(GroupChunk {
                 buffer,
                 readable: false,
