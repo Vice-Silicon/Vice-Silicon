@@ -248,6 +248,47 @@ fn run_cases(
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
 }
 
+/// SCC reports signed overflow for the signed SOP2 adds/subtracts and the
+/// sign-extended SOPK immediate. Input is supplied at dispatch time.
+#[test]
+fn signed_scalar_arithmetic_sets_scc_on_overflow() {
+    let cases = [
+        (i32::MAX, 1),
+        (i32::MAX, -1),
+        (i32::MIN, 1),
+        (i32::MIN, -1),
+        (i32::MAX, i32::MAX),
+        (i32::MIN, i32::MIN),
+        (0, i32::MIN),
+        (-1, 1),
+        (0, 1),
+        (1, -1),
+        (0, 0),
+    ]
+    .map(|(a, b)| [a as u32, b as u32, 0, 0]);
+    type Overflow = fn(i32, i32) -> (i32, bool);
+    for (op, model) in [
+        (sop2(0x02, 0, 0, 1), i32::overflowing_add as Overflow),
+        (sop2(0x03, 0, 0, 1), i32::overflowing_sub),
+        (0xB780_0001, |a, _| a.overflowing_add(1)), // s_addk_i32 s0, 1
+        (0xB780_FFFF, |a, _| a.overflowing_add(-1)), // s_addk_i32 s0, -1
+    ] {
+        let shader = build_valu_cs(&[
+            op,
+            sop2(0x0A, 6, 129, 128), // s_cselect_b32 s6, 1, 0
+            vop1(1, 0, sgpr(6)),     // v_mov_b32 v0, s6
+        ]);
+        run_cases(&shader, &cases, |backend, _, [a, b, ..], got| {
+            let (_, overflow) = model(a as i32, b as i32);
+            assert_eq!(
+                got,
+                u32::from(overflow),
+                "{backend} {op:#x}, {a:#x}, {b:#x}"
+            );
+        });
+    }
+}
+
 #[test]
 fn scalar_quad_masks_pack_nibbles_and_set_scc() {
     let pack_words = |opcode: u32| {
