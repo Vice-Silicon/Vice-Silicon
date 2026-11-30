@@ -227,8 +227,8 @@ fn mirror(handle: u64) {
 /// Where [`sync_heaps`] spends its time, since the last frame report:
 /// [`SyncStat`]'s slots. Always counted (a few clock reads a page): the
 /// frame report's "heap views synced" phase is the largest of preparing.
-pub(crate) static SYNC_STATS: [std::sync::atomic::AtomicU64; 20] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 20];
+pub(crate) static SYNC_STATS: [std::sync::atomic::AtomicU64; 27] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 27];
 
 /// [`SYNC_STATS`]'s slots.
 #[derive(Clone, Copy)]
@@ -274,6 +274,27 @@ pub(crate) enum SyncStat {
     KeepUs,
     /// Microseconds noting what the slots view (`viewed.set_batch`).
     ViewedUs,
+    /// Batches the slots were made again in (`mirror_synced_batch`): a
+    /// page's each, or with batched heap syncs a sync's pages together.
+    Batches,
+    /// Microseconds keying a batch's records (the batch's views told apart).
+    KeyUs,
+    /// Microseconds publishing what the slots hold (`synced`, `ready`, the
+    /// non-zero bits) once made, a batch's reads forgotten included.
+    FinishUs,
+    /// Microseconds letting go of what the batch displaced and pinned
+    /// (`retire_all`, the view pins and the batch's own tables dropped).
+    ReleaseUs,
+    /// Of the slots made null: the title wrote zeros there.
+    NulledZeros,
+    /// Of the slots made null: the title wrote a record of ours there that
+    /// names no view (of a released resource) or one of the other heap kind;
+    /// the rest held other bytes of the title's.
+    NulledRecords,
+    /// Of the slots made (`VICTORY_VIEW_PROBE=1`): from the record an
+    /// earlier sync made them null from, the work a slot left as it was
+    /// while the title's bytes there were no record would have saved.
+    AsBefore,
 }
 
 /// Adds `n` to `stat`.
@@ -300,9 +321,10 @@ pub(crate) fn log_sync(frames: f64) {
     );
     tracing::info!(
         "heap slots made again per frame: holding that view already {:.0}, views created {:.0} ({:.1} ms{}), \
-         copied from one created in the same sync {:.0}, left null for draws {:.0}, made null {:.0}; ms: looking \
-         the views up and preparing them {:.1}, the slots' loop {:.1}, copying descriptors {:.1}, keeping what they \
-         view {:.1}, noting it {:.1}, the rest {:.1}",
+         copied from one created in the same sync {:.0}, left null for draws {:.0}, made null {:.0} (over zeros \
+         {:.0}, over a record naming no view of this heap {:.0}, over other bytes {:.0}){}; in {:.0} batches ({}); ms: keying them {:.1}, looking the views up and preparing them {:.1}, the slots' loop {:.1}, \
+         copying descriptors {:.1}, keeping what they view {:.1}, noting it {:.1}, publishing it {:.1}, letting go \
+         of what they held {:.1}, the rest {:.1}",
         per(s[8]),
         per(s[9]),
         ms(s[10]),
@@ -314,12 +336,32 @@ pub(crate) fn log_sync(frames: f64) {
         per(s[11]),
         per(s[12]),
         per(s[13]),
+        per(s[24]),
+        per(s[25]),
+        per(s[13].saturating_sub(s[24] + s[25])),
+        if view_probe() {
+            format!(
+                ", {:.0} made again from the record they were made null from",
+                per(s[26])
+            )
+        } else {
+            String::new()
+        },
+        per(s[20]),
+        if sync_batched() {
+            "a sync's pages of a heap together, VICTORY_SYNC_BATCH"
+        } else {
+            "a page each"
+        },
+        ms(s[21]),
         ms(s[16]),
         ms(s[17]),
         ms(s[15]),
         ms(s[18]),
         ms(s[19]),
-        ms(s[6].saturating_sub(s[15] + s[16] + s[17] + s[18] + s[19])),
+        ms(s[22]),
+        ms(s[23]),
+        ms(s[6].saturating_sub(s[15] + s[16] + s[17] + s[18] + s[19] + s[21] + s[22] + s[23])),
     );
 }
 
@@ -329,6 +371,29 @@ pub(crate) fn log_sync(frames: f64) {
 pub(crate) fn view_probe() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_VIEW_PROBE"))
+}
+
+/// Slots syncs made null and the record they had been made from, by heap
+/// and slot (`VICTORY_VIEW_PROBE=1`), bounded as [`SEEN`] is.
+static NULLED: std::sync::Mutex<Option<std::collections::HashMap<(u64, u32), u64>>> =
+    std::sync::Mutex::new(None);
+
+/// Notes that a sync made slot `index` of host heap `heap` null, which had
+/// been made from record `key` (`VICTORY_VIEW_PROBE=1`).
+pub(crate) fn note_nulled(heap: u64, index: u32, key: u64) {
+    let mut nulled = NULLED.lock().unwrap_or_else(|e| e.into_inner());
+    let nulled = nulled.get_or_insert_with(Default::default);
+    if nulled.len() > SEEN_MAX {
+        nulled.clear();
+    }
+    nulled.insert((heap, index), key);
+}
+
+/// Whether a sync making slot `index` of host heap `heap` from record `key`
+/// makes it from the record it was made null from (`VICTORY_VIEW_PROBE=1`).
+pub(crate) fn made_as_before(heap: u64, index: u32, key: u64) -> bool {
+    let mut nulled = NULLED.lock().unwrap_or_else(|e| e.into_inner());
+    nulled.as_mut().and_then(|n| n.remove(&(heap, index))) == Some(key)
 }
 
 /// The descriptors earlier syncs created (`VICTORY_VIEW_PROBE=1`), bounded:
@@ -345,6 +410,43 @@ pub(crate) fn seen_before(keys: &[u64]) -> u64 {
         seen.clear();
     }
     keys.iter().filter(|&&k| !seen.insert(k)).count() as u64
+}
+
+/// `VICTORY_SYNC_BATCH`: whether a heap sync makes the slots to make again
+/// of a heap's pages together, in batches of up to [`sync_batch_slots`],
+/// instead of a page's at a time. On by default; `=0` off (a page's at a
+/// time, as before); a number above 1 is the most slots a batch makes.
+///
+/// A world frame of Grand Theft Auto VI makes ~40,000 slots again over
+/// ~700 pages, 57 a page, and most of a page's batch was the batch's own
+/// cost: its tables and maps, the locks of the heap's slots, what they keep
+/// and view, the descriptor copy call, the publishing. Gathered, a repeated
+/// view is also created once a batch and copied to its other slots: in
+/// `descriptor::host::tests::bench_gta_heap_sync` under D3DMetal, 4,405
+/// views created a pass instead of 14,974.
+pub(crate) fn sync_batched() -> bool {
+    sync_batch_slots() > 0
+}
+
+/// The most slots a batched heap sync makes in one batch ([`sync_batched`];
+/// 0: a page's at a time). The heap's slot lock is held for a batch's
+/// making, which a title thread writing a view there waits on: 512 slots
+/// hold it ~0.3 ms, where a world frame's pages had 57 to make each, and a
+/// thread arriving meanwhile waits half of that on average.
+pub(crate) fn sync_batch_slots() -> usize {
+    static SLOTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    const DEFAULT: usize = 512;
+    *SLOTS.get_or_init(
+        || match std::env::var("VICTORY_SYNC_BATCH").ok().as_deref() {
+            Some("0") => 0,
+            Some(v) => v
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n > 1)
+                .unwrap_or(DEFAULT),
+            None => DEFAULT,
+        },
+    )
 }
 
 /// Mirrors what the title wrote into its shader-visible heaps without a
@@ -389,13 +491,16 @@ pub(crate) fn sync_heaps() {
     thread_local! {
         static SYNC_PAGE_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+    let batch_slots = sync_batch_slots();
+    let batched = batch_slots > 0;
     let sync_range = |host: &host::HostHeap,
                       count: u32,
                       start: u64,
                       step: u64,
                       range_from: usize,
                       range_to: usize,
-                      bytes: &[u8]| {
+                      bytes: &[u8],
+                      gathered: &mut Vec<(u32, [u32; 3])>| {
         let (first, last) = (
             (range_from as u64 - start) / step,
             (range_to as u64 - start).div_ceil(step),
@@ -408,16 +513,36 @@ pub(crate) fn sync_heaps() {
         crate::copystat::add(crate::copystat::C::SyncSlots, last.saturating_sub(first));
         sync_stat(SyncStat::Slots, last.saturating_sub(first));
         let checking = std::time::Instant::now();
-        host.sync_slots_bytes(
-            first as u32,
-            last as u32,
-            start,
-            step,
-            range_from as u64,
-            bytes,
-        );
+        if batched {
+            host.sync_slots_bytes_gathered(
+                first as u32,
+                last as u32,
+                start,
+                step,
+                range_from as u64,
+                bytes,
+                gathered,
+            );
+        } else {
+            host.sync_slots_bytes(
+                first as u32,
+                last as u32,
+                start,
+                step,
+                range_from as u64,
+                bytes,
+            );
+        }
         sync_stat(SyncStat::CheckUs, checking.elapsed().as_micros() as u64);
     };
+    // Makes what a heap's pages gathered (batched syncs), timed as checking
+    // slots, as when each page made its own.
+    let make =
+        |host: &host::HostHeap, gathered: &mut Vec<(u32, [u32; 3])>, start: u64, step: u64| {
+            let making = std::time::Instant::now();
+            host.make_gathered(gathered, start, step);
+            sync_stat(SyncStat::CheckUs, making.elapsed().as_micros() as u64);
+        };
 
     const SUB_PAGE: usize = 4 << 10;
     let page_size = crate::watch::PAGE;
@@ -426,11 +551,14 @@ pub(crate) fn sync_heaps() {
     if page_buf.len() < page_size {
         page_buf.resize(page_size, 0);
     }
+    let mut gathered: Vec<(u32, [u32; 3])> = Vec::new();
     for (start, at, ranges) in work {
         for (from, to) in ranges {
             for page in (from & !(page_size - 1)..to).step_by(page_size) {
                 let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
                 if !heaps.iter().any(|&(s, _, h)| (s, h) == (start, at)) {
+                    // Gone: what it gathered goes with it.
+                    gathered.clear();
                     break;
                 }
                 // SAFETY: listed under the lock we hold, so not yet dropped.
@@ -457,7 +585,16 @@ pub(crate) fn sync_heaps() {
                 let read = crate::host::read_into(page as *const u8, &mut page_buf[..len]);
                 sync_stat(SyncStat::ReadUs, reading.elapsed().as_micros() as u64);
                 if read {
-                    sync_range(host, heap.desc.count, start, step, page, end, &page_buf[..len]);
+                    sync_range(
+                        host,
+                        heap.desc.count,
+                        start,
+                        step,
+                        page,
+                        end,
+                        &page_buf[..len],
+                        &mut gathered,
+                    );
                 } else {
                     for sub in (page & !(SUB_PAGE - 1)..end).step_by(SUB_PAGE) {
                         let (sub_from, sub_to) = (sub.max(page), (sub + SUB_PAGE).min(end));
@@ -471,11 +608,31 @@ pub(crate) fn sync_heaps() {
                                 sub_from,
                                 sub_to,
                                 &page_buf[..sub_len],
+                                &mut gathered,
                             );
                         }
                     }
                 }
+                // A batch's worth made while the heap is held alive here.
+                if gathered.len() >= batch_slots {
+                    make(host, &mut gathered, start, step);
+                }
             }
+        }
+        // The rest of the heap's, if it is still there.
+        if !gathered.is_empty() {
+            let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: listed under the lock we hold, so not yet dropped.
+            let listed = heaps
+                .iter()
+                .any(|&(s, _, h)| (s, h) == (start, at))
+                .then(|| unsafe { &*(at as *const Heap) });
+            if let Some(heap) = listed
+                && let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind))
+            {
+                make(host, &mut gathered, start, u64::from(step));
+            }
+            gathered.clear();
         }
     }
     SYNC_PAGE_BUF.with(|b| {
