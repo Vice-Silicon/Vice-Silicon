@@ -2673,6 +2673,10 @@ struct Deferred {
     has_textures: bool,
     has_title_copy: bool,
     has_gpu_writes: bool,
+    /// Explicit footprint commands which read title memory during
+    /// preparation or write it when the submission lands.
+    has_footprint_upload: bool,
+    has_footprint_readback: bool,
     /// Work done once the list has run, before the bottom-of-pipe writes
     /// (title memory shaders wrote at addresses they computed goes back).
     after: Vec<Box<dyn Fn() + Send>>,
@@ -5006,7 +5010,9 @@ impl HostList {
     /// Copies `len` bytes of title memory at `src` into the list's upload
     /// memory at `dst` when the list is submitted.
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
-        self.deferred()
+        let mut deferred = self.deferred();
+        deferred.has_footprint_upload = true;
+        deferred
             .copies
             .push(Step::Fill(dst as usize, src as usize, len));
     }
@@ -5381,6 +5387,27 @@ impl HostList {
     /// bottom-of-pipe writes.
     pub(crate) fn defer_after(&self, work: impl Fn() + Send + 'static) {
         self.deferred().after.push(Box::new(work));
+    }
+
+    /// A texture copy writes its footprint into title memory on landing.
+    pub(crate) fn defer_footprint_readback(&self, work: impl Fn() + Send + 'static) {
+        let mut deferred = self.deferred();
+        deferred.has_footprint_readback = true;
+        deferred.after.push(Box::new(work));
+    }
+
+    pub(crate) fn has_footprint_readback(&self) -> bool {
+        self.deferred().has_footprint_readback
+    }
+
+    /// CPU title copy, CPU footprint upload, and GPU footprint readback.
+    pub(crate) fn copy_ordering(&self) -> (bool, bool, bool) {
+        let deferred = self.deferred();
+        (
+            deferred.has_title_copy,
+            deferred.has_footprint_upload,
+            deferred.has_footprint_readback,
+        )
     }
 
     /// Keeps `what` alive until the list is reset, as `defer_after` would,

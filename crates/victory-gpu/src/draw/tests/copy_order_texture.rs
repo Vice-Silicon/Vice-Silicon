@@ -32,6 +32,134 @@ fn title_copy_changes_texture_with_separate_submissions() {
     copy_then_sample(Sequence::SeparateSubmissions, false);
 }
 
+#[test]
+fn footprint_upload_observes_a_readback_in_the_same_title_list() {
+    let Some(host) = gpu_host() else { return };
+    let _mode = ModeGuard::new(false, false);
+    const WIDTH: u32 = 4;
+    const HEIGHT: u32 = 4;
+    const FORMAT: u32 = 42; // DXGI_FORMAT_R32_UINT
+    const PITCH: u32 = 256;
+    const SIZE: usize = (PITCH * HEIGHT) as usize;
+    const PAD: u8 = 0x79;
+
+    let mut expected = [PAD; SIZE];
+    for row in 0..HEIGHT as usize {
+        for x in 0..WIDTH as usize {
+            let at = row * PITCH as usize + x * 4;
+            let texel = 0xabcd_0000_u32 | (row as u32) << 8 | x as u32;
+            expected[at..at + 4].copy_from_slice(&texel.to_le_bytes());
+        }
+    }
+    let mut stale = [PAD; SIZE];
+    for row in 0..HEIGHT as usize {
+        let at = row * PITCH as usize;
+        stale[at..at + 16].fill(0x31);
+    }
+    let footprint = |buffer| {
+        crate::list::CopyLocation::placed(
+            buffer,
+            crate::resource::PlacedFootprint::new(0, FORMAT, WIDTH, HEIGHT, PITCH),
+        )
+    };
+    let copy = |list, dst, src| {
+        type CopyTexture = extern "system" fn(
+            This,
+            *const crate::list::CopyLocation,
+            u32,
+            u32,
+            u32,
+            *const crate::list::CopyLocation,
+            *const [u32; 6],
+        );
+        slot::<CopyTexture>(list, 0x80)(list, &dst, 0, 0, 0, &src, null());
+    };
+
+    let mut stale_cases = Vec::new();
+    for (case, separate, same_list, prior_readback) in [
+        ("ordinary same-list uploads", false, true, false),
+        ("separate submissions", true, false, true),
+        ("multiple lists submitted together", false, false, true),
+        ("same title list", false, true, true),
+    ] {
+        let [upload, middle, output] = [(); 3].map(|()| crate::resource::test_buffer(SIZE as u64));
+        let [a, b] = [(); 2].map(|()| {
+            texture_at_address(
+                title_memory(1 << 16),
+                &texture_words(WIDTH, HEIGHT, FORMAT, 0, 4),
+            )
+        });
+        // SAFETY: the fixture owns these three separate live title buffers.
+        unsafe {
+            bytes(upload).cast::<[u8; SIZE]>().write(expected);
+            bytes(middle)
+                .cast::<[u8; SIZE]>()
+                .write(if prior_readback { stale } else { expected });
+            bytes(output).cast::<[u8; SIZE]>().write(stale);
+        }
+        let init = Commands::new();
+        let a_loc = crate::list::CopyLocation::whole(a);
+        let b_loc = crate::list::CopyLocation::whole(b);
+        copy(init.lists[0], a_loc, footprint(upload));
+        init.submit(&[0]);
+        init.drain();
+
+        let work = Commands::new();
+        let [first, second] = work.lists;
+        let consumer = if same_list { first } else { second };
+        if prior_readback {
+            copy(first, footprint(middle), a_loc);
+        } else {
+            copy(first, a_loc, footprint(upload));
+        }
+        copy(consumer, b_loc, footprint(middle));
+        copy(consumer, footprint(output), b_loc);
+        crate::host::tests::start_native_call_trace();
+        if separate {
+            work.submit(&[0]);
+            work.drain();
+            work.submit(&[1]);
+        } else {
+            work.submit(if same_list { &[0] } else { &[0, 1] });
+        }
+        work.drain();
+        let groups = crate::host::tests::take_native_call_trace();
+        assert!(groups.iter().all(|(_, waited)| *waited));
+        // SAFETY: submissions have completed and the original buffers are live.
+        let (landed, final_bytes) = unsafe {
+            (
+                bytes(middle).cast::<[u8; SIZE]>().read(),
+                bytes(output).cast::<[u8; SIZE]>().read(),
+            )
+        };
+        // SAFETY: plain device status query after the two GPU readbacks.
+        unsafe { host.device.GetDeviceRemovedReason() }.expect("texture copies must execute");
+        for object in [upload, middle, output, a, b] {
+            release_ref(object);
+        }
+        let differing =
+            |data: &[u8; SIZE]| data.iter().zip(&expected).filter(|(a, b)| a != b).count();
+        eprintln!(
+            "{case}: intermediate {} differing bytes, final {} differing bytes, final texel {:?}, waited groups {}",
+            differing(&landed),
+            differing(&final_bytes),
+            &final_bytes[..4],
+            groups.len()
+        );
+        assert!(
+            landed == expected,
+            "source GPU readback must reach title memory"
+        );
+        if final_bytes != expected || groups.len() != if prior_readback { 2 } else { 1 } {
+            stale_cases.push(case);
+        }
+    }
+    assert!(
+        stale_cases.is_empty(),
+        "footprint ordering check failed: {stale_cases:?}"
+    );
+}
+
 fn copy_then_sample(sequence: Sequence, aliased: bool) {
     let Some(host) = gpu_host() else { return };
     let _mode = ModeGuard::new(false, false);

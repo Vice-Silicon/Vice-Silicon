@@ -404,8 +404,8 @@ impl HeldTick {
     }
 }
 
-/// Runs an ordered queue piece in parts when deferred CPU copies need the
-/// work in an earlier segment to have landed before their preparation.
+/// Runs an ordered queue piece in parts when a deferred CPU copy or
+/// footprint upload needs an earlier segment to land before preparation.
 #[cfg(windows)]
 fn for_each_copy_ordered_part(
     segments: Vec<(std::sync::Arc<crate::host::HostList>, bool)>,
@@ -413,16 +413,23 @@ fn for_each_copy_ordered_part(
 ) {
     let mut boundaries = Vec::new();
     let mut checked = 0;
-    for (index, (list, _)) in segments.iter().enumerate().skip(1) {
-        if list.has_title_copy() {
-            if segments[checked..index]
+    let mut pending_readback = false;
+    for (index, (list, _)) in segments.iter().enumerate() {
+        let (title_copy, footprint_upload, readback) = list.copy_ordering();
+        let title_boundary = title_copy
+            && index > 0
+            && segments[checked..index]
                 .iter()
-                .any(|(prior, _)| prior.needs_completion_before_title_copy())
-            {
-                boundaries.push(index);
-            }
+                .any(|(prior, _)| prior.needs_completion_before_title_copy());
+        let footprint_boundary = footprint_upload && pending_readback;
+        if title_boundary || footprint_boundary {
+            boundaries.push(index);
+            pending_readback = false;
+        }
+        if title_copy || footprint_boundary {
             checked = index;
         }
+        pending_readback |= readback;
     }
     if boundaries.is_empty() {
         run(segments);

@@ -925,6 +925,23 @@ const COPY_DEST: u32 = 0x400;
 #[cfg(windows)]
 const COPY_SOURCE: u32 = 0x800;
 
+/// Closes the current host segment before a CPU copy whose source can
+/// change when that segment lands.
+#[cfg(windows)]
+fn split_before_cpu_copy(this: This, current: &crate::host::HostList) -> &crate::host::HostList {
+    let Some(next) = next_segment(this) else {
+        // Submitting the original segment would let the CPU copy overtake it.
+        crate::host::fail(format_args!("could not split host command list before a title copy"));
+    };
+    // SAFETY: this is a live title list passed to one of its methods.
+    let list = unsafe { &*this.cast::<List>() };
+    let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.flush_hdr_probe(current);
+    current.close();
+    state.cut(next);
+    next
+}
+
 /// `len` bytes at `offset` of a title buffer, if they are inside it.
 #[cfg(windows)]
 fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
@@ -947,21 +964,11 @@ fn record_title_copy(this: This, dst: *mut u8, src: *const u8, len: usize, overl
         return;
     }
     let Some(current) = host_list(this) else { return };
-    let mut into = current;
-    if current.needs_completion_before_title_copy() {
-        let Some(next) = next_segment(this) else {
-            // Submitting the original segment would make the CPU copy
-            // overtake the commands the segment already holds.
-            crate::host::fail(format_args!("could not split host command list before a title copy"));
-        };
-        // SAFETY: this is a live title list passed to one of its methods.
-        let list = unsafe { &*this.cast::<List>() };
-        let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.flush_hdr_probe(current);
-        current.close();
-        state.cut(next);
-        into = next;
-    }
+    let into = if current.needs_completion_before_title_copy() {
+        split_before_cpu_copy(this, current)
+    } else {
+        current
+    };
     if overlapping {
         into.defer_move(dst, src, len);
     } else {
@@ -1051,7 +1058,7 @@ extern "system" fn copy_texture_region(
         use windows::core::Interface;
         const FOOTPRINT: u32 = 1;
         // SAFETY: the title passes both locations (null is tolerated).
-        let (Some(list), Some(&dst), Some(&src)) =
+        let (Some(mut list), Some(&dst), Some(&src)) =
             (host_list(this), unsafe { dst.as_ref() }, unsafe {
                 src.as_ref()
             })
@@ -1075,6 +1082,11 @@ extern "system" fn copy_texture_region(
             let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
                 return;
             };
+            // The CPU fills staging. An earlier readback's title bytes
+            // do not exist until that segment lands.
+            if list.has_footprint_readback() {
+                list = split_before_cpu_copy(this, list);
+            }
             let Some((buffer, at, staging)) = list.upload(bytes) else {
                 return;
             };
@@ -1267,7 +1279,7 @@ pub(crate) fn read_back(list: &crate::host::HostList, dst: &CopyLocation, at: [u
         )
     };
     let (data, title) = (data as usize, title as usize);
-    list.defer_after(move || {
+    list.defer_footprint_readback(move || {
         for &(at, n) in &rows {
             let (at, n) = (at as usize, n as usize);
             let _writing = crate::watch::writing(title + at, n);
