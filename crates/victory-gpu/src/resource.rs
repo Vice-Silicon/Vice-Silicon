@@ -411,6 +411,20 @@ pub(crate) struct PlacedFootprint {
     pub(crate) row_pitch: u32,
 }
 
+#[cfg(windows)]
+impl From<PlacedFootprint> for crate::backend::TextureFootprint {
+    fn from(fp: PlacedFootprint) -> Self {
+        Self {
+            offset: fp.offset,
+            format: fp.format,
+            width: fp.width,
+            height: fp.height,
+            depth: fp.depth,
+            row_pitch: fp.row_pitch,
+        }
+    }
+}
+
 impl PlacedFootprint {
     /// A footprint at `offset` (tests).
     #[cfg(test)]

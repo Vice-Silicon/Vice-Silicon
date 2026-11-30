@@ -33,7 +33,10 @@ use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterato
 use rayon::slice::ParallelSliceMut;
 use windows::Win32::Graphics::Direct3D12::*;
 
-use crate::backend::HostMemory;
+use crate::backend::{
+    BufferState, HostCommands, HostMemory, HostTextures, TextureBox, TextureCopyLocation,
+    TextureFootprint, TextureState,
+};
 use crate::host::{HostList, host};
 use crate::object::This;
 use windows::core::Interface;
@@ -409,13 +412,7 @@ pub(crate) fn alias_copy(list: &HostList, from: This, to: This) -> bool {
     let new_source = list.alias_source_changed(&b, &a);
     let before = list.transition(from, COPY_SOURCE).map(|(texture, before)| {
         let state = crate::host::legal_state(&texture, COPY_SOURCE);
-        let barrier = crate::host::transition(
-            &texture,
-            D3D12_RESOURCE_STATES(before as i32),
-            D3D12_RESOURCE_STATES(state as i32),
-        );
-        // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        list.texture_barrier(&texture, TextureState(before), TextureState(state));
         before
     });
     if !new_source && before.is_none() {
@@ -459,32 +456,38 @@ pub(crate) fn alias_copy(list: &HostList, from: This, to: This) -> bool {
     list.keep(&buffer);
     crate::texture::host_writes(list, to);
     crate::list::ensure_state(list, to, COPY_DEST);
-    let place = |r: &ID3D12Resource, f: D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: a borrowed pointer the copy does not release.
-        pResource: unsafe { std::mem::transmute_copy(r) },
-        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: f },
-    };
-    let sub = |r: &ID3D12Resource, i: u32| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(r) },
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i },
-    };
-    let l = &list.list;
-    // SAFETY: an open list; live resources in the states named.
-    unsafe {
-        for i in 0..n {
-            l.CopyTextureRegion(&place(&buffer, fa[i as usize]), 0, 0, 0, &sub(&a, i), None);
+    fn place(r: &ID3D12Resource, f: D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> TextureCopyLocation<'_, ID3D12Resource> {
+        TextureCopyLocation::PlacedFootprint {
+            resource: r,
+            footprint: host_footprint(f),
         }
-        l.ResourceBarrier(&[crate::host::transition(
-            &buffer,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
-        )]);
-        for i in 0..n {
-            l.CopyTextureRegion(&sub(&b, i), 0, 0, 0, &place(&buffer, fb[i as usize]), None);
+    }
+    fn sub(r: &ID3D12Resource, i: u32) -> TextureCopyLocation<'_, ID3D12Resource> {
+        TextureCopyLocation::Subresource {
+            resource: r,
+            index: i,
         }
+    }
+    for i in 0..n {
+        list.copy_texture_region(
+            &place(&buffer, fa[i as usize]),
+            0,
+            0,
+            0,
+            &sub(&a, i),
+            None,
+        );
+    }
+    list.buffer_barrier(&buffer, BufferState::CopyDest, BufferState::CopySource);
+    for i in 0..n {
+        list.copy_texture_region(
+            &sub(&b, i),
+            0,
+            0,
+            0,
+            &place(&buffer, fb[i as usize]),
+            None,
+        );
     }
     ALIAS_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static LOGGED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
@@ -541,18 +544,28 @@ pub(crate) fn record_upload(
     copy: &Arc<crate::resource::HostTexture>,
     staging: &Staging,
     (buffer, at, subresources): &Upload,
-) -> Option<D3D12_RESOURCE_BARRIER> {
-    const COPY_DEST: u32 = 0x400;
-    const SHADER_RESOURCE: u32 = 0x40 | 0x80;
-    if let Some(b) = list.move_texture(copy, COPY_DEST) {
-        // SAFETY: an open list; the barrier names a live texture.
-        unsafe { list.list.ResourceBarrier(&[b]) };
+) -> Option<(ID3D12Resource, TextureState, TextureState)> {
+    if let Some((before, after)) = list.move_texture_states(copy, TextureState::COPY_DEST) {
+        list.texture_barrier(&copy.texture, before, after);
     }
     copies(list, &copy.texture, staging, (buffer, *at), subresources);
     list.keep(buffer);
     staging.uploads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     staging.copied.fetch_add(subresources.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    list.move_texture(copy, SHADER_RESOURCE)
+    list.move_texture_states(copy, TextureState::SHADER_RESOURCE)
+        .map(|(before, after)| (copy.texture.clone(), before, after))
+}
+
+fn host_footprint(footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> TextureFootprint {
+    let f = footprint.Footprint;
+    TextureFootprint {
+        offset: footprint.Offset,
+        format: f.Format.0 as u32,
+        width: f.Width,
+        height: f.Height,
+        depth: f.Depth,
+        row_pitch: f.RowPitch,
+    }
 }
 
 /// The uploads [`record_upload`] recorded into `resource`'s host texture
@@ -617,37 +630,26 @@ fn copies(
                 (gpu + footprint.Offset, len),
             );
         }
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(texture) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: i as u32,
-            },
+        let to = TextureCopyLocation::Subresource {
+            resource: texture,
+            index: i as u32,
         };
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: as above.
-            pResource: unsafe { std::mem::transmute_copy(buffer) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: *footprint,
-            },
+        let from = TextureCopyLocation::PlacedFootprint {
+            resource: buffer,
+            footprint: host_footprint(*footprint),
         };
         // Only the rows detiled: the staging buffer's other rows hold whatever
         // its last user left.
         let f = footprint.Footprint;
         let block = staging.layout.desc.block.max(1);
         match (&packed, band) {
-            (Some(band), _) => {
-                // SAFETY: an open list and a footprint containing the packed rows.
-                unsafe { list.list.CopyTextureRegion(&to, 0, band.top, 0, &from, None) };
-            }
+            (Some(band), _) => list.copy_texture_region(&to, 0, band.top, 0, &from, None),
             (None, Some(r)) if *r != (0..staging.rows[i]) => {
                 let (top, bottom) = (r.start * block, (r.end * block).min(f.Height));
                 if top >= bottom {
                     continue;
                 }
-                let rows = D3D12_BOX {
+                let rows = TextureBox {
                     left: 0,
                     top,
                     front: 0,
@@ -655,12 +657,9 @@ fn copies(
                     bottom,
                     back: f.Depth,
                 };
-                // SAFETY: an open list; both locations name live resources,
-                // and the box lies inside the footprint.
-                unsafe { list.list.CopyTextureRegion(&to, 0, top, 0, &from, Some(&rows)) };
+                list.copy_texture_region(&to, 0, top, 0, &from, Some(&rows));
             }
-            // SAFETY: an open list; both locations name live resources.
-            _ => unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) },
+            _ => list.copy_texture_region(&to, 0, 0, 0, &from, None),
         }
     }
 }

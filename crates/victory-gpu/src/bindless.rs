@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex};
 
-use crate::backend::HostGpu;
+use crate::backend::{HostGpu, HostTextures};
 use crate::census_fast::{Snapshot, SnapshotCache, UnorderedIndex};
 use crate::census_maps::{Hashing, RangesMap};
 use crate::descriptor::View;
@@ -1350,8 +1350,11 @@ pub(crate) fn uploads_for_slot(
         None
     };
     if !readable.is_empty() {
-        // SAFETY: an open list; the barriers name live textures.
-        unsafe { list.list.ResourceBarrier(&readable) };
+        let barriers: Vec<_> = readable
+            .iter()
+            .map(|(resource, before, after)| (resource, *before, *after))
+            .collect();
+        list.texture_barriers(&barriers);
     }
     list.close();
     uploads.dirty = recorded;

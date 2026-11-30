@@ -911,12 +911,29 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 /// Moves a title texture's host copy to `state` in the list, if needed.
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
-    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+    use crate::backend::{HostTextures, TextureState};
     if let Some((texture, before)) = list.transition(resource, state) {
         let state = crate::host::legal_state(&texture, state);
-        let barrier = crate::host::transition(&texture, State(before as i32), State(state as i32));
-        // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        list.texture_barrier(&texture, TextureState(before), TextureState(state));
+    }
+}
+
+#[cfg(windows)]
+fn host_copy_location<R>(
+    resource: &R,
+    kind: u32,
+    footprint: crate::resource::PlacedFootprint,
+) -> crate::backend::TextureCopyLocation<'_, R> {
+    if kind == 1 {
+        crate::backend::TextureCopyLocation::PlacedFootprint {
+            resource,
+            footprint: footprint.into(),
+        }
+    } else {
+        crate::backend::TextureCopyLocation::Subresource {
+            resource,
+            index: footprint.offset as u32,
+        }
     }
 }
 
@@ -1013,8 +1030,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::texture::host_writes(list, dst);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
-            // SAFETY: an open list and live textures.
-            unsafe { list.list.CopyResource(&to, &from) };
+            crate::backend::HostTextures::copy_texture_resource(list, &to, &from);
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -1054,8 +1070,7 @@ extern "system" fn copy_texture_region(
 ) {
     #[cfg(windows)]
     {
-        use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
-        use windows::core::Interface;
+        use crate::backend::{HostTextures, TextureBox};
         const FOOTPRINT: u32 = 1;
         // SAFETY: the title passes both locations (null is tolerated).
         let (Some(mut list), Some(&dst), Some(&src)) =
@@ -1071,11 +1086,10 @@ extern "system" fn copy_texture_region(
             }
             return;
         };
-        let mut from = src;
-        let _upload; // keeps the source alive while this call records it
+        let mut src_footprint = src.footprint;
         #[cfg(feature = "diagnostics")]
         let mut read = None;
-        if src.kind == FOOTPRINT {
+        let src_resource = if src.kind == FOOTPRINT {
             let Some(bytes) = src.footprint.bytes() else {
                 return;
             };
@@ -1093,14 +1107,13 @@ extern "system" fn copy_texture_region(
             // The list owns this mapped D3D12 upload buffer. Wine can report
             // its address as MEM_FREE, so use the host-upload path.
             list.defer_fill(staging, data, bytes as usize);
-            from.resource = buffer.as_raw().cast_const().cast();
-            from.footprint.offset = at;
+            src_footprint.offset = at;
             #[cfg(feature = "diagnostics")]
             {
                 // SAFETY: a live buffer.
                 read = Some((unsafe { buffer.GetGPUVirtualAddress() } + at, bytes));
             }
-            _upload = buffer;
+            buffer
         } else {
             let Some(texture) = crate::resource::host_resource(src.resource) else {
                 return;
@@ -1109,20 +1122,28 @@ extern "system" fn copy_texture_region(
                 crate::texture::upload(list, src.resource, &texture);
             }
             ensure_state(list, src.resource, COPY_SOURCE);
-            from.resource = texture.as_raw().cast_const().cast();
-        }
+            texture
+        };
         ensure_state(list, dst.resource, COPY_DEST);
         crate::texture::host_writes(list, dst.resource);
-        let mut to_location = dst;
-        to_location.resource = to.as_raw().cast_const().cast();
-        let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+        let to_location = host_copy_location(&to, dst.kind, dst.footprint);
+        let from_location = host_copy_location(&src_resource, src.kind, src_footprint);
+        // SAFETY: if non-null, `source_box` points to the caller's `[u32; 6]` box.
+        let copy_box = unsafe { source_box.as_ref() }.map(|b| TextureBox {
+            left: b[0],
+            top: b[1],
+            front: b[2],
+            right: b[3],
+            bottom: b[4],
+            back: b[5],
+        });
         #[cfg(feature = "diagnostics")]
         {
             let text = || {
-                // SAFETY: a live texture; the box is the title's or null.
-                let (d, b) = unsafe { (to.GetDesc(), host_box.map(|b| *b)) };
+                // SAFETY: a live texture.
+                let d = unsafe { to.GetDesc() };
                 format!(
-                    "copy to {:?} {}x{} f{} sub/kind {} at {x},{y},{z} from {:?} kind {} footprint {:?} box {b:?}",
+                    "copy to {:?} {}x{} f{} sub/kind {} at {x},{y},{z} from {:?} kind {} footprint {:?} box {copy_box:?}",
                     dst.resource,
                     d.Width,
                     d.Height,
@@ -1138,20 +1159,7 @@ extern "system" fn copy_texture_region(
                 None => list.note_op(text),
             }
         }
-        const _: () =
-            assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
-        // SAFETY: an open list; both locations in the host's layout, naming
-        // live resources; the box is the title's (same layout).
-        unsafe {
-            list.list.CopyTextureRegion(
-                (&raw const to_location).cast(),
-                x,
-                y,
-                z,
-                (&raw const from).cast(),
-                host_box,
-            )
-        };
+        list.copy_texture_region(&to_location, x, y, z, &from_location, copy_box.as_ref());
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1191,10 +1199,10 @@ static READ_BACK_PAIRS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex
 /// after its fence).
 #[cfg(windows)]
 pub(crate) fn read_back(list: &crate::host::HostList, dst: &CopyLocation, at: [u32; 3], src: &CopyLocation, source_box: *const [u32; 6]) {
+    use crate::backend::{HostTextures, TextureBox, TextureCopyLocation};
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_BOX, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
     };
-    use windows::core::Interface;
     macro_rules! refused {
         ($why:literal) => {{
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1237,10 +1245,21 @@ pub(crate) fn read_back(list: &crate::host::HostList, dst: &CopyLocation, at: [u
         crate::texture::upload(list, src.resource, &texture);
     }
     ensure_state(list, src.resource, COPY_SOURCE);
-    let (mut to, mut from) = (*dst, *src);
-    to.resource = buffer.as_raw().cast_const().cast();
-    to.footprint.offset = 0;
-    from.resource = texture.as_raw().cast_const().cast();
+    let mut to_footprint = dst.footprint;
+    to_footprint.offset = 0;
+    let to = TextureCopyLocation::PlacedFootprint {
+        resource: &buffer,
+        footprint: to_footprint.into(),
+    };
+    let from = host_copy_location(&texture, src.kind, src.footprint);
+    let copy_box = b.map(|b| TextureBox {
+        left: b.left,
+        top: b.top,
+        front: b.front,
+        right: b.right,
+        bottom: b.bottom,
+        back: b.back,
+    });
     #[cfg(feature = "diagnostics")]
     {
         let text = || {
@@ -1266,18 +1285,7 @@ pub(crate) fn read_back(list: &crate::host::HostList, dst: &CopyLocation, at: [u
         }
         list.note_op(text);
     }
-    // SAFETY: an open list; both locations in the host's layout, naming live
-    // resources; the region lies in the footprint (checked).
-    unsafe {
-        list.list.CopyTextureRegion(
-            (&raw const to).cast(),
-            at[0],
-            at[1],
-            at[2],
-            (&raw const from).cast(),
-            b.map(std::ptr::from_ref),
-        )
-    };
+    list.copy_texture_region(&to, at[0], at[1], at[2], &from, copy_box.as_ref());
     let (data, title) = (data as usize, title as usize);
     list.defer_footprint_readback(move || {
         for &(at, n) in &rows {

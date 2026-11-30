@@ -1858,7 +1858,7 @@ fn show(planes: u32, found: &[Vec<This>], sdr_alternate: bool, drained: bool) {
             crate::resource::host_transition(*o, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before)
         });
         let overlay = other.as_ref().zip(overlay_state).map(|((_, t), s)| (t, s));
-        let shown = host.present(&texture, state, overlay, frame);
+        let shown = crate::backend::HostPresent::present(host, &texture, state, overlay, frame);
         black_frame = shown.unwrap_or(false);
         if let Some(((o, _), s)) = other.as_ref().zip(overlay_state) {
             crate::resource::host_transition(*o, s);

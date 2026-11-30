@@ -413,12 +413,36 @@ mod tests {
             let result = result_texture(&host.device, u64::from(w), h, format).unwrap();
             compositor.record(&host.device, &run.list, (&picture, format),
                 blend.then_some((&overlay, format)), &result, format);
+            use crate::backend::{
+                HostTextures, TextureCopyLocation, TextureFootprint, TextureState,
+            };
             let back = buffer(D3D12_HEAP_TYPE_READBACK, u64::from(stride) * u64::from(h), D3D12_RESOURCE_STATE_COPY_DEST);
-            // SAFETY: live resources and a destination covering the full output.
-            unsafe {
-                run.list.ResourceBarrier(&[transition(&result, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                run.list.CopyTextureRegion(&rows(&back, w, h), 0, 0, 0, &whole(&result), None);
-            }
+            run.texture_barrier(
+                &result,
+                TextureState::UNORDERED_ACCESS,
+                TextureState::COPY_SOURCE,
+            );
+            run.copy_texture_region(
+                &TextureCopyLocation::PlacedFootprint {
+                    resource: &back,
+                    footprint: TextureFootprint {
+                        offset: 0,
+                        format: format.0 as u32,
+                        width: w,
+                        height: h,
+                        depth: 1,
+                        row_pitch: stride,
+                    },
+                },
+                0,
+                0,
+                0,
+                &TextureCopyLocation::Subresource {
+                    resource: &result,
+                    index: 0,
+                },
+                None,
+            );
             run.close();
             host.execute(&[&run]);
             let mut data = std::ptr::null_mut();

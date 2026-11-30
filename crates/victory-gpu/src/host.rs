@@ -17,7 +17,9 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::backend::{
-    BufferState, HostCommands, HostCompute, HostGpu, HostMemory, HostPipelines, TitleBuffer,
+    BackendKind, BufferState, HostBackend, HostCommands, HostCompute, HostGpu, HostMemory,
+    HostPipelines, HostPresent, HostTextures, TextureBox, TextureCopyLocation, TextureState,
+    TitleBuffer,
 };
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -131,6 +133,7 @@ struct PreparedSubmission {
 }
 
 pub(crate) struct Host {
+    backend: BackendKind,
     pub(crate) device: ID3D12Device,
     /// The direct queue; a new one replaces it when it stops running work
     /// ([`Host::lost`]).
@@ -532,6 +535,20 @@ pub(crate) fn host() -> Option<&'static Host> {
 }
 
 fn create() -> windows::core::Result<Host> {
+    let requested = BackendKind::from_env();
+    let backend = match requested {
+        BackendKind::D3D12 => BackendKind::D3D12,
+        BackendKind::Metal => {
+            tracing::warn!(
+                env = BackendKind::ENV,
+                requested = requested.as_str(),
+                active = BackendKind::D3D12.as_str(),
+                "Metal backend is not wired yet; falling back to D3D12"
+            );
+            BackendKind::D3D12
+        }
+    };
+    tracing::info!(backend = backend.as_str(), "selected host GPU backend");
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
@@ -661,6 +678,7 @@ fn create() -> windows::core::Result<Host> {
             Err(e) => tracing::debug!(error = %e, "multiply-add fusing not checked"),
         }
         Ok(Host {
+            backend,
             device,
             queue: Mutex::new(queue),
             async_queue: OnceLock::new(),
@@ -4404,18 +4422,30 @@ impl HostList {
     }
 
     /// [`HostList::transition`] for a host texture of ours (a twin's
+    /// plane), returning the raw before/after [`TextureState`] pair when a
+    /// barrier is needed.
+    pub(crate) fn move_texture_states(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        wanted: TextureState,
+    ) -> Option<(TextureState, TextureState)> {
+        let wanted = copy.legal_state(wanted.0);
+        let before = self.track(copy, wanted)?;
+        Some((TextureState(before), TextureState(wanted)))
+    }
+
+    /// [`HostList::transition`] for a host texture of ours (a twin's
     /// plane), without twins: the barrier to record, if one is needed.
     pub(crate) fn move_texture(
         &self,
         copy: &std::sync::Arc<crate::resource::HostTexture>,
         wanted: u32,
     ) -> Option<D3D12_RESOURCE_BARRIER> {
-        let wanted = copy.legal_state(wanted);
-        let before = self.track(copy, wanted)?;
+        let (before, after) = self.move_texture_states(copy, TextureState(wanted))?;
         Some(transition(
             &copy.texture,
-            D3D12_RESOURCE_STATES(before as i32),
-            D3D12_RESOURCE_STATES(wanted as i32),
+            D3D12_RESOURCE_STATES(before.0 as i32),
+            D3D12_RESOURCE_STATES(after.0 as i32),
         ))
     }
 
@@ -7577,6 +7607,26 @@ impl HostPipelines for Host {
     }
 }
 
+impl HostPresent for Host {
+    type Texture = ID3D12Resource;
+
+    fn present(
+        &self,
+        texture: &ID3D12Resource,
+        state: u32,
+        overlay: Option<(&ID3D12Resource, u32)>,
+        frame: u64,
+    ) -> Option<bool> {
+        Host::present(self, texture, state, overlay, frame)
+    }
+}
+
+impl HostBackend for Host {
+    fn kind(&self) -> BackendKind {
+        self.backend
+    }
+}
+
 fn d3d_buffer_state(state: BufferState) -> D3D12_RESOURCE_STATES {
     match state {
         BufferState::Common => D3D12_RESOURCE_STATE_COMMON,
@@ -7708,6 +7758,91 @@ impl HostCompute for HostList {
     fn dispatch(&self, x: u32, y: u32, z: u32) {
         // SAFETY: an open command list with bound pipeline and root arguments.
         unsafe { self.list.Dispatch(x, y, z) };
+    }
+}
+
+fn d3d_copy_location(location: &TextureCopyLocation<'_, ID3D12Resource>) -> D3D12_TEXTURE_COPY_LOCATION {
+    match *location {
+        TextureCopyLocation::Subresource { resource, index } => D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the copy command never releases.
+            pResource: unsafe { std::mem::transmute_copy(resource) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
+        },
+        TextureCopyLocation::PlacedFootprint { resource, footprint } => D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(resource) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: footprint.offset,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT(footprint.format as i32),
+                        Width: footprint.width,
+                        Height: footprint.height,
+                        Depth: footprint.depth,
+                        RowPitch: footprint.row_pitch,
+                    },
+                },
+            },
+        },
+    }
+}
+
+impl HostTextures for HostList {
+    type Resource = ID3D12Resource;
+
+    fn texture_barriers(&self, transitions: &[(&ID3D12Resource, TextureState, TextureState)]) {
+        if transitions.is_empty() {
+            return;
+        }
+        let barriers: Vec<_> = transitions
+            .iter()
+            .map(|&(resource, before, after)| {
+                transition(
+                    resource,
+                    D3D12_RESOURCE_STATES(before.0 as i32),
+                    D3D12_RESOURCE_STATES(after.0 as i32),
+                )
+            })
+            .collect();
+        // SAFETY: an open command list and live textures.
+        unsafe {
+            self.list.ResourceBarrier(&barriers);
+        }
+    }
+
+    fn copy_texture_region(
+        &self,
+        dst: &TextureCopyLocation<'_, ID3D12Resource>,
+        x: u32,
+        y: u32,
+        z: u32,
+        src: &TextureCopyLocation<'_, ID3D12Resource>,
+        src_box: Option<&TextureBox>,
+    ) {
+        let dst = d3d_copy_location(dst);
+        let src = d3d_copy_location(src);
+        let host_box = src_box.map(|b| D3D12_BOX {
+            left: b.left,
+            top: b.top,
+            front: b.front,
+            right: b.right,
+            bottom: b.bottom,
+            back: b.back,
+        });
+        // SAFETY: an open command list and live resources described by `dst` and `src`.
+        unsafe {
+            self.list
+                .CopyTextureRegion(&dst, x, y, z, &src, host_box.as_ref().map(std::ptr::from_ref));
+        }
+    }
+
+    fn copy_texture_resource(&self, dst: &ID3D12Resource, src: &ID3D12Resource) {
+        // SAFETY: an open command list and live textures.
+        unsafe {
+            self.list.CopyResource(dst, src);
+        }
     }
 }
 
@@ -11131,5 +11266,173 @@ void main(uint3 id : SV_DispatchThreadID) {
             std::slice::from_raw_parts(readback_ptr.cast::<u32>(), 4)
         };
         assert_eq!(got, &[200, 201, 202, 203]);
+    }
+
+    #[test]
+    fn host_textures_copy_and_barrier_roundtrip() {
+        use crate::backend::{
+            HostCommands, HostGpu, HostMemory, HostTextures, TextureBox, TextureCopyLocation,
+            TextureFootprint, TextureState,
+        };
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+
+        let Some(host) = super::host() else {
+            return;
+        };
+        let _mode = super::ModeGuard::new(false, false);
+
+        const W: u32 = 4;
+        const H: u32 = 4;
+        const ROW_PITCH: u32 = 256;
+        const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(W),
+            Height: H,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..Default::default()
+        };
+        let default_heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let mut tex_a: Option<ID3D12Resource> = None;
+        let mut tex_b: Option<ID3D12Resource> = None;
+        // SAFETY: plain 4x4 RGBA8 default textures.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &tex_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tex_a)
+                .unwrap();
+            host.device
+                .CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &tex_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut tex_b)
+                .unwrap();
+        }
+        let (tex_a, tex_b) = (tex_a.unwrap(), tex_b.unwrap());
+
+        let bytes = u64::from(ROW_PITCH) * u64::from(H);
+        let (upload, upload_ptr) = host.upload_buffer(bytes).expect("upload buffer");
+        let (readback, readback_ptr) = host.readback_buffer(bytes).expect("readback buffer");
+        let footprint = TextureFootprint {
+            offset: 0,
+            format: FORMAT.0 as u32,
+            width: W,
+            height: H,
+            depth: 1,
+            row_pitch: ROW_PITCH,
+        };
+
+        // Write distinct pixels into rows 0..H of the upload footprint.
+        // SAFETY: `upload_ptr` and `readback_ptr` are mapped `bytes`-byte buffers owned by this test.
+        unsafe {
+            std::ptr::write_bytes(readback_ptr, 0, bytes as usize);
+            for y in 0..H {
+                for x in 0..W {
+                    let pixel = [0x10 + x as u8, 0x20 + y as u8, 0x30, 0xFF];
+                    std::ptr::copy_nonoverlapping(
+                        pixel.as_ptr(),
+                        upload_ptr.add((y * ROW_PITCH + x * 4) as usize),
+                        4,
+                    );
+                }
+            }
+        }
+
+        let list = host.new_list().expect("new list");
+        let partial = TextureBox { left: 0, top: 0, front: 0, right: W, bottom: 2, back: 1 };
+        let bottom = TextureBox { left: 0, top: 2, front: 0, right: W, bottom: H, back: 1 };
+        list.copy_texture_region(
+            &TextureCopyLocation::Subresource { resource: &tex_a, index: 0 },
+            0,
+            0,
+            0,
+            &TextureCopyLocation::PlacedFootprint { resource: &upload, footprint },
+            Some(&partial),
+        );
+        list.copy_texture_region(
+            &TextureCopyLocation::Subresource { resource: &tex_a, index: 0 },
+            0,
+            2,
+            0,
+            &TextureCopyLocation::PlacedFootprint { resource: &upload, footprint },
+            Some(&bottom),
+        );
+        list.texture_barriers(&[
+            (&tex_a, TextureState::COPY_DEST, TextureState::COPY_SOURCE),
+            (&tex_b, TextureState::COMMON, TextureState::COPY_DEST),
+        ]);
+        list.copy_texture_resource(&tex_b, &tex_a);
+        list.texture_barrier(&tex_b, TextureState::COPY_DEST, TextureState::COPY_SOURCE);
+        list.copy_texture_region(
+            &TextureCopyLocation::PlacedFootprint { resource: &readback, footprint },
+            0,
+            0,
+            0,
+            &TextureCopyLocation::Subresource { resource: &tex_b, index: 0 },
+            None,
+        );
+        HostCommands::close(&list);
+        host.execute(&[&list]);
+
+        for y in 0..H {
+            for x in 0..W {
+                // SAFETY: `host.execute` waited for completion; offset is within `bytes`.
+                let got = unsafe {
+                    std::slice::from_raw_parts(readback_ptr.add((y * ROW_PITCH + x * 4) as usize), 4)
+                };
+                assert_eq!(got, &[0x10 + x as u8, 0x20 + y as u8, 0x30, 0xFF], "pixel ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn host_present_rejects_unpresentable_format_without_window() {
+        use crate::backend::HostPresent;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+
+        let Some(host) = super::host() else {
+            return;
+        };
+        let _mode = super::ModeGuard::new(false, false);
+
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_UINT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let mut tex: Option<ID3D12Resource> = None;
+        // SAFETY: plain 4x4 R32_UINT texture, never opened in a swap chain.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut tex)
+                .unwrap();
+        }
+        let tex = tex.unwrap();
+        assert_eq!(HostPresent::present(host, &tex, 0, None, 1), None);
+    }
+
+    #[test]
+    fn host_backend_defaults_to_d3d12() {
+        use crate::backend::{BackendKind, HostBackend};
+
+        let Some(host) = super::host() else {
+            return;
+        };
+        assert_eq!(host.kind(), BackendKind::D3D12);
+        assert_eq!(host.name(), "d3d12");
     }
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::backend::{HostGpu, HostMemory};
+use crate::backend::{HostGpu, HostMemory, HostTextures};
 use std::collections::BTreeMap;
 
 const PAGE: usize = crate::watch::PAGE;
@@ -96,9 +96,8 @@ fn check_uploads(
     assert_eq!(staging.footprints[0].Footprint.RowPitch as usize, row_bytes);
 
     let record = |list: &HostList, upload: &Upload| {
-        if let Some(barrier) = record_upload(list, &texture, &staging, upload) {
-            // SAFETY: an open list and a retained texture.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
+        if let Some((resource, before, after)) = record_upload(list, &texture, &staging, upload) {
+            list.texture_barrier(&resource, before, after);
         }
     };
     let initial = host.new_list().expect("initial upload list");

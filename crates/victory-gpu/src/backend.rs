@@ -21,11 +21,79 @@
 //!   (`docs/backend.md`, step 4).
 //! - [`HostCompute`]: compute root signatures, pipelines, root arguments, and
 //!   dispatches.
+//! - [`HostTextures`]: texture copies (subresource, placed footprint, and
+//!   whole resource) and texture state barriers.
+//! - [`HostPresent`]: presenting rendered frames and optional UI overlays
+//!   (`docs/backend.md`, step 5).
+//! - [`HostBackend`] / [`BackendKind`]: selecting the active host backend via
+//!   `VICTORY_HOST` (`d3d12` default, `metal` planned).
 //!
-//! Not yet: draws, graphics bindings, descriptor table bindings, texture copies
-//! and barriers (`HostList::list` is still a D3D12 command list), descriptor
-//! heaps and views, graphics pipelines and archives, textures, and presentation.
+//! Not yet: draws, graphics bindings, descriptor table bindings, clear
+//! operations, descriptor heaps and views, graphics pipelines and archives,
+//! and GPU texture detiling.
 //! `docs/backend.md` lists the order they are meant to follow in.
+
+/// Host GPU backend selected by `VICTORY_HOST` (`docs/backend.md`, step 6).
+///
+/// D3D12 stays the default while the Metal backend is built out behind the
+/// traits in this module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum BackendKind {
+    #[default]
+    D3D12,
+    Metal,
+}
+
+impl BackendKind {
+    /// Environment variable selecting the host backend (`d3d12` or `metal`).
+    pub(crate) const ENV: &str = "VICTORY_HOST";
+
+    /// Canonical lowercase backend name (`"d3d12"` or `"metal"`).
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::D3D12 => "d3d12",
+            Self::Metal => "metal",
+        }
+    }
+
+    /// Reads [`Self::ENV`], defaulting to [`BackendKind::D3D12`] when unset,
+    /// empty, or unrecognized.
+    pub(crate) fn from_env() -> Self {
+        Self::parse_os(std::env::var_os(Self::ENV).as_deref())
+    }
+
+    /// Parses a `VICTORY_HOST` value (`"d3d12"` / `"d3d"` or `"metal"` /
+    /// `"mtl"`, ASCII case-insensitive, trimmed), falling back to D3D12.
+    pub(crate) fn parse_os(value: Option<&std::ffi::OsStr>) -> Self {
+        let Some(raw) = value.and_then(|v| v.to_str()) else {
+            return Self::D3D12;
+        };
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "d3d12" | "d3d" => Self::D3D12,
+            "metal" | "mtl" => Self::Metal,
+            other => {
+                tracing::warn!(
+                    value = other,
+                    env = Self::ENV,
+                    "unknown host backend; defaulting to d3d12"
+                );
+                Self::D3D12
+            }
+        }
+    }
+}
+
+/// Identifies the active host GPU backend (`docs/backend.md`, step 6).
+#[allow(dead_code)]
+pub(crate) trait HostBackend: Send + Sync {
+    /// Active backend implementation.
+    fn kind(&self) -> BackendKind;
+
+    /// Canonical lowercase name of the active backend.
+    fn name(&self) -> &'static str {
+        self.kind().as_str()
+    }
+}
 
 /// The host GPU: what it can run, its command lists, and its submissions.
 pub(crate) trait HostGpu: Send + Sync {
@@ -368,10 +436,144 @@ pub(crate) trait HostCompute {
     fn dispatch(&self, x: u32, y: u32, z: u32);
 }
 
+/// D3D12 resource state bits for a host texture barrier.
+///
+/// Wraps the state bitmask directly so arbitrary tracked read-state
+/// combinations pass through unchanged until non-D3D12 hosts translate them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TextureState(pub(crate) u32);
+
+#[allow(dead_code)]
+impl TextureState {
+    pub(crate) const COMMON: Self = Self(0);
+    pub(crate) const UNORDERED_ACCESS: Self = Self(0x8);
+    pub(crate) const NON_PIXEL_SHADER_RESOURCE: Self = Self(0x40);
+    pub(crate) const PIXEL_SHADER_RESOURCE: Self = Self(0x80);
+    pub(crate) const SHADER_RESOURCE: Self = Self(0x40 | 0x80);
+    pub(crate) const COPY_DEST: Self = Self(0x400);
+    pub(crate) const COPY_SOURCE: Self = Self(0x800);
+}
+
+/// A placed texture subresource footprint inside a host buffer, matching
+/// D3D12's `D3D12_PLACED_SUBRESOURCE_FOOTPRINT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TextureFootprint {
+    pub(crate) offset: u64,
+    pub(crate) format: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
+    pub(crate) row_pitch: u32,
+}
+
+/// An axis-aligned sub-box within a texture or placed footprint, matching
+/// D3D12's `D3D12_BOX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TextureBox {
+    pub(crate) left: u32,
+    pub(crate) top: u32,
+    pub(crate) front: u32,
+    pub(crate) right: u32,
+    pub(crate) bottom: u32,
+    pub(crate) back: u32,
+}
+
+/// Which part of a host resource a texture copy reads from or writes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextureCopyLocation<'a, R> {
+    /// Subresource `index` of a host texture.
+    Subresource { resource: &'a R, index: u32 },
+    /// A linear texture footprint placed inside a host buffer.
+    PlacedFootprint {
+        resource: &'a R,
+        footprint: TextureFootprint,
+    },
+}
+
+/// Texture copies and texture state transitions recorded on a command list
+/// (`docs/backend.md`, step 1).
+#[allow(dead_code)]
+pub(crate) trait HostTextures {
+    /// A host texture or staging/readback buffer.
+    type Resource;
+
+    /// Moves a texture from `before` to `after`.
+    fn texture_barrier(
+        &self,
+        resource: &Self::Resource,
+        before: TextureState,
+        after: TextureState,
+    ) {
+        self.texture_barriers(&[(resource, before, after)]);
+    }
+
+    /// Batches texture state transitions into one host barrier call.
+    fn texture_barriers(&self, transitions: &[(&Self::Resource, TextureState, TextureState)]);
+
+    /// Copies `src` (subresource or placed buffer footprint) into `dst` at
+    /// texel coordinates `(x, y, z)`, optionally restricted to `src_box`.
+    fn copy_texture_region(
+        &self,
+        dst: &TextureCopyLocation<'_, Self::Resource>,
+        x: u32,
+        y: u32,
+        z: u32,
+        src: &TextureCopyLocation<'_, Self::Resource>,
+        src_box: Option<&TextureBox>,
+    );
+
+    /// Copies the whole `src` texture into `dst`.
+    fn copy_texture_resource(&self, dst: &Self::Resource, src: &Self::Resource);
+}
+
+/// Frame presentation onto the host output (`docs/backend.md`, step 5).
+#[allow(dead_code)]
+pub(crate) trait HostPresent: Send + Sync {
+    /// A host texture resource (`ID3D12Resource` under D3D12).
+    type Texture;
+
+    /// Presents `texture` (currently in `state`) for `frame`, optionally
+    /// blending `overlay` (with its state). Returns `None` when nothing was
+    /// presented, or `Some(black)` where diagnostics report black frames.
+    fn present(
+        &self,
+        texture: &Self::Texture,
+        state: u32,
+        overlay: Option<(&Self::Texture, u32)>,
+        frame: u64,
+    ) -> Option<bool>;
+}
+
 #[cfg(test)]
 mod command_tests {
-    use super::{BufferState, HostCommands, HostCompute};
+    use super::{
+        BufferState, HostCommands, HostCompute, HostTextures, TextureBox, TextureCopyLocation,
+        TextureFootprint, TextureState,
+    };
     use std::cell::RefCell;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum RecordedLocation {
+        Subresource { resource: u32, index: u32 },
+        PlacedFootprint { resource: u32, footprint: TextureFootprint },
+    }
+
+    impl From<&TextureCopyLocation<'_, u32>> for RecordedLocation {
+        fn from(loc: &TextureCopyLocation<'_, u32>) -> Self {
+            match *loc {
+                TextureCopyLocation::Subresource { resource, index } => Self::Subresource {
+                    resource: *resource,
+                    index,
+                },
+                TextureCopyLocation::PlacedFootprint { resource, footprint } => {
+                    Self::PlacedFootprint {
+                        resource: *resource,
+                        footprint,
+                    }
+                }
+            }
+        }
+    }
 
     #[derive(Debug, PartialEq, Eq)]
     enum Op {
@@ -390,6 +592,17 @@ mod command_tests {
         BufferBarriers {
             transitions: Vec<(u32, BufferState, BufferState)>,
             with_uav: bool,
+        },
+        TextureBarriers(Vec<(u32, TextureState, TextureState)>),
+        CopyTextureRegion {
+            dst: RecordedLocation,
+            at: [u32; 3],
+            src: RecordedLocation,
+            src_box: Option<TextureBox>,
+        },
+        CopyTextureResource {
+            dst: u32,
+            src: u32,
         },
         Close,
     }
@@ -446,6 +659,43 @@ mod command_tests {
         }
     }
 
+    impl HostTextures for RecordingList {
+        type Resource = u32;
+
+        fn texture_barriers(&self, transitions: &[(&u32, TextureState, TextureState)]) {
+            self.ops.borrow_mut().push(Op::TextureBarriers(
+                transitions
+                    .iter()
+                    .map(|&(resource, before, after)| (*resource, before, after))
+                    .collect(),
+            ));
+        }
+
+        fn copy_texture_region(
+            &self,
+            dst: &TextureCopyLocation<'_, u32>,
+            x: u32,
+            y: u32,
+            z: u32,
+            src: &TextureCopyLocation<'_, u32>,
+            src_box: Option<&TextureBox>,
+        ) {
+            self.ops.borrow_mut().push(Op::CopyTextureRegion {
+                dst: dst.into(),
+                at: [x, y, z],
+                src: src.into(),
+                src_box: src_box.copied(),
+            });
+        }
+
+        fn copy_texture_resource(&self, dst: &u32, src: &u32) {
+            self.ops.borrow_mut().push(Op::CopyTextureResource {
+                dst: *dst,
+                src: *src,
+            });
+        }
+    }
+
     #[test]
     fn host_commands_records_copies_barriers_and_close() {
         let list = RecordingList::default();
@@ -486,6 +736,78 @@ mod command_tests {
                     with_uav: true,
                 },
                 Op::Close,
+            ]
+        );
+    }
+
+    #[test]
+    fn host_textures_records_copies_and_barriers() {
+        let list = RecordingList::default();
+        let footprint = TextureFootprint {
+            offset: 512,
+            format: 28,
+            width: 8,
+            height: 4,
+            depth: 1,
+            row_pitch: 256,
+        };
+        let box_rows = TextureBox {
+            left: 0,
+            top: 2,
+            front: 0,
+            right: 8,
+            bottom: 4,
+            back: 1,
+        };
+
+        list.texture_barrier(&10, TextureState::COMMON, TextureState::COPY_DEST);
+        list.copy_texture_region(
+            &TextureCopyLocation::Subresource {
+                resource: &10,
+                index: 1,
+            },
+            0,
+            2,
+            0,
+            &TextureCopyLocation::PlacedFootprint {
+                resource: &20,
+                footprint,
+            },
+            Some(&box_rows),
+        );
+        list.texture_barriers(&[
+            (&10, TextureState::COPY_DEST, TextureState::COPY_SOURCE),
+            (&11, TextureState::COMMON, TextureState::COPY_DEST),
+        ]);
+        list.copy_texture_resource(&11, &10);
+        list.texture_barrier(&11, TextureState::COPY_DEST, TextureState::SHADER_RESOURCE);
+
+        assert_eq!(
+            &*list.ops.borrow(),
+            &[
+                Op::TextureBarriers(vec![(10, TextureState::COMMON, TextureState::COPY_DEST)]),
+                Op::CopyTextureRegion {
+                    dst: RecordedLocation::Subresource {
+                        resource: 10,
+                        index: 1,
+                    },
+                    at: [0, 2, 0],
+                    src: RecordedLocation::PlacedFootprint {
+                        resource: 20,
+                        footprint,
+                    },
+                    src_box: Some(box_rows),
+                },
+                Op::TextureBarriers(vec![
+                    (10, TextureState::COPY_DEST, TextureState::COPY_SOURCE),
+                    (11, TextureState::COMMON, TextureState::COPY_DEST),
+                ]),
+                Op::CopyTextureResource { dst: 11, src: 10 },
+                Op::TextureBarriers(vec![(
+                    11,
+                    TextureState::COPY_DEST,
+                    TextureState::SHADER_RESOURCE,
+                )]),
             ]
         );
     }
@@ -644,5 +966,98 @@ mod pipeline_tests {
                 },
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod present_tests {
+    use super::HostPresent;
+    use std::sync::Mutex;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Presented {
+        texture: u32,
+        state: u32,
+        overlay: Option<(u32, u32)>,
+        frame: u64,
+    }
+
+    #[derive(Default)]
+    struct MockHost {
+        calls: Mutex<Vec<Presented>>,
+    }
+
+    impl HostPresent for MockHost {
+        type Texture = u32;
+
+        fn present(
+            &self,
+            texture: &u32,
+            state: u32,
+            overlay: Option<(&u32, u32)>,
+            frame: u64,
+        ) -> Option<bool> {
+            self.calls.lock().unwrap().push(Presented {
+                texture: *texture,
+                state,
+                overlay: overlay.map(|(o, s)| (*o, s)),
+                frame,
+            });
+            Some(overlay.is_none())
+        }
+    }
+
+    #[test]
+    fn host_present_records_frame_and_overlay() {
+        let host = MockHost::default();
+        assert_eq!(host.present(&10, 0x800, None, 1), Some(true));
+        assert_eq!(host.present(&10, 0x800, Some((&11, 0x40)), 2), Some(false));
+
+        assert_eq!(
+            &*host.calls.lock().unwrap(),
+            &[
+                Presented {
+                    texture: 10,
+                    state: 0x800,
+                    overlay: None,
+                    frame: 1,
+                },
+                Presented {
+                    texture: 10,
+                    state: 0x800,
+                    overlay: Some((11, 0x40)),
+                    frame: 2,
+                },
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod backend_switch_tests {
+    use super::{BackendKind, HostBackend};
+    use std::ffi::OsStr;
+
+    struct DummyHost(BackendKind);
+
+    impl HostBackend for DummyHost {
+        fn kind(&self) -> BackendKind {
+            self.0
+        }
+    }
+
+    #[test]
+    fn backend_kind_defaults_and_parses_env_values() {
+        assert_eq!(BackendKind::default(), BackendKind::D3D12);
+        assert_eq!(BackendKind::parse_os(None), BackendKind::D3D12);
+        assert_eq!(BackendKind::parse_os(Some(OsStr::new(""))), BackendKind::D3D12);
+        assert_eq!(BackendKind::parse_os(Some(OsStr::new("  d3d12  "))), BackendKind::D3D12);
+        assert_eq!(BackendKind::parse_os(Some(OsStr::new("D3D"))), BackendKind::D3D12);
+        assert_eq!(BackendKind::parse_os(Some(OsStr::new("metal"))), BackendKind::Metal);
+        assert_eq!(BackendKind::parse_os(Some(OsStr::new("  MTL "))), BackendKind::Metal);
+        assert_eq!(BackendKind::parse_os(Some(OsStr::new("vulkan"))), BackendKind::D3D12);
+
+        assert_eq!(DummyHost(BackendKind::D3D12).name(), "d3d12");
+        assert_eq!(DummyHost(BackendKind::Metal).name(), "metal");
     }
 }

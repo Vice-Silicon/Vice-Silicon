@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn changing_only_mip_padding_keeps_the_comparison_valid() {
-    use crate::backend::HostGpu;
+    use crate::backend::{HostGpu, HostTextures};
 
     const CHILD: &str = "VICTORY_TEST_MIP_PADDING_CHILD";
     if std::env::var_os(CHILD).is_none() {
@@ -81,9 +81,8 @@ fn changing_only_mip_padding_keeps_the_comparison_valid() {
 
     let list = host.new_list().expect("open D3D12 list");
     let record = |upload: &Upload| {
-        if let Some(barrier) = record_upload(&list, &texture, &st, upload) {
-            // SAFETY: the list stays open and the texture is retained.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
+        if let Some((resource, before, after)) = record_upload(&list, &texture, &st, upload) {
+            list.texture_barrier(&resource, before, after);
         }
     };
     let refresh = || st.refresh_now(Staging::detile).1;
