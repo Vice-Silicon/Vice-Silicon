@@ -349,6 +349,16 @@ The title takes its output size from its own settings (`settings.xml`, `video/re
 
 `VICTORY_OUTPUT=<W>x<H>` asks for another of the title's modes, as before. `VICTORY_OUTPUT=0`, or `none`, leaves the title's own size alone, for a run that wants the picture at the size its settings carry. On Windows, without the switch, the title's own size is used as before.
 
+## Experimental shader memory and light flags
+
+Two additional opt-in code edits are described in [Graphics experiments from
+static analysis](graphics-experiments.md): `VICTORY_SHADER_ARENA_420MIB=1`
+forces a smaller shader-context arena capacity request, and
+`VICTORY_SUPPRESS_LIGHT_SHADOW_BITS=1` suppresses a shadow-related descriptor
+branch in one property reader. Both work in release builds, default to off,
+and check the original build identity and instructions before changing mapped
+code. Their performance and visual effects have not been tested in the game.
+
 ## A/B benchmarks that the noise does not drown
 
 Single game runs vary by about 20 % (where the camera looks, streaming, heat), more than most changes gain. `tools/macos/bench-ab.sh` runs two switch sets at the same spot, interleaved (A B A B ...), each a full start in benchmark mode: `VICTORY_BENCH_WARMUP` world frames (450) are skipped, `VICTORY_BENCH_EXIT_FRAMES` (300) are measured, and the game exits and writes a `VICTORY_BENCH_OUT` report. `VICTORY_INPUT_REPLAY` gives every run the same input by world frame; `tools/macos/bench/stand-still.json` keeps the player still where the save loads. `VICTORY_KEYS` still steers the menus into the world. One unmeasured run first fills the shader caches; with `VICTORY_PREWARM` set, they are prewarmed.

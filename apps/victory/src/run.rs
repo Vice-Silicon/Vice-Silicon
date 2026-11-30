@@ -171,6 +171,13 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        // Independent opt-in graphics experiments. These patch the live
+        // image only, after build/signature checks and before any title TLS
+        // callback or thread can run (also in a plain release build).
+        // SAFETY: the image is live and no title code has started.
+        unsafe {
+            victory_loader::graphics_experiments::apply_asked(image.base(), size, hash.as_str())
+        };
     }
     // Masked stores redone as plain stores Rosetta can resume, so fault
     // tracking (`VICTORY_FAULT_TRACKING=1`) can run under Rosetta (#50).

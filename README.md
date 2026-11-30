@@ -186,6 +186,8 @@ A diagnostics build also logs one bounded line per submission that refreshes tit
 ### Every variable
 
 The on/off switches below (`...=1`) are off when unset or set to `0`.
+The two [graphics experiments](docs/graphics-experiments.md) also work in
+ordinary release builds and require an explicit `1`; no diagnostics build is needed for them.
 
 | Variable | Effect |
 |----------|--------|
@@ -211,6 +213,8 @@ The on/off switches below (`...=1`) are off when unset or set to `0`.
 | `VICTORY_GUARD_LOOKUP=1` | Gives the game's hash-table lookup at RVA 0x50eb750 a way out after 4 million passes. On a Mac that lookup sometimes spins forever a few minutes into the opening, and the game's watchdog then ends the run. Applied only on the build whose bytes match. |
 | `VICTORY_TIME_STEP_MAX=<seconds>` | Lets the game's clamped timers step up to that many seconds a frame (over 1/15, up to 2). At 1 to 6 fps the game's own 1/15 s cap makes its timers run several times slower than the clock, so for example the exposure after a cut stays white for tens of frames. halfwave50 uses 0.25. |
 | `VICTORY_MAPDATA_BUDGET=<k>` | Multiplies the time the game's streaming engine may spend placing map pieces each frame. Under Rosetta its own budget can fall to 250 microseconds a frame, so map pieces finish loading long after their place was left. halfwave50 uses 40. |
+| `VICTORY_SHADER_ARENA_420MIB=1` | Experimental: forces the shader-context arena capacity request from its 900/420 MiB selection to 420 MiB. Actual RAM savings and capacity sufficiency are unverified. Known original build and instruction signatures checked; changes only mapped code. Works in release builds. |
+| `VICTORY_SUPPRESS_LIGHT_SHADOW_BITS=1` | Experimental: skips setting mask `0x140` in one light-property reader. Global shadow coverage is unverified; this is not flat lighting. Known original build and instruction signatures checked; changes only mapped code. Works in release builds. |
 | `VICTORY_SKIP_PIPELINES=<hash>,...` | skip host pipeline creation and omit draws and dispatches, including indirect ones, when the pipeline contains a listed 16-digit shader hash |
 | `VICTORY_GPU_TIMING=1` | with the above, each list of a submission run and timed on its own; slow lists logged with their slowest commands; a device removal names the list it happened in and lists all its commands |
 | `VICTORY_GPU_TIMING_CUTS=sweep` | GPU time per pipeline without GPU timestamps (D3DMetal reads them all as 0): turns `VICTORY_GPU_TIMING` on, and a title list goes on in a fresh host list around the draws and dispatches of a few pipelines at a time, so each such list runs one pipeline and its wall time is that pipeline's; everything else stays together and the frame keeps its shape. `sweep` (or `sweep:<n>`, 16 by default) takes `n` at a time of the pipelines the title is drawing with, in the order it first drew with them, and moves on after every frame-rate line, so standing still for a few minutes times every pipeline of the scene; `<hash>,...` (16-digit shader hashes) takes the pipelines with a listed shader, for as long as the run lasts. Every frame-rate line is followed by `GPU wall time by pipeline`: lists and ms a frame, the lists' floor (tenth percentile, what an empty list costs), how far the sweep is, then the pipelines, each per frame it had lists in: ms, ms above the floor, lists, commands, and those frames |
