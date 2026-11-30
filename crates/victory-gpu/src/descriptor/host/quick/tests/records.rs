@@ -181,7 +181,7 @@ fn gpu_reads_record_counts_from_tables_and_heaps_after_both_sync_modes() {
             );
         };
 
-        heap.sync_slots_bytes_mode(0..SLOTS, start, 32, (start, &title), true, quick);
+        heap.sync_slots_bytes_mode(0..SLOTS, start, 32, (start, &title), true, quick, None);
         let table = fields(address + 64, 9);
         let dynamic = heap
             .dynamic(1)
@@ -207,7 +207,7 @@ fn gpu_reads_record_counts_from_tables_and_heaps_after_both_sync_modes() {
         crate::descriptor::create_srv(null, source, &raw(4, 1), at(0));
         title[2 * 32..3 * 32].fill(0);
         title[4 * 32..5 * 32].fill(0);
-        heap.sync_slots_bytes_mode(0..SLOTS, start, 32, (start, &title), true, quick);
+        heap.sync_slots_bytes_mode(0..SLOTS, start, 32, (start, &title), true, quick, None);
         dispatch(1, 0, [0; 3], fields(address + 16, 4));
         dispatch(1, 4, [0; 3], [0; 3]);
     }

@@ -28,8 +28,10 @@ use crate::host::host;
 
 const SYNC_BLOCK_SLOTS: u32 = 128;
 /// The widest span of stale slots a heap sync's batch reads in one call
-/// (`mirror_synced_batch`); its callers pass a page's slots (64 KiB).
-const SPAN_READ_MAX: u64 = 1 << 20;
+/// (`live_records`): a page (64 KiB), as when each page was a batch of its
+/// own. A batch of a sync's pages reads no more than they did, a page with
+/// stale slots a call.
+const SPAN_READ_MAX: u64 = 1 << 16;
 
 thread_local! {
     /// True while this thread is inside [`HostHeap::publish`], preventing
@@ -257,7 +259,10 @@ impl UploadQueue {
 /// sampler heaps; slots `0..17` covering every null SRV/UAV kind for view
 /// heaps). Remaining slots hold per-batch templates for repeated views.
 const STAGING_NULL_SLOTS: u32 = 17;
-const STAGING_TOTAL_SLOTS: u32 = 256;
+/// Room for the repeated views of a batch of a heap sync's pages together
+/// (`descriptor::sync_batch_slots`, 512 slots by default); past it a
+/// repeated view is created for each slot.
+const STAGING_TOTAL_SLOTS: u32 = 1_024;
 
 fn fast_heap_sync_value(value: Option<&std::ffi::OsStr>) -> bool {
     value != Some(std::ffi::OsStr::new("0"))
@@ -456,6 +461,58 @@ impl StagingHeap {
 
 /// Slot index in [`StagingHeap`] matching [`null_for`] / [`null_view`] /
 /// [`null_sampler`].
+/// The live records of the slots `stale` names (title addresses by `at`),
+/// read through the kernel (`crate::host::read_into`), none for a slot that
+/// cannot be read. Read a run at a time: the slots of one span of at most
+/// [`SPAN_READ_MAX`] bytes, of a page (64 KiB) when a batch holds the slots
+/// of several pages of a heap ([`HostHeap::make_gathered`]), take one read:
+/// read a slot at a time it was a call per slot, ~0.5 us each under Wine,
+/// most of the batch's time for ~39,000 slots. A run that cannot be read
+/// whole is read a slot at a time.
+fn live_records(stale: &[(u32, [u32; 3])], at: &impl Fn(u32) -> u64) -> Vec<Option<[u32; 3]>> {
+    let record = |raw: &[u8]| {
+        [
+            u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+            u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+            u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+        ]
+    };
+    let mut live = Vec::with_capacity(stale.len());
+    let mut span: Vec<u8> = Vec::new();
+    let mut k = 0;
+    while k < stale.len() {
+        // A run: the slots after the first that lie within the span from it.
+        let lo = at(stale[k].0);
+        let mut hi = lo + 12;
+        let mut end = k + 1;
+        while let Some(&(i, _)) = stale.get(end) {
+            let a = at(i);
+            if a < lo || a + 12 - lo > SPAN_READ_MAX {
+                break;
+            }
+            hi = hi.max(a + 12);
+            end += 1;
+        }
+        span.clear();
+        span.resize((hi - lo) as usize, 0);
+        if crate::host::read_into(lo as *const u8, &mut span) {
+            for &(i, _) in &stale[k..end] {
+                let off = (at(i) - lo) as usize;
+                live.push(Some(record(&span[off..off + 12])));
+            }
+        } else {
+            for &(i, _) in &stale[k..end] {
+                let mut raw = [0u8; 12];
+                live.push(
+                    crate::host::read_into(at(i) as *const u8, &mut raw).then(|| record(&raw)),
+                );
+            }
+        }
+        k = end;
+    }
+    live
+}
+
 fn null_slot_index(sampler: bool, view: Option<&View>) -> u32 {
     if sampler {
         return 0;
@@ -1588,9 +1645,60 @@ impl HostHeap {
         buf: &[u8],
         fast: bool,
     ) {
-        self.sync_slots_bytes_mode(slots, start, step, (buf_start, buf), fast, quick::on());
+        self.sync_slots_bytes_mode(
+            slots,
+            start,
+            step,
+            (buf_start, buf),
+            fast,
+            quick::on(),
+            None,
+        );
     }
 
+    /// [`HostHeap::sync_slots_bytes`], the slots to make again gathered in
+    /// `gathered` (with batched heap syncs) for [`HostHeap::make_gathered`]
+    /// to make with those of the sync's other pages.
+    #[allow(clippy::too_many_arguments)] // `sync_slots_bytes`' and the gathering
+    pub(crate) fn sync_slots_bytes_gathered(
+        &self,
+        first: u32,
+        last: u32,
+        start: u64,
+        step: u64,
+        buf_start: u64,
+        buf: &[u8],
+        gathered: &mut Vec<(u32, [u32; 3])>,
+    ) {
+        let fast = fast_heap_sync();
+        self.sync_slots_bytes_mode(
+            first..last,
+            start,
+            step,
+            (buf_start, buf),
+            fast,
+            quick::on(),
+            Some(gathered),
+        );
+    }
+
+    /// Makes again the slots [`HostHeap::sync_slots_bytes_gathered`]
+    /// gathered (title slot `i` at `start + i * step`), in one batch, and
+    /// empties `gathered`.
+    pub(crate) fn make_gathered(&self, gathered: &mut Vec<(u32, [u32; 3])>, start: u64, step: u64) {
+        if gathered.is_empty() {
+            return;
+        }
+        let at = |i: u32| start + u64::from(i) * step;
+        if quick::on() && !self.sampler {
+            self.mirror_synced_batch::<true>(gathered, at);
+        } else {
+            self.mirror_synced_batch::<false>(gathered, at);
+        }
+        gathered.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)] // the sync's own, and where stale slots go
     fn sync_slots_bytes_mode(
         &self,
         slots: std::ops::Range<u32>,
@@ -1599,6 +1707,7 @@ impl HostHeap {
         (buf_start, buf): (u64, &[u8]),
         fast: bool,
         quick_views: bool,
+        gather: Option<&mut Vec<(u32, [u32; 3])>>,
     ) {
         let first = slots.start;
         let last = slots.end.min(self.count);
@@ -1721,7 +1830,10 @@ impl HostHeap {
                     }
                 }
             }
-            if !stale.is_empty() {
+            if let Some(gathered) = gather {
+                // Made with the sync's other pages (`make_gathered`).
+                gathered.append(&mut stale);
+            } else if !stale.is_empty() {
                 if quick_views && !self.sampler {
                     self.mirror_synced_batch::<true>(&stale, at);
                 } else {
@@ -1822,6 +1934,8 @@ impl HostHeap {
         at: impl Fn(u32) -> u64,
     ) {
         let _making = MakeTimer(std::time::Instant::now(), stale.len() as u64);
+        let keying = std::time::Instant::now();
+        crate::descriptor::sync_stat(crate::descriptor::SyncStat::Batches, 1);
         struct CachedTemplate {
             src: D3D12_CPU_DESCRIPTOR_HANDLE,
             kept: Option<Kept>,
@@ -1878,7 +1992,8 @@ impl HostHeap {
             sync_stat(stat, (now - *since).as_micros() as u64);
             *since = now;
         };
-        let mut clock = std::time::Instant::now();
+        let mut clock = keying;
+        lap(S::KeyUs, &mut clock);
         let at_once = placed_at_once();
         let pins = views_at_batch(&unique_keys);
         let mut resolved_bufs: Vec<Option<quick::ResolvedBuffer>> =
@@ -1945,6 +2060,12 @@ impl HostHeap {
             let mut finalize: Vec<(u32, u64, u64)> = Vec::with_capacity(stale.len());
             // What the slots took, for the frame report's line.
             let (mut unchanged, mut from_template, mut deferred, mut nulled) = (0u64, 0u64, 0u64, 0u64);
+            // Of the slots made null: over zeros, over a record of ours (a
+            // released view's, or of the other heap kind); and of those
+            // made, made again from the record they were made null from
+            // (`VICTORY_VIEW_PROBE=1`).
+            let (mut nulled_zeros, mut nulled_records, mut as_before) = (0u64, 0u64, 0u64);
+            let probe = crate::descriptor::view_probe();
             let mut created: Vec<u64> = Vec::new();
             let mut create_us = 0u64;
             let make_marked = |view: &View,
@@ -1982,39 +2103,17 @@ impl HostHeap {
                 .and_then(Option::as_ref)
                 .map(|&(_, data, _)| data);
             let addr_slots = self.address_slots();
-            // The live records of every stale slot, read once under
-            // `self.made` (one `ReadProcessMemory` for the span, a page's at
-            // most): read a slot at a time it was a call per slot, ~0.5 us
-            // each under Wine, most of the batch's time for ~39,000 slots.
-            // A span that cannot be read whole is read a slot at a time.
-            let span = stale
-                .iter()
-                .map(|&(i, _)| at(i))
-                .fold((u64::MAX, 0u64), |(lo, hi), a| (lo.min(a), hi.max(a + 12)));
-            let mut live_span: Vec<u8> = Vec::new();
-            let span_read = !stale.is_empty() && span.1 - span.0 <= SPAN_READ_MAX && {
-                live_span.resize((span.1 - span.0) as usize, 0);
-                crate::host::read_into(span.0 as *const u8, &mut live_span)
-            };
+            // The live records of every stale slot, read under `self.made`
+            // (`live_records`).
+            let live = live_records(stale, &at);
             for (entry_idx, &(index, snapshot)) in stale.iter().enumerate() {
-                let addr = at(index);
                 // Re-read live title memory under `self.made`: if a title
                 // thread overwrote the slot since the page snapshot (including
                 // during `prepare` or `quick::resolve`), defer to `mirror`
                 // after dropping locks.
-                // SAFETY: the caller holds the heap alive until the sync completes.
-                let mut raw = [0u8; 12];
-                if span_read {
-                    let off = (addr - span.0) as usize;
-                    raw.copy_from_slice(&live_span[off..off + 12]);
-                } else if !crate::host::read_into(addr as *const u8, &mut raw) {
+                let Some(live) = live[entry_idx] else {
                     continue;
-                }
-                let live = [
-                    u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
-                    u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
-                    u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
-                ];
+                };
                 if live != snapshot {
                     again.push(index);
                     continue;
@@ -2032,6 +2131,19 @@ impl HostHeap {
                 let Some((kidx, key, view)) = resolved else {
                     if self.made.get(index) != Some(0) {
                         nulled += 1;
+                        // What the title wrote there, for the report.
+                        if snapshot == [0; 3] {
+                            nulled_zeros += 1;
+                        } else if snapshot[0] == VIEW_TAG {
+                            nulled_records += 1;
+                        }
+                        if probe {
+                            crate::descriptor::note_nulled(
+                                self.id,
+                                index,
+                                self.made.get(index).unwrap_or(0),
+                            );
+                        }
                         self.ready[index as usize].store(0, Ordering::Relaxed);
                         self.synced[index as usize].store(0, Ordering::Relaxed);
                         self.made.set(index, 0);
@@ -2062,6 +2174,9 @@ impl HostHeap {
                 if self.made.get(index) == Some(key) {
                     unchanged += 1;
                     continue;
+                }
+                if probe && crate::descriptor::made_as_before(self.id, index, key) {
+                    as_before += 1;
                 }
                 let resolved_buf = resolved_bufs
                     .get(kidx)
@@ -2259,6 +2374,9 @@ impl HostHeap {
                 sync_stat(S::FromTemplate, from_template);
                 sync_stat(S::Deferred, deferred);
                 sync_stat(S::Nulled, nulled);
+                sync_stat(S::NulledZeros, nulled_zeros);
+                sync_stat(S::NulledRecords, nulled_records);
+                sync_stat(S::AsBefore, as_before);
                 if crate::descriptor::view_probe() {
                     sync_stat(S::SeenBefore, crate::descriptor::seen_before(&created));
                 }
@@ -2364,10 +2482,12 @@ impl HostHeap {
             if clr_word != usize::MAX && clr_mask != 0 {
                 self.made_nonzero[clr_word].fetch_and(!clr_mask, Ordering::Release);
             }
+            lap(S::FinishUs, &mut clock);
         }
 
         crate::host::retire_all(retired);
         drop(pins);
+        lap(S::ReleaseUs, &mut clock);
         for index in again {
             self.mirror(index, at(index), false);
         }
@@ -6252,6 +6372,164 @@ mod tests {
             "a slot made again: {each:.2} us; made again {}: unchanged {}, created {} ({} us), from a template {}; \
              us: prepare {}, loop {}, copy {}, keep {}, viewed {}, all making {}",
             st[7], st[8], st[9], st[10], st[11], st[16], st[17], st[15], st[18], st[19], st[6]
+        );
+    }
+
+    /// Heap syncs as a world frame of Grand Theft Auto VI has them (a run on
+    /// an M5 Max: 19.8 syncs, 700 pages and 1.43 million slots checked,
+    /// 39,911 made again, 57 a page: 26,649 made null, 10,957 copied from a
+    /// view made in the same sync, 1,949 views created): 700 pages spread over a heap of
+    /// two million slots, each holding constant buffer views into one ring
+    /// of constants, of which 57 a page change each sync (to the title's own
+    /// bytes, zeros, two times in three, else to another view). Prints a
+    /// sync's time per page and per slot made, and where it goes (the frame
+    /// report's lines). `tools/macos/test-wine.sh -p victory-gpu --release
+    /// --lib bench_gta_heap_sync -- --ignored --nocapture`, with the world's
+    /// switches (`VICTORY_QUICK_SYNC=1 VICTORY_CENSUS_FAST=1
+    /// VICTORY_DISJOINT_SPANS=1`, the m5pro set's); `VICTORY_SYNC_BATCH=0`
+    /// times a page at a time.
+    #[test]
+    #[ignore = "times heap syncs as a world frame has them"]
+    fn bench_gta_heap_sync() {
+        const HEAP_SLOTS: u32 = 1 << 21;
+        const PAGE_SLOTS: u32 = 2_048;
+        const PAGES: u32 = 700;
+        const CHANGED: u32 = 57;
+        const RING: usize = 4 << 20;
+        let Some(host) = HostHeap::new(false, HEAP_SLOTS) else {
+            return;
+        };
+        let ring = private_memory(RING);
+        let ring_at = ring.as_ptr() as u64;
+        // The ring's host copy, as one buffer of title memory.
+        let _ = crate::shadow::find(ring_at, RING as u64);
+        let record = |n: usize| {
+            let mut rec = [0u32; 8];
+            let address = ring_at + (n % 2048) as u64 * 512;
+            let desc = [address as u32, (address >> 32) as u32, 256, 0];
+            crate::descriptor::create_cbv(std::ptr::null(), &desc, rec.as_mut_ptr() as u64);
+            [rec[0], rec[1], rec[2]]
+        };
+        let mem = private_memory(HEAP_SLOTS as usize * 32);
+        let start = mem.as_ptr() as u64;
+        // The heap's pages the title writes, spread over it.
+        let pages: Vec<u32> = (0..PAGES)
+            .map(|p| (p * 977) % (HEAP_SLOTS / PAGE_SLOTS))
+            .collect();
+        let put = |mem: &mut [u8], i: usize, rec: [u32; 3]| {
+            for (k, w) in rec.iter().enumerate() {
+                mem[i * 32 + 4 * k..i * 32 + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        };
+        let mut seed = 0x9e37_79b9_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        for &p in &pages {
+            for j in 0..PAGE_SLOTS {
+                let i = (p * PAGE_SLOTS + j) as usize;
+                put(mem, i, record(i / 3));
+            }
+        }
+        // As `descriptor::sync_heaps` has it: a page's slots made at a time,
+        // or with batched syncs a heap's pages' together (`VICTORY_SYNC_BATCH`).
+        let batched = crate::descriptor::sync_batched();
+        let batch_slots = crate::descriptor::sync_batch_slots();
+        let sync = |mem: &[u8]| {
+            let mut gathered = Vec::new();
+            for &p in &pages {
+                let (first, last) = (p * PAGE_SLOTS, (p + 1) * PAGE_SLOTS);
+                let (b0, b1) = (first as usize * 32, last as usize * 32);
+                if batched {
+                    host.sync_slots_bytes_gathered(
+                        first,
+                        last,
+                        start,
+                        32,
+                        start + b0 as u64,
+                        &mem[b0..b1],
+                        &mut gathered,
+                    );
+                    if gathered.len() >= batch_slots {
+                        host.make_gathered(&mut gathered, start, 32);
+                    }
+                } else {
+                    host.sync_slots_bytes_with(
+                        first..last,
+                        start,
+                        32,
+                        start + b0 as u64,
+                        &mem[b0..b1],
+                        true,
+                    );
+                }
+            }
+            host.make_gathered(&mut gathered, start, 32);
+        };
+        sync(mem);
+        let mut change = |mem: &mut [u8]| {
+            for &p in &pages {
+                for _ in 0..CHANGED {
+                    let i = (p * PAGE_SLOTS) as usize + next() % PAGE_SLOTS as usize;
+                    let zero = mem[i * 32..i * 32 + 12].iter().all(|&b| b == 0);
+                    let rec = if !zero && next() % 3 != 0 {
+                        [0; 3]
+                    } else {
+                        record(next() % 64)
+                    };
+                    put(mem, i, rec);
+                }
+            }
+        };
+        for _ in 0..5 {
+            change(mem);
+            sync(mem);
+        }
+        let _ = crate::descriptor::SYNC_STATS
+            .each_ref()
+            .map(|c| c.swap(0, Ordering::Relaxed));
+        let passes: u32 = 20;
+        let mut took = std::time::Duration::ZERO;
+        for _ in 0..passes {
+            change(mem);
+            let started = std::time::Instant::now();
+            sync(mem);
+            took += started.elapsed();
+        }
+        let st = crate::descriptor::SYNC_STATS
+            .each_ref()
+            .map(|c| c.swap(0, Ordering::Relaxed));
+        let per_page = took.as_secs_f64() * 1e6 / f64::from(passes * PAGES);
+        let per_made = took.as_secs_f64() * 1e6 / st[7].max(1) as f64;
+        let ms = |us: u64| us as f64 / 1e3 / f64::from(passes);
+        let rest = st[6].saturating_sub(st[15] + st[16] + st[17] + st[18] + st[19]);
+        let rest = rest.saturating_sub(st[21] + st[22] + st[23]);
+        eprintln!(
+            "gta-like heap sync (batches of {batch_slots}): {per_page:.1} us a page, {per_made:.2} us a slot made again; per \
+             pass {:.0} made in {} batches: unchanged {}, created {}, from a template {}, deferred {}, made null {}; \
+             ms a pass: keying {:.2}, prepare {:.2}, loop {:.2}, copy {:.2}, keep {:.2}, noting {:.2}, publishing \
+             {:.2}, letting go {:.2}, the rest {:.2}, all making {:.2}, all {:.2}",
+            st[7] as f64 / f64::from(passes),
+            st[20] / u64::from(passes),
+            st[8] / u64::from(passes),
+            st[9] / u64::from(passes),
+            st[11] / u64::from(passes),
+            st[12] / u64::from(passes),
+            st[13] / u64::from(passes),
+            ms(st[21]),
+            ms(st[16]),
+            ms(st[17]),
+            ms(st[15]),
+            ms(st[18]),
+            ms(st[19]),
+            ms(st[22]),
+            ms(st[23]),
+            ms(rest),
+            ms(st[6]),
+            took.as_secs_f64() * 1e3 / f64::from(passes),
         );
     }
 

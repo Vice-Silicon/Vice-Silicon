@@ -345,6 +345,118 @@ mod tests {
         out
     }
 
+    /// A heap sync that makes the slots of several pages in one batch
+    /// (`descriptor::sync_batched`: gathered, then made together, a batch
+    /// of a few pages here) leaves every slot as a page's batch at a time
+    /// does: what it is made from, keeps, holds, publishes, strides, marks,
+    /// addresses and views, over rounds of views rewritten, repeated across
+    /// pages, made null with the title's own bytes and written again.
+    #[test]
+    fn gathered_heap_syncs_match_syncs_a_page_at_a_time() {
+        if host().is_none() {
+            return; // no host GPU here
+        }
+        let buf = crate::resource::test_buffer(4096);
+        let (buf_ptr, buf_len) = crate::resource::buffer_bytes(buf).expect("buffer bytes");
+        crate::shadow::register(buf as usize, buf_ptr as u64, buf_len);
+        let memory = buf_ptr as u64;
+        const PAGE: u32 = 16;
+        const PAGES: u32 = 6;
+        const SLOTS: u32 = PAGE * PAGES;
+        let mut title_heap = vec![0u8; SLOTS as usize * 32];
+        let start = title_heap.as_ptr() as u64;
+        let null = std::ptr::null();
+        // Slot `i` in round `round`: a few views, repeated across pages, or
+        // the title's own bytes.
+        let write = |title_heap: &mut [u8], round: u32| {
+            let at = |i: u32| title_heap.as_ptr() as u64 + u64::from(i) * 32;
+            for i in 0..SLOTS {
+                let n = (i * 7 + round * 5) % 11;
+                match n {
+                    0 | 1 => {
+                        // SAFETY: slot `i` of the test's heap memory.
+                        unsafe {
+                            std::ptr::write_bytes(
+                                at(i) as *mut u8,
+                                if n == 0 { 0 } else { 0x5a },
+                                32,
+                            )
+                        }
+                    }
+                    2..=5 => {
+                        let offset = u64::from(n) * 256;
+                        let cbv = [
+                            (memory + offset) as u32,
+                            ((memory + offset) >> 32) as u32,
+                            256,
+                            0,
+                        ];
+                        crate::descriptor::create_cbv(null, &cbv, at(i));
+                    }
+                    6..=8 => {
+                        let srv = [62u32, 1, 0x1688, 0, n * 16, 0, 64, 0, 0, 0];
+                        crate::descriptor::create_srv(null, buf, &srv, at(i));
+                    }
+                    _ => crate::descriptor::create_uav(
+                        null,
+                        buf,
+                        null,
+                        &[39, 1, 0, 0, 64, 0, 0, 0, 1, 0],
+                        at(i),
+                    ),
+                }
+            }
+        };
+        let (Some(mut pages), Some(mut gathered)) =
+            (HostHeap::new(false, SLOTS), HostHeap::new(false, SLOTS))
+        else {
+            crate::object::release_ref(buf);
+            return;
+        };
+        for heap in [&mut pages, &mut gathered] {
+            heap.viewed = Arc::new(Viewed::with_options(
+                true,
+                true,
+                crate::ranges::disjoint_spans_enabled(),
+            ));
+            assert!(heap.view_addresses().is_some());
+        }
+        for round in 0..6 {
+            write(&mut title_heap, round);
+            let mut batch = Vec::new();
+            for p in 0..PAGES {
+                let (first, last) = (p * PAGE, (p + 1) * PAGE);
+                let bytes = &title_heap[first as usize * 32..last as usize * 32];
+                let from = start + u64::from(first) * 32;
+                pages.sync_slots_bytes_mode(
+                    first..last,
+                    start,
+                    32,
+                    (from, bytes),
+                    true,
+                    true,
+                    None,
+                );
+                gathered.sync_slots_bytes_gathered(first, last, start, 32, from, bytes, &mut batch);
+                // Batches of a few pages, as a sync's of many.
+                if p % 4 == 3 {
+                    gathered.make_gathered(&mut batch, start, 32);
+                }
+            }
+            gathered.make_gathered(&mut batch, start, 32);
+            assert!(batch.is_empty(), "made and emptied");
+            for i in 0..SLOTS {
+                assert_eq!(
+                    slot_state(&gathered, i),
+                    slot_state(&pages, i),
+                    "round {round}, slot {i}"
+                );
+            }
+        }
+        drop((pages, gathered));
+        crate::object::release_ref(buf);
+    }
+
     /// Compares `quick=true` (+ `VICTORY_CENSUS_FAST=1` + `quick_maps=true`)
     /// against `quick=false` (standard maps) across CBVs, buffer SRVs,
     /// structured SRVs, placed buffer SRVs, 3-channel widened SRVs, textures,
@@ -457,8 +569,16 @@ mod tests {
         assert!(standard.view_addresses().is_some());
         assert!(quick.view_addresses().is_some());
 
-        standard.sync_slots_bytes_mode(0..SLOTS, start, 32, (start, &title_heap), true, false);
-        quick.sync_slots_bytes_mode(0..SLOTS, start, 32, (start, &title_heap), true, true);
+        standard.sync_slots_bytes_mode(
+            0..SLOTS,
+            start,
+            32,
+            (start, &title_heap),
+            true,
+            false,
+            None,
+        );
+        quick.sync_slots_bytes_mode(0..SLOTS, start, 32, (start, &title_heap), true, true, None);
 
         for i in 0..SLOTS {
             assert_eq!(
@@ -506,8 +626,16 @@ mod tests {
         crate::descriptor::create_cbv(null, &cbv, at(3));
         crate::descriptor::create_srv(null, buf, &[62, 1, 0x1688, 0, 32, 0, 64, 0, 0, 0], at(7));
 
-        standard.sync_slots_bytes_mode(0..SLOTS, start, 32, (start, &title_heap), true, false);
-        quick.sync_slots_bytes_mode(0..SLOTS, start, 32, (start, &title_heap), true, true);
+        standard.sync_slots_bytes_mode(
+            0..SLOTS,
+            start,
+            32,
+            (start, &title_heap),
+            true,
+            false,
+            None,
+        );
+        quick.sync_slots_bytes_mode(0..SLOTS, start, 32, (start, &title_heap), true, true, None);
 
         for i in 0..SLOTS {
             assert_eq!(
@@ -642,7 +770,15 @@ void main(uint3 id : SV_DispatchThreadID) {
                 quick,
                 crate::ranges::disjoint_spans_enabled(),
             ));
-            heap.sync_slots_bytes_mode(0..SLOTS, start, 32, (start, &title_heap), true, quick);
+            heap.sync_slots_bytes_mode(
+                0..SLOTS,
+                start,
+                32,
+                (start, &title_heap),
+                true,
+                quick,
+                None,
+            );
             let list = host.new_list().expect("list");
             // SAFETY: open list, live heap/root/pso.
             unsafe {
@@ -740,7 +876,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             }));
         });
 
-        heap.sync_slots_bytes_mode(0..64, start, 32, (start, &title_heap), true, true);
+        heap.sync_slots_bytes_mode(0..64, start, 32, (start, &title_heap), true, true, None);
         assert!(LOCAL_RESOLVE_HOOK.with(|h| h.borrow().is_none()));
         assert_eq!(heap.synced[8].load(Ordering::Acquire), expected_b_key);
         assert!(heap.kept(8));
@@ -788,7 +924,15 @@ void main(uint3 id : SV_DispatchThreadID) {
                 }),
             ));
         });
-        heap.sync_slots_bytes_mode(0..4, heap_start, 32, (heap_start, &records), true, true);
+        heap.sync_slots_bytes_mode(
+            0..4,
+            heap_start,
+            32,
+            (heap_start, &records),
+            true,
+            true,
+            None,
+        );
         assert!(TOPOLOGY_HOOK.with(|hook| hook.borrow().is_none()));
         let inner = crate::shadow::find(address, 64).expect("inner shadow");
         assert!(!Arc::ptr_eq(&inner, &outer));

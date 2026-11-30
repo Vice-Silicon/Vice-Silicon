@@ -237,6 +237,70 @@ impl<A: Iterator<Item = (u64, u64)>, B: Iterator<Item = (u64, u64)>> Iterator
     }
 }
 
+/// The least (or with `most`, the greatest) of a multiset of addresses, as
+/// a copy's range starts and ends keep it ([`CopySpans`]): counted in a hash
+/// map, with a heap of them from which those no longer counted are taken
+/// lazily. Ordered maps of every start and end were most of the time of a
+/// heap sync's noting what its slots view: each range entered or left took
+/// two lookups down trees of tens of thousands of addresses, where only the
+/// least start and greatest end are ever asked for.
+struct Extreme {
+    counts: HashMap<u64, u32, Hashing>,
+    /// Addresses counted, as heap keys ([`Extreme::key`]): some no longer
+    /// counted, some more than once (counted again after they went).
+    heap: std::collections::BinaryHeap<u64>,
+    most: bool,
+}
+
+impl Extreme {
+    fn new(most: bool) -> Self {
+        Self {
+            counts: HashMap::with_hasher(Hashing::Fold),
+            heap: std::collections::BinaryHeap::new(),
+            most,
+        }
+    }
+
+    /// `at` as a key of the (greatest-first) heap.
+    fn key(&self, at: u64) -> u64 {
+        if self.most { at } else { u64::MAX - at }
+    }
+
+    /// One more (`add`) or one fewer of `at`.
+    fn tally(&mut self, at: u64, add: bool) {
+        if add {
+            let n = self.counts.entry(at).or_insert(0);
+            *n += 1;
+            if *n == 1 {
+                let key = self.key(at);
+                self.heap.push(key);
+                // Those gone, taken out at once when they outnumber the rest.
+                if self.heap.len() > 2 * self.counts.len() + 64 {
+                    let keys: Vec<u64> = self.counts.keys().map(|&a| self.key(a)).collect();
+                    self.heap = keys.into();
+                }
+            }
+        } else if let Some(n) = self.counts.get_mut(&at) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.counts.remove(&at);
+            }
+        }
+    }
+
+    /// The least (greatest) address counted.
+    fn first(&mut self) -> Option<u64> {
+        while let Some(&key) = self.heap.peek() {
+            let at = self.key(key);
+            if self.counts.contains_key(&at) {
+                return Some(at);
+            }
+            self.heap.pop();
+        }
+        None
+    }
+}
+
 /// Active range contributions and lazily coalesced disjoint sub-intervals for
 /// one `(Shadow, uav)` pair.
 struct CopySpans {
@@ -246,8 +310,8 @@ struct CopySpans {
     /// Exact ref-counted range starts/ends so global `(min, max)` stays
     /// byte-exact in O(log R) without iterating all ranges, and removing a
     /// boundary range tightens the outer span even within a single 64 KiB page.
-    starts: BTreeMap<u64, u32>,
-    ends: BTreeMap<u64, u32>,
+    starts: Extreme,
+    ends: Extreme,
     /// Per-64 KiB page refcounts and tightest observed sub-page bounds for
     /// ranges spanning `<= MAX_SMALL_CHUNKS` pages. Keys are `addr >> 16`, so
     /// iterating `values()` yields intervals strictly ascending by `min_lo`.
@@ -259,8 +323,10 @@ struct CopySpans {
     active_ranges: u32,
     /// Heap slot indices currently referencing this `(shadow, uav)` in
     /// `Inner::slots`, so evicting a dead copy touches only its `k` slots in
-    /// O(k) instead of scanning the entire heap.
-    slots: HashSet<u32>,
+    /// O(k) instead of scanning the entire heap. Hashed by multiplying and
+    /// folding (`Hashing::Fold`): an entry and a release of one is a heap
+    /// sync's every slot made again or null.
+    slots: HashSet<u32, Hashing>,
     /// Coalesced disjoint `[from, to)` sub-intervals (recomputed lazily when `dirty`).
     spans: Vec<(u64, u64)>,
     /// Bytes excluded as holes relative to this copy's single `(min, max)` envelope.
@@ -276,12 +342,12 @@ impl CopySpans {
             shadow,
             uav,
             bit,
-            starts: BTreeMap::new(),
-            ends: BTreeMap::new(),
+            starts: Extreme::new(false),
+            ends: Extreme::new(true),
             chunks: BTreeMap::new(),
             large: BTreeMap::new(),
             active_ranges: 0,
-            slots: HashSet::new(),
+            slots: HashSet::with_hasher(Hashing::Fold),
             spans: Vec::new(),
             hole_bytes: 0,
             dirty: true,
@@ -297,13 +363,12 @@ impl CopySpans {
     /// existing spans/buckets generation-neutral per #613).
     fn add_range(&mut self, from: u64, to: u64, disjoint_spans: bool) -> bool {
         let was_empty = self.active_ranges == 0;
-        let prev_lo = self.starts.first_key_value().map(|(&k, _)| k);
-        let prev_hi = self.ends.last_key_value().map(|(&k, _)| k);
+        let prev_lo = self.starts.first();
+        let prev_hi = self.ends.first();
         self.active_ranges += 1;
-        tally(&mut self.starts, from, true);
-        tally(&mut self.ends, to, true);
-        let outer_changed = self.starts.first_key_value().map(|(&k, _)| k) != prev_lo
-            || self.ends.last_key_value().map(|(&k, _)| k) != prev_hi;
+        self.starts.tally(from, true);
+        self.ends.tally(to, true);
+        let outer_changed = self.starts.first() != prev_lo || self.ends.first() != prev_hi;
         if from >= to {
             if was_empty {
                 self.dirty = true;
@@ -371,12 +436,11 @@ impl CopySpans {
     /// buckets keep `hull_generation` steady (#613).
     fn remove_range(&mut self, from: u64, to: u64, disjoint_spans: bool) -> (bool, bool) {
         self.active_ranges = self.active_ranges.saturating_sub(1);
-        let prev_lo = self.starts.first_key_value().map(|(&k, _)| k);
-        let prev_hi = self.ends.last_key_value().map(|(&k, _)| k);
-        tally(&mut self.starts, from, false);
-        tally(&mut self.ends, to, false);
-        let outer_changed = self.starts.first_key_value().map(|(&k, _)| k) != prev_lo
-            || self.ends.last_key_value().map(|(&k, _)| k) != prev_hi;
+        let prev_lo = self.starts.first();
+        let prev_hi = self.ends.first();
+        self.starts.tally(from, false);
+        self.ends.tally(to, false);
+        let outer_changed = self.starts.first() != prev_lo || self.ends.first() != prev_hi;
         let mut bucket_changed = false;
         if from < to {
             let p0 = from >> CHUNK_SHIFT;
@@ -415,9 +479,7 @@ impl CopySpans {
     }
 
     fn recompute(&mut self, disjoint_spans: bool) {
-        let Some(((&min_lo, _), (&max_hi, _))) =
-            self.starts.first_key_value().zip(self.ends.last_key_value())
-        else {
+        let Some((min_lo, max_hi)) = self.starts.first().zip(self.ends.first()) else {
             self.spans.clear();
             self.hole_bytes = 0;
             self.dirty = false;
@@ -665,15 +727,6 @@ fn same_buffer(a: &Seen, b: &Seen) -> bool {
         (Seen::Buffer(sa, aa, la, ua), Seen::Buffer(sb, ab, lb, ub))
             if Arc::ptr_eq(sa, sb) && aa == ab && la == lb && ua == ub
     )
-}
-
-/// One more (`add`) or one fewer of `at` in `counts`.
-fn tally(counts: &mut BTreeMap<u64, u32>, at: u64, add: bool) {
-    let n = counts.entry(at).or_insert(0);
-    *n = if add { *n + 1 } else { n.saturating_sub(1) };
-    if *n == 0 {
-        counts.remove(&at);
-    }
 }
 
 impl Inner {
@@ -1815,6 +1868,146 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     /// A copy's hull is its live ranges' first start to last end, kept as
     /// slots come and go; a copy no slot views any more has none.
+    /// What noting a heap sync's slots costs (`set_batch_resolved`, the
+    /// frame report's "noting it"), as a world frame of Grand Theft Auto VI
+    /// has them: a heap whose 600,000 slots view constant buffers in one
+    /// large copy, each its own 256 bytes, and batches of 2,048 updates of
+    /// which two in three clear a slot and one in three gives one a view of
+    /// other constants. Prints the time an update. `tools/macos/test-wine.sh
+    /// -p victory-gpu --release --lib bench_noting -- --ignored --nocapture`
+    /// with `VICTORY_QUICK_SYNC=1 VICTORY_CENSUS_FAST=1
+    /// VICTORY_DISJOINT_SPANS=1` (the m5pro set's).
+    #[test]
+    #[ignore = "times noting what heap slots view"]
+    fn bench_noting() {
+        const SLOTS: u32 = 600_000;
+        const LEN: u64 = 64 << 20;
+        let memory = vec![0u8; LEN as usize];
+        let at = memory.as_ptr() as u64;
+        crate::shadow::register(at as usize, at, LEN);
+        let Some(copy) = crate::shadow::find(at, LEN) else {
+            crate::shadow::unregister(at as usize, at);
+            return; // no host GPU here
+        };
+        let viewed = Viewed::default();
+        let seen = |n: u64| {
+            Some(Seen::Buffer(
+                copy.clone(),
+                at + (n % (LEN / 256)) * 256,
+                256,
+                false,
+            ))
+        };
+        let fill: Vec<Option<Seen>> = (0..u64::from(SLOTS)).map(seen).collect();
+        let updates: Vec<(u32, BatchUpdate<'_>)> = fill
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                (
+                    i as u32,
+                    BatchUpdate::Quick(e, crate::shadow::lookup_epoch()),
+                )
+            })
+            .collect();
+        viewed.set_batch_resolved::<true>(&updates, &mut Vec::new());
+        let mut seed = 0x2545_f491_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let rounds = 200;
+        let batch = 2_048;
+        let mut took = std::time::Duration::ZERO;
+        let mut views = Vec::with_capacity(batch);
+        for _ in 0..rounds {
+            let mut slots: Vec<u32> = (0..batch)
+                .map(|_| (next() % u64::from(SLOTS)) as u32)
+                .collect();
+            slots.sort_unstable();
+            slots.dedup();
+            views.clear();
+            views.extend(
+                slots
+                    .iter()
+                    .map(|_| if next() % 3 == 0 { seen(next()) } else { None }),
+            );
+            let updates: Vec<(u32, BatchUpdate<'_>)> = slots
+                .iter()
+                .zip(&views)
+                .map(|(&i, v)| match v {
+                    Some(_) => (i, BatchUpdate::Quick(v, crate::shadow::lookup_epoch())),
+                    None => (i, BatchUpdate::Clear),
+                })
+                .collect();
+            let started = std::time::Instant::now();
+            viewed.set_batch_resolved::<true>(&updates, &mut Vec::new());
+            took += started.elapsed();
+        }
+        let each = took.as_secs_f64() * 1e9 / (rounds * batch) as f64;
+        eprintln!(
+            "noting a heap slot: {each:.0} ns ({} slots viewing, batches of {batch})",
+            viewed.inner.lock().unwrap().slots.len()
+        );
+        drop(viewed);
+        crate::shadow::unregister(at as usize, at);
+    }
+
+    /// A copy's least range start and greatest range end
+    /// ([`Extreme`]) follow those of the ranges entered and left, as the
+    /// ordered maps of every start and end they replace had them: over
+    /// addresses entered several times, left more often than entered, and
+    /// enough gone to take the heap's stale keys out.
+    #[test]
+    fn extremes_follow_the_ranges_entered_and_left() {
+        let mut seed = 0x1234_5678_9abc_def1_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for most in [false, true] {
+            let mut extreme = Extreme::new(most);
+            let mut reference: BTreeMap<u64, u32> = BTreeMap::new();
+            for _ in 0..20_000 {
+                let at = next() % 512 * 64;
+                let add = next() % 5 < 3;
+                extreme.tally(at, add);
+                let n = reference.entry(at).or_insert(0);
+                *n = if add { *n + 1 } else { n.saturating_sub(1) };
+                if *n == 0 {
+                    reference.remove(&at);
+                }
+                let want = if most {
+                    reference.last_key_value().map(|(&k, _)| k)
+                } else {
+                    reference.first_key_value().map(|(&k, _)| k)
+                };
+                assert_eq!(extreme.first(), want, "most {most}");
+            }
+            // All gone, then others entered: the stale keys are taken out.
+            for (&at, &n) in &reference {
+                for _ in 0..n {
+                    extreme.tally(at, false);
+                }
+            }
+            assert_eq!(extreme.first(), None);
+            for at in 0..100 {
+                extreme.tally(1 << 40 | at, true);
+            }
+            assert!(
+                extreme.heap.len() <= 2 * extreme.counts.len() + 64,
+                "stale keys taken out"
+            );
+            assert_eq!(
+                extreme.first(),
+                Some(if most { 1 << 40 | 99 } else { 1 << 40 })
+            );
+        }
+    }
+
     #[test]
     fn hulls_follow_the_ranges() {
         let memory = vec![0u8; 0x1000];
