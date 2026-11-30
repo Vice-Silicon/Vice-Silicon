@@ -41,6 +41,9 @@ use crate::host::{HostList, host};
 use crate::object::This;
 use windows::core::Interface;
 
+#[cfg(target_arch = "x86_64")]
+mod direct_read;
+
 macro_rules! once {
     ($($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1201,12 +1204,11 @@ impl Staging {
                         b,
                         &last.unmapped,
                         |off, dst| {
-                            crate::host::copy_mapped(
-                                dst.as_mut_ptr(),
-                                self.memory.wrapping_add(off),
-                                dst.len(),
-                                false,
-                            );
+                            let src = self.memory.wrapping_add(off);
+                            #[cfg(target_arch = "x86_64")]
+                            direct_read::copy(dst, src);
+                            #[cfg(not(target_arch = "x86_64"))]
+                            crate::host::copy_mapped(dst.as_mut_ptr(), src, dst.len(), false);
                         },
                     );
                     bytes += mapped;

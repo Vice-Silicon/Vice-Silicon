@@ -143,8 +143,12 @@ pub(crate) enum C {
     TwinToDepthBytes,
     TwinToTwin,
     TwinToTwinBytes,
+    /// Guarded direct reads of tracked texture spans under Wine.
+    TextureDirectReads,
+    TextureDirectFailures,
+    TextureDirectUs,
 }
-const COUNTERS: usize = C::TwinToTwinBytes as usize + 1;
+const COUNTERS: usize = C::TextureDirectUs as usize + 1;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -454,6 +458,14 @@ pub(crate) fn log(frames: f64) {
         c[C::TwinToTwin as usize],
         mb(c[C::TwinToTwinBytes as usize]),
     );
+    if c[C::TextureDirectReads as usize] > 0.0 {
+        tracing::info!(
+            "texture direct reads per frame: {:.1} attempts, {:.1} ms elapsed, {:.1} fell back",
+            c[C::TextureDirectReads as usize],
+            ms(c[C::TextureDirectUs as usize]),
+            c[C::TextureDirectFailures as usize],
+        );
+    }
     let mut snapshots: Vec<((u64, u64), u64)> =
         SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner()).take().into_iter().flatten().collect();
     snapshots.sort_by_key(|&(_, bytes)| std::cmp::Reverse(bytes));
