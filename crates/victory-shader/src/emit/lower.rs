@@ -1412,25 +1412,47 @@ impl<'a> Lower<'a> {
     /// Finds the whole-wave sections and the values they leave.
     fn find_sections(&mut self) {
         let p = self.x.p;
+        let complete_halves = self.halves
+            && !self.x.st.limited
+            && self.s.threads.zip(self.s.wave_size).is_some_and(|(threads, lanes)| {
+                let group: u32 = threads.iter().product();
+                group > lanes && group.is_multiple_of(lanes)
+            });
         let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::new();
         for b in 0..p.blocks.len() {
             let mut found = super::wave::sections_with_mode(p, b, self.round16[b]);
+            if self.x.st.literal || complete_halves && self.step[b] {
+                // The original f16 adds round at every step. Keep the
+                // arithmetic and lane transfers where every host wave has
+                // all its lanes and the whole group runs the block in step.
+                // Other instructions may have been elided by the simulation.
+                found.retain(|&start, section| {
+                    let half_sum = section
+                        .shapes
+                        .values()
+                        .any(|s| matches!(s, super::wave::Shape::Half(..)));
+                    !half_sum
+                        || !(self.x.st.literal
+                            || p.blocks[b].insts[start + 1..section.end].iter().all(|inst| {
+                                matches!(
+                                    inst.name(),
+                                    "v_add_f16" | "v_cndmask_b32" | "v_mov_b32"
+                                        | "v_permlane16_b32" | "v_permlanex16_b32" | "v_readlane_b32"
+                                )
+                            }))
+                });
+            }
             if self.x.st.literal {
-                // Keep the original f16 addition order and its rounding.
-                // Sections containing memory operations also keep their LDS barriers.
+                // Sections containing memory operations keep their LDS barriers.
                 found.retain(|&start, section| {
                     let count_f64 = section
                         .shapes
                         .values()
                         .any(|s| matches!(s, super::wave::Shape::CountF64Hi(..)));
-                    !section
-                        .shapes
-                        .values()
-                        .any(|s| matches!(s, super::wave::Shape::Half(..)))
-                        && p.blocks[b].insts[start + 1..section.end].iter().all(|i| {
-                            matches!(i.fields, Fields::Valu(_))
-                                || (count_f64 && matches!(i.fields, Fields::Sop { .. }))
-                        })
+                    p.blocks[b].insts[start + 1..section.end].iter().all(|i| {
+                        matches!(i.fields, Fields::Valu(_))
+                            || (count_f64 && matches!(i.fields, Fields::Sop { .. }))
+                    })
                 });
             }
             for (&start, sec) in &found {

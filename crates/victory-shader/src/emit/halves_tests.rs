@@ -529,6 +529,102 @@ fn half_reduction() -> Vec<u32> {
     w
 }
 
+/// The first three console lanes hold 2048, 1 and 1. The first pair ties
+/// to 2048, and adding the remaining 1 ties to 2048 again. A widened sum
+/// rounds just once and gives exactly representable 2050 instead.
+fn rounding_sensitive_half_reduction() -> Vec<u32> {
+    let mut words = half_reduction();
+    let src = PROLOGUE.len() + 1;
+    assert_eq!(words[src], 0x7E06_0300); // v_mov_b32 v3, v0
+    words.splice(
+        src..=src,
+        [
+            0x360A_00BF, // v_and_b32 v5, 63, v0
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0x7D88_0A83, // v_cmp_gt_u32 vcc, 3, v5
+            0xD501_0003,
+            0x01A9_FF03,
+            0x0000_3C00, // v_cndmask_b32 v3, v3, f16(1), vcc
+            0x7D84_0A80, // v_cmp_eq_u32 vcc, 0, v5
+            0xD501_0003,
+            0x01A9_FF03,
+            0x0000_6800, // v_cndmask_b32 v3, v3, f16(2048), vcc
+            0x3806_06FF,
+            0xBEEF_0000, // v_or_b32 v3, 0xbeef0000, v3
+        ],
+    );
+    words
+}
+
+#[test]
+fn f16_wave_reductions_keep_per_addition_rounding_on_32_lane_hardware() {
+    let hosts = Host::each_hardware();
+    let mut ran = false;
+    for (adapter, host) in &hosts {
+        if !host.wave32().expect("query wave width") {
+            continue;
+        }
+        let words = rounding_sensitive_half_reduction();
+        let mut cases = Vec::new();
+        let program = native(&words, true, 64, 0);
+        cases.push((
+            "literal control",
+            64,
+            shader(lower_halves(&program, true, true, true).expect("literal lowering")),
+        ));
+        for threads in [64, 96, 128] {
+            let program = native(&words, true, threads, 0);
+            cases.push((
+                "normal",
+                threads,
+                super::translate_with(&compute_container(&program), scalar_first_lane_options())
+                    .expect("production translation"),
+            ));
+        }
+        for (label, threads, shader) in cases {
+            let (root, pipeline) = host.compute_pipeline(&shader).expect("GPU pipeline");
+            let out = host
+                .dispatch(
+                    &root,
+                    &pipeline,
+                    &Dispatch {
+                        roots: vec![(
+                            0,
+                            Root::Constants(vec![0; shader.user_data_dwords() as usize]),
+                        )],
+                        views: &[
+                            View::Texture(1, 1, &[[0.0; 4]]),
+                            View::Buffer {
+                                data: &[0; 4],
+                                stride: Stride::Structured(16),
+                            },
+                            View::RawUav(threads * 8),
+                        ],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .expect("dispatch and readback");
+            assert_eq!(out[0].len(), (threads * 8) as usize);
+            for (lane, values) in out[0].as_chunks::<8>().0.iter().enumerate() {
+                assert_eq!(
+                    values,
+                    &[0xBEEF_6800, 0, 0, 0, 0, 0, 0, 0],
+                    "{adapter}, {label}, {threads} threads, lane {lane}"
+                );
+            }
+        }
+        ran = true;
+    }
+    if !ran {
+        assert!(
+            std::env::var_os("VICTORY_REQUIRE_GPU_TESTS").is_none(),
+            "requires a hardware D3D12 device with 32-lane waves"
+        );
+        eprintln!("no 32-lane hardware D3D12 device; skipped");
+    }
+}
+
 /// What the console gives [`reduction`] of `f` (folding the inputs of a
 /// console wave's lanes) in lane `l` of a group of `threads`.
 #[cfg(windows)]
