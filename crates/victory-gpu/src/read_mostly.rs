@@ -166,6 +166,37 @@ impl<T> Drop for WriteGuard<'_, T> {
     }
 }
 
+/// A count every title thread adds to (draws recorded, for the frame
+/// report): a word per reader slot, so adding writes a line of the
+/// thread's own, not one all of them move between their cores. Read and
+/// taken as the sum of the slots. Its methods have `AtomicU64`'s names, so
+/// a static of that type can become one without its call sites changing.
+pub(crate) struct Counter([Slot; SLOTS]);
+
+impl Counter {
+    pub(crate) const fn new() -> Self {
+        Counter([const { Slot(AtomicUsize::new(0)) }; SLOTS])
+    }
+
+    /// Adds `n`; the slot's count before it (not the total).
+    pub(crate) fn fetch_add(&self, n: u64, _: std::sync::atomic::Ordering) -> u64 {
+        self.0[slot()].0.fetch_add(n as usize, Relaxed) as u64
+    }
+
+    /// The total.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn load(&self, _: std::sync::atomic::Ordering) -> u64 {
+        self.0.iter().map(|s| s.0.load(Relaxed) as u64).sum()
+    }
+
+    /// The total, leaving `to` (0: each slot is taken whole).
+    pub(crate) fn swap(&self, to: u64, _: std::sync::atomic::Ordering) -> u64 {
+        let taken = self.0.iter().map(|s| s.0.swap(0, Relaxed) as u64).sum();
+        self.0[0].0.fetch_add(to as usize, Relaxed);
+        taken
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::ReadMostly;
@@ -200,5 +231,23 @@ mod tests {
             *TABLE.read().unwrap_or_else(|e| e.into_inner()),
             (2_000, 2_000)
         );
+    }
+
+    #[test]
+    fn counts_add_up_over_threads() {
+        use std::sync::atomic::Ordering::Relaxed;
+        static COUNT: super::Counter = super::Counter::new();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..1000 {
+                        COUNT.fetch_add(1, Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(COUNT.load(Relaxed), 8000);
+        assert_eq!(COUNT.swap(0, Relaxed), 8000);
+        assert_eq!(COUNT.load(Relaxed), 0);
     }
 }

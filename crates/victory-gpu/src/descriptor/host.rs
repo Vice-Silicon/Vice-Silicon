@@ -2551,14 +2551,7 @@ impl HostHeap {
                 let (View::Shader(r, _) | View::Unordered(r, ..)) = p else {
                     return false;
                 };
-                !crate::resource::host_copy(r as crate::object::This).is_some_and(|copy| {
-                    windows::core::Interface::as_raw(&copy.texture) == held
-                        || copy.twin.get().and_then(Option::as_ref).is_some_and(|t| {
-                            t.planes
-                                .iter()
-                                .any(|p| windows::core::Interface::as_raw(&p.texture) == held)
-                        })
-                })
+                !copy_holds(r as crate::object::This, held as usize)
             })
     }
 
@@ -3545,6 +3538,73 @@ thread_local! {
 struct Holds {
     slots: Paged<Held>,
     by: Option<SlotIndex>,
+}
+
+/// The host textures (raw pointers) a title texture's host copy is: the
+/// copy and its twin's planes, if the twin is settled.
+type CopyRaws = (u64, usize, Vec<usize>);
+
+thread_local! {
+    /// [`copy_holds`]'s answers on this thread, by title texture, with the
+    /// resource's host texture generation read before asking.
+    static COPY_RAWS: std::cell::RefCell<
+        std::collections::HashMap<usize, CopyRaws, std::hash::BuildHasherDefault<crate::list_copies::PtrHasher>>,
+    > = std::cell::RefCell::default();
+}
+
+/// Whether host resource `held` (a raw pointer) is title texture `r`'s
+/// host copy or a plane of its twin. Asked for every placed texture slot a
+/// draw reads ([`HostHeap::needs_remake`]): each thread keeps the answers
+/// while the resource's host texture generation stays, so the resource's
+/// lock and a reference on its shared host texture are not taken each time.
+fn copy_holds(r: crate::object::This, held: usize) -> bool {
+    if !crate::list_copies::on() {
+        return crate::resource::host_copy(r).is_some_and(|copy| {
+            windows::core::Interface::as_raw(&copy.texture) as usize == held
+                || copy.twin.get().and_then(Option::as_ref).is_some_and(|t| {
+                    t.planes
+                        .iter()
+                        .any(|p| windows::core::Interface::as_raw(&p.texture) as usize == held)
+                })
+        });
+    }
+    let raws = |copy: &crate::resource::HostTexture| -> (usize, Option<Vec<usize>>) {
+        let own = windows::core::Interface::as_raw(&copy.texture) as usize;
+        let twin = copy.twin.get().map(|t| {
+            t.as_ref().map_or_else(Vec::new, |t| {
+                t.planes
+                    .iter()
+                    .map(|p| windows::core::Interface::as_raw(&p.texture) as usize)
+                    .collect()
+            })
+        });
+        (own, twin)
+    };
+    let holds = |own: usize, twin: &[usize]| own == held || twin.contains(&held);
+    let generation = crate::resource::host_gen(r);
+    let seen = COPY_RAWS.with_borrow(|m| {
+        m.get(&(r as usize))
+            .filter(|(g, ..)| *g == generation)
+            .map(|(_, own, twin)| holds(*own, twin))
+    });
+    if let Some(answer) = seen {
+        return answer;
+    }
+    let Some(copy) = crate::resource::host_copy(r) else {
+        return false;
+    };
+    let (own, twin) = raws(&copy);
+    let answer = holds(own, twin.as_deref().unwrap_or(&[]));
+    // A twin not settled yet may still come: asked again next time.
+    if let Some(twin) = twin {
+        COPY_RAWS.with_borrow_mut(|m| {
+            if m.len() >= 16384 {
+                m.clear();
+            }
+            m.insert(r as usize, (generation, own, twin));
+        });
+    }
+    answer
 }
 
 /// Slots to a page of [`RawHolds`].

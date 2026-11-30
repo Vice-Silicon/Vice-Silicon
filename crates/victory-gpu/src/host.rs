@@ -4561,6 +4561,17 @@ impl HostList {
         unsafe { copies.get(resource) }
     }
 
+    /// [`HostList::host_copy`]'s answer if the list has one that still
+    /// stands, without asking the resource (nothing is made).
+    pub(crate) fn host_copy_held(
+        &self,
+        resource: crate::object::This,
+    ) -> Option<crate::list_copies::CopyRef<'_>> {
+        let copies = self.copies.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: as in `host_copy`.
+        unsafe { copies.held(resource) }
+    }
+
     /// The list's state for host texture `copy` becomes `wanted` (a legal
     /// one): the state it leaves, if that is a change. Nothing for the
     /// list's first use (its prelude moves the texture there).

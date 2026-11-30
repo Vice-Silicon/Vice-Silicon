@@ -46,11 +46,10 @@ impl std::hash::Hasher for PtrHasher {
         self.0 ^ (self.0 >> 29)
     }
     fn write(&mut self, bytes: &[u8]) {
-        let mut words = bytes.chunks_exact(8);
-        for w in &mut words {
-            self.mix(u64::from_le_bytes(w.try_into().unwrap_or_default()));
+        let (words, rest) = bytes.as_chunks::<8>();
+        for w in words {
+            self.mix(u64::from_le_bytes(*w));
         }
-        let rest = words.remainder();
         if !rest.is_empty() {
             let mut last = [0u8; 8];
             last[..rest.len()].copy_from_slice(rest);
@@ -136,6 +135,22 @@ impl Copies {
         };
         // SAFETY: `held` keeps one reference until `clear`, which the
         // caller does not outlive; this `Arc` gives none back.
+        let copy = std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(at) });
+        Some(CopyRef::Held(copy, std::marker::PhantomData))
+    }
+
+    /// The list's answer for `resource` if it has one that still stands,
+    /// without asking the resource.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Copies::get`].
+    pub(crate) unsafe fn held<'a>(&self, resource: This) -> Option<CopyRef<'a>> {
+        let &(seen, at) = self.by_title.get(&(resource as usize))?;
+        if seen != crate::resource::host_gen(resource) {
+            return None;
+        }
+        // SAFETY: as in `get`.
         let copy = std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(at) });
         Some(CopyRef::Held(copy, std::marker::PhantomData))
     }
