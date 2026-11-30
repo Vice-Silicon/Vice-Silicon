@@ -1,4 +1,6 @@
-# An experiment, not yet measured on main: the m1max set plus every switch
+# An experiment. Measured once on a 32 GB M1 Max on 30 November (#662):
+# no gain (510 to 540 ms a frame against 512 to 585 ms), with more time
+# copying, so it is not a recommendation. It is the m1max set plus every switch
 # that keeps the game's memory and the GPU's in one place, as Ahmet
 # Dedeler's mac-newbase branch does with VICTORY_ALIAS, _POOL and _TILES.
 # That branch spends 32 ms a frame preparing against our 140 ms on the same
