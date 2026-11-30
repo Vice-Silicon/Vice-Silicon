@@ -6207,21 +6207,44 @@ impl HostList {
         // so the batch sees them in list order.
         let mut slot_run: Option<&std::sync::Arc<crate::bindless::Viewed>> = None;
         let mut slot_indices: Vec<u32> = Vec::new();
-        let mut locks_saved = 0;
-        let mut flush_slots = |run: &mut Option<&std::sync::Arc<crate::bindless::Viewed>>,
-                               indices: &mut Vec<u32>,
-                               batch: &mut Batch| {
+        let mut locks_saved = 0u64;
+        // Functions, not closures: both paths add to `locks_saved` (#851).
+        fn flush_slots(
+            run: &mut Option<&std::sync::Arc<crate::bindless::Viewed>>,
+            indices: &mut Vec<u32>,
+            batch: &mut Batch,
+            locks_saved: &mut u64,
+        ) {
             if let Some(viewed) = run.take()
                 && !indices.is_empty()
             {
                 crate::bindless::refresh_slots(viewed, indices, |s, a, l| batch.add(s, a, l));
-                locks_saved += (indices.len() - 1) as u64;
+                *locks_saved += (indices.len() - 1) as u64;
             }
             indices.clear();
-        };
+        }
+        // `VICTORY_SLOT_GROUP=1` (`crate::slot_group`): a list's slots of
+        // each heap looked up once, before a step that needs today's order
+        // and at the list's end.
+        let group = crate::slot_group::mode() == crate::slot_group::Mode::On;
+        let mut groups: crate::slot_group::Groups<SameHeap<'_>> = Default::default();
+        fn flush_groups(
+            groups: &mut crate::slot_group::Groups<SameHeap<'_>>,
+            batch: &mut Batch,
+            locks_saved: &mut u64,
+        ) {
+            for (SameHeap(viewed), indices) in groups.drain() {
+                crate::bindless::refresh_slots(viewed, &indices, |s, a, l| batch.add(s, a, l));
+                *locks_saved += (indices.len() - 1) as u64;
+            }
+        }
         for step in steps {
-            if !matches!(step, Step::Slot(..)) {
-                flush_slots(&mut slot_run, &mut slot_indices, batch);
+            if group {
+                if crate::slot_group::barrier(step_group_kind(step)) && !groups.is_empty() {
+                    flush_groups(&mut groups, batch, &mut locks_saved);
+                }
+            } else if !matches!(step, Step::Slot(..)) {
+                flush_slots(&mut slot_run, &mut slot_indices, batch, &mut locks_saved);
             }
             // Refreshes, slots, tables and constants (tens of thousands a
             // frame, each well under a microsecond) read no clock here: two
@@ -6337,9 +6360,15 @@ impl HostList {
                     continue;
                 }
                 Step::Slot(viewed, index) => {
+                    if group {
+                        if batch.need_slot(viewed, *index) {
+                            groups.push(SameHeap(viewed), *index);
+                        }
+                        continue;
+                    }
                     if batch.need_slot(viewed, *index) {
                         if slot_run.is_some_and(|run| !std::sync::Arc::ptr_eq(run, viewed)) {
-                            flush_slots(&mut slot_run, &mut slot_indices, batch);
+                            flush_slots(&mut slot_run, &mut slot_indices, batch, &mut locks_saved);
                         }
                         slot_run = Some(viewed);
                         slot_indices.push(*index);
@@ -6422,10 +6451,44 @@ impl HostList {
                 COPY_KINDS[kind + 2].fetch_add(copied as u64, Ordering::Relaxed);
             }
         }
-        flush_slots(&mut slot_run, &mut slot_indices, batch);
+        if group {
+            flush_groups(&mut groups, batch, &mut locks_saved);
+        } else {
+            flush_slots(&mut slot_run, &mut slot_indices, batch, &mut locks_saved);
+        }
         if locks_saved > 0 {
             SLOT_LOCKS_SAVED.fetch_add(locks_saved, Ordering::Relaxed);
         }
+    }
+}
+
+/// A view heap compared by identity (`VICTORY_SLOT_GROUP`).
+#[derive(Clone, Copy)]
+struct SameHeap<'a>(&'a std::sync::Arc<crate::bindless::Viewed>);
+
+impl PartialEq for SameHeap<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(self.0, other.0)
+    }
+}
+
+/// A step's kind for `crate::slot_group`'s rule.
+fn step_group_kind(step: &Step) -> crate::slot_group::Kind {
+    use crate::slot_group::Kind;
+    match step {
+        Step::Copy(..) => Kind::Copy,
+        Step::Move(..) => Kind::Move,
+        Step::Fill(..) => Kind::Fill,
+        Step::Snapshot(..) => Kind::Snapshot,
+        Step::Constant(..) => Kind::Constant,
+        Step::Refresh(..) => Kind::Refresh,
+        Step::Slot(..) => Kind::Slot,
+        Step::Table(_) => Kind::Table,
+        Step::Host(_) => Kind::Host,
+        Step::GpuWrite(..) => Kind::GpuWrite,
+        Step::Texture(..) => Kind::Texture,
+        Step::Heap(_) => Kind::Heap,
+        Step::Memory(_) => Kind::Memory,
     }
 }
 

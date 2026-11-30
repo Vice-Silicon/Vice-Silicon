@@ -36,6 +36,8 @@ mod ambient_set;
 mod batch;
 #[cfg(windows)]
 mod bindless;
+#[cfg(windows)]
+mod slot_group;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 // Plain std, so its tests run everywhere.
