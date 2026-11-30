@@ -125,6 +125,86 @@ pub(super) enum Cmd {
     ResolveQueries(This, u32, u32, u32, This, u64),
 }
 
+/// The title methods [`Cmd`]s stand for, by [`Cmd::code`] (the watchdog's
+/// report).
+const NAMES: [&str; 34] = [
+    "DrawInstanced",
+    "DrawIndexedInstanced",
+    "Dispatch",
+    "DispatchX",
+    "DispatchMesh",
+    "DispatchMeshX",
+    "ExecuteIndirect",
+    "Set*RootDescriptorTable",
+    "Set*Root32BitConstants",
+    "Set*RootView",
+    "SetPipelineState",
+    "SetDescriptorHeaps",
+    "IASetIndexBuffer",
+    "IASetVertexBuffers",
+    "IASetPrimitiveTopology",
+    "RSSetViewports",
+    "RSSetScissorRects",
+    "OMSetBlendFactor",
+    "OMSetStencilRef",
+    "OMSetDepthBounds",
+    "OMSetRenderTargets",
+    "ResourceBarrier",
+    "BarrierX",
+    "CopyBufferRegion",
+    "CopyTextureRegion",
+    "CopyResource",
+    "ResolveSubresource",
+    "ClearRenderTargetView",
+    "ClearDepthStencilView",
+    "ClearUnorderedAccessView",
+    "CopyMemoryX",
+    "WriteValueBottomOfPipe",
+    "WaitBitValueX",
+    "ResolveQueryData",
+];
+
+impl Cmd {
+    fn code(&self) -> u8 {
+        match self {
+            Cmd::Draw(..) => 0,
+            Cmd::DrawIndexed(..) => 1,
+            Cmd::Dispatch(..) => 2,
+            Cmd::DispatchX(..) => 3,
+            Cmd::DispatchMesh(..) => 4,
+            Cmd::DispatchMeshX(..) => 5,
+            Cmd::Indirect { .. } => 6,
+            Cmd::Table(..) => 7,
+            Cmd::Constant(..) | Cmd::Constants(..) => 8,
+            Cmd::View(..) => 9,
+            Cmd::Pipeline(..) => 10,
+            Cmd::Heaps(..) => 11,
+            Cmd::IndexBuffer(..) => 12,
+            Cmd::VertexBuffers(..) => 13,
+            Cmd::Topology(..) => 14,
+            Cmd::Viewports(..) => 15,
+            Cmd::Scissors(..) => 16,
+            Cmd::BlendFactor(..) => 17,
+            Cmd::StencilRef(..) => 18,
+            Cmd::DepthBounds(..) => 19,
+            Cmd::Targets(..) => 20,
+            Cmd::Barrier(..) => 21,
+            Cmd::BarrierGroups(..) => 22,
+            Cmd::CopyBuffer(..) => 23,
+            Cmd::CopyTexture(..) => 24,
+            Cmd::CopyResource(..) => 25,
+            Cmd::Resolve(..) => 26,
+            Cmd::ClearRtv(..) => 27,
+            Cmd::ClearDsv(..) => 28,
+            Cmd::ClearUav(..) => 29,
+            Cmd::CopyMemory(..) => 30,
+            Cmd::Write32(..) | Cmd::Write64(..) => 31,
+            Cmd::Wait32(..) | Cmd::Wait64(..) => 32,
+            Cmd::ResolveQueries(..) => 33,
+        }
+    }
+}
+
 /// Memory of a list's own for what its calls pass by pointer: blocks that
 /// never move while the list records (a draw state keeps the addresses of
 /// the render target copies for the list's next segment), all reused once
@@ -417,9 +497,11 @@ pub(super) fn copy_texture(
 
 /// Replays `cmds` into the list, in order, through the methods the title
 /// called.
-fn replay(this: This, cmds: &[Cmd]) {
+fn replay(this: This, cmds: &[Cmd], progress: &watchdog::Progress) {
     use super::state;
-    for &cmd in cmds {
+    for (at, &cmd) in cmds.iter().enumerate() {
+        progress.at.store(at as u32, Relaxed);
+        progress.cmd.store(cmd.code(), Relaxed);
         match cmd {
             Cmd::Draw(v, i, f, fi) => state::draw(this, v, i, f, fi),
             Cmd::DrawIndexed(n, i, f, b, fi) => state::draw_indexed(this, n, i, f, b, fi),
@@ -613,7 +695,15 @@ impl Job {
         let started = Instant::now();
         let mut done = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
         while !*done {
-            done = self.done.1.wait(done).unwrap_or_else(|e| e.into_inner());
+            let (guard, timed_out) = self
+                .done
+                .1
+                .wait_timeout(done, watchdog::REPORT)
+                .unwrap_or_else(|e| e.into_inner());
+            done = guard;
+            if timed_out.timed_out() && !*done {
+                watchdog::waiting(self.list, self.state.load(Acquire), started.elapsed());
+            }
         }
         STATS[stat].fetch_add(1, Relaxed);
         STATS[stat + 1].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
@@ -625,7 +715,9 @@ impl Job {
 fn translate(this: This, cmds: &[Cmd], pins: &mut Vec<usize>, close: bool) {
     let d = deferred(this);
     d.replaying.store(me(), Release);
-    replay(this, cmds);
+    let progress = watchdog::begin(this, cmds.len(), close);
+    replay(this, cmds, &progress);
+    progress.at.store(cmds.len() as u32, Relaxed);
     if close {
         super::close_now(this);
     }
@@ -690,8 +782,10 @@ thread_local! {
 /// `any` lets them go in any order, all at once. What a list's translation
 /// decides may follow from an earlier one's on the same thread (whether a
 /// buffer goes in place, the textures the GPU writes at an address); the
-/// tests find no difference (copy_order's footprint test, which failed in
-/// any order, failed for the race d5dd7208 fixed), a title may.
+/// tests find no difference, but in Grand Theft Auto VI a run in any order
+/// hung in the loading screen with every thread waiting, which the tests do
+/// not show yet, so `thread` stays the default until that is found (the
+/// watchdog reports a translation that does not end, and where it is).
 fn order_by_thread() -> bool {
     static THREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *THREAD.get_or_init(|| std::env::var("VICTORY_DEFER_ORDER").map_or(true, |v| v != "any"))
@@ -794,6 +888,11 @@ mod pool {
         std::env::var(name).ok().and_then(|v| v.parse().ok())
     }
 
+    /// Jobs queued and threads asleep now (the watchdog's report).
+    pub(super) fn state() -> (usize, usize) {
+        (QUEUED.load(Relaxed), ASLEEP.load(Relaxed))
+    }
+
     pub(super) fn workers() -> usize {
         static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         *N.get_or_init(|| {
@@ -865,6 +964,157 @@ mod pool {
     fn work() {
         loop {
             take().try_run(true);
+        }
+    }
+}
+
+/// Translations that take long, reported (`VICTORY_DEFER_RECORD`): a list
+/// translated or a wait for one that lasts [`watchdog::REPORT`] or longer is
+/// logged with the list, the call being replayed, the thread, and the pool,
+/// and again at every multiple of it, so a translation that never ends says
+/// where it is.
+mod watchdog {
+    use super::*;
+
+    /// A translation under way.
+    pub(super) struct Progress {
+        list: usize,
+        calls: usize,
+        close: bool,
+        started: Instant,
+        thread: String,
+        /// The call being replayed (its index) and its method ([`NAMES`]).
+        pub(super) at: std::sync::atomic::AtomicU32,
+        pub(super) cmd: AtomicU8,
+        /// Reports made of it.
+        reported: std::sync::atomic::AtomicU32,
+    }
+
+    /// How long a translation or a wait for one runs before it is reported.
+    pub(super) const REPORT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    static RUNNING: Mutex<Vec<Arc<Progress>>> = Mutex::new(Vec::new());
+
+    /// A translation of `calls` calls of `list` begins on this thread;
+    /// dropped, it is over.
+    pub(super) fn begin(list: This, calls: usize, close: bool) -> Running {
+        start();
+        let p = Arc::new(Progress {
+            list: list as usize,
+            calls,
+            close,
+            started: Instant::now(),
+            thread: thread_name(),
+            at: std::sync::atomic::AtomicU32::new(0),
+            cmd: AtomicU8::new(u8::MAX),
+            reported: std::sync::atomic::AtomicU32::new(0),
+        });
+        RUNNING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(p.clone());
+        Running(p)
+    }
+
+    pub(super) struct Running(Arc<Progress>);
+
+    impl std::ops::Deref for Running {
+        type Target = Progress;
+        fn deref(&self) -> &Progress {
+            &self.0
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+            running.retain(|p| !Arc::ptr_eq(p, &self.0));
+            drop(running);
+            let reported = self.0.reported.load(Relaxed);
+            if reported > 0 {
+                tracing::warn!(
+                    list = format_args!("{:#x}", self.0.list),
+                    secs = self.0.started.elapsed().as_secs_f64(),
+                    "a list's translation reported as long ended"
+                );
+            }
+        }
+    }
+
+    fn thread_name() -> String {
+        let name = std::thread::current().name().unwrap_or("").to_owned();
+        // SAFETY: no arguments.
+        let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        format!("{tid:#x} {name}")
+    }
+
+    /// A wait of this thread for `list`'s translation (in `state`) has
+    /// lasted `waited`.
+    pub(super) fn waiting(list: usize, state: u8, waited: std::time::Duration) {
+        tracing::warn!(
+            list = format_args!("{list:#x}"),
+            state = ["queued", "running", "done"]
+                .get(usize::from(state))
+                .copied()
+                .unwrap_or("?"),
+            thread = thread_name(),
+            secs = waited.as_secs_f64(),
+            "a wait for a list's translation is long (VICTORY_DEFER_RECORD)"
+        );
+        report();
+    }
+
+    fn start() {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("victory-translate-watch".into())
+                .spawn(|| {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        report();
+                    }
+                });
+        });
+    }
+
+    /// Logs the translations running for [`REPORT`] or longer, once per
+    /// [`REPORT`] each, and the pool's state with them.
+    fn report() {
+        let running: Vec<Arc<Progress>> = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut any = false;
+        for p in &running {
+            let took = p.started.elapsed();
+            let due = (took.as_secs() / REPORT.as_secs()) as u32;
+            if due == 0 || p.reported.fetch_max(due, Relaxed) >= due {
+                continue;
+            }
+            any = true;
+            let at = p.at.load(Relaxed);
+            let cmd = NAMES
+                .get(usize::from(p.cmd.load(Relaxed)))
+                .copied()
+                .unwrap_or("none yet");
+            tracing::warn!(
+                list = format_args!("{:#x}", p.list),
+                thread = %p.thread,
+                secs = took.as_secs_f64(),
+                call = at,
+                calls = p.calls,
+                method = cmd,
+                closing = p.close && at as usize >= p.calls,
+                "a list's translation is long (VICTORY_DEFER_RECORD): where it is"
+            );
+        }
+        if any {
+            let (queued, asleep) = pool::state();
+            tracing::warn!(
+                translating = running.len(),
+                threads = pool::workers(),
+                queued,
+                asleep,
+                "the translation pool now"
+            );
         }
     }
 }
