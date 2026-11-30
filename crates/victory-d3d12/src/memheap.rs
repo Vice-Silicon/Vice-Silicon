@@ -182,6 +182,7 @@ pub(crate) fn unwrap(gpu: &Gpu, key: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&w.gpu);
+    textures::forget_views(0, w.buffer);
     residency::release(gpu, w.buffer);
 }
 

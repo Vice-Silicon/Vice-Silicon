@@ -177,6 +177,7 @@ impl Drop for Resource {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&self.gpu);
         }
+        textures::forget_views(self.texture, self.buffer);
         if let Some(g) = gpu() {
             for h in [self.buffer, self.texture] {
                 residency::release(g, h);
