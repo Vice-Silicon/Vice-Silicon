@@ -20,6 +20,12 @@ The step 0 probe for that work, which needs no game files, is in issue #221.
 | `HostPresent` | Presenting rendered frames and optional composited overlays (`present`) | Partial (DXGI swap chain / compositor path behind trait; GPU texture detiling next) |
 | `HostBackend` / `BackendKind` | Host selection switch via `VICTORY_HOST` (`d3d12` default; `metal` planned) | Partial (selection & fallback switch wired; Metal implementation next) |
 
+## The Metal host's bridge
+
+VIctory runs on a Mac as a Windows program, so it reaches Metal through DXMT's `winemetal` (3Shain/dxmt): a Wine builtin DLL whose exports forward through a Wine unix call to a Mach-O library that drives Metal. `tools/macos/install-winemetal.sh`, run by `setup.sh` when `VICTORY_WINEMETAL=1` is set, installs `winemetal.dll` and `winemetal.so` from DXMT's v0.80 release (MIT, pinned by SHA-256) into the Wine that setup builds, and nothing else of DXMT. `crates/victory-metal` loads the DLL at run time and mirrors the v0.80 header's structs, so a build or a host without it is unaffected.
+
+`tools/macos/test-wine.sh -p victory-metal` checks the bridge without game files: Metal wraps 64 KiB of `VirtualAlloc` memory with no copy, a compute dispatch rewrites it, the CPU reads the result at the same address, and the GPU then reads what the CPU wrote, with no copy or flush either way.
+
 ## What comes next, in order
 
 1. **Recording commands.** Buffer copies, buffer state barriers, global shader-write barriers, closing a list (`HostCommands`), compute dispatches and root bindings (`HostCompute` in `draw.rs`, `widened.rs`), texture copies and texture state barriers (`HostTextures` in `texture.rs`, `bindless.rs`, `list.rs`, `resource.rs`), and fixed-function graphics state, vertex/index bindings, draws, and mesh dispatches (`HostGraphics` in `draw.rs`) are now behind traits (`widened.rs` has no remaining direct `HostList::list` calls). Render target binding, clears, graphics root bindings, descriptor tables, and remaining raw barriers still record into `HostList::list` directly (`draw.rs`, `memory.rs`, `list.rs`, `composite.rs`) and come next.

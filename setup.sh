@@ -143,6 +143,15 @@ else
   trap - EXIT
 fi
 
+# 6b. DXMT's winemetal, the bridge the opt-in Metal host uses (#221,
+# docs/backend.md). The default route (D3D12 through D3DMetal) does not use
+# it, so it is fetched only with VICTORY_WINEMETAL=1 while the Metal host is
+# being built, and a failed download only warns.
+if [[ ${VICTORY_WINEMETAL:-0} == 1 ]]; then
+  tools/macos/install-winemetal.sh "$WINE_DIR" \
+    || print -P "%F{yellow}warning:%f winemetal could not be installed; the Metal host stays unavailable. Run ./setup.sh again to retry"
+fi
+
 # 7. VIctory itself.
 say "building VIctory"
 [[ -f victory.toml ]] || cp victory.example.toml victory.toml
