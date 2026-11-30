@@ -1284,11 +1284,10 @@ impl Staging {
             })
             .map(|i| (i as u32, None))
             .collect();
-        let buffer = if fresh.is_empty() {
-            None
-        } else {
-            detile(self, &last.read, &fresh)
-        };
+        if fresh.is_empty() {
+            return (size, None);
+        }
+        let buffer = detile(self, &last.read, &fresh);
         if buffer.is_some() {
             self.uploaded_once
                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2780,4 +2779,6 @@ pub(crate) mod tests {
             detile / n
         );
     }
+
+    mod mip_padding;
 }
