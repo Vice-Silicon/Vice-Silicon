@@ -275,7 +275,10 @@ mod tests {
     /// asynchronous and drop immediately.
     #[test]
     fn cold_compute_waits_after_graphics_budget_is_exhausted() {
-        let budgets = WaitBudgets::with_budgets(Duration::from_millis(30), Duration::from_millis(600));
+        // The compute window is far longer than the worker's 70 ms, so a
+        // worker thread that starts late under load still lands inside it;
+        // the wait ends as soon as the worker signals.
+        let budgets = WaitBudgets::with_budgets(Duration::from_millis(30), Duration::from_secs(5));
         let done = Arc::new((Mutex::new(()), Condvar::new()));
 
         // Exhaust frame 1's graphics budget with a slow graphics pipeline.
@@ -332,29 +335,39 @@ mod tests {
     /// A compute pipeline that exceeds its per-pipeline compilation cap stops
     /// getting the extended compute wait on subsequent frames, and concurrent
     /// compute waits share one wall-clock frame window.
+    ///
+    /// The upper bounds on `waited` are kept far from the waits they check:
+    /// with the whole suite running in parallel, a condvar timeout can wake
+    /// tens of milliseconds late (#747).
     #[test]
     fn compute_waits_stop_after_pipeline_and_frame_caps() {
-        let budgets = WaitBudgets::with_budgets(Duration::from_millis(20), Duration::from_millis(120));
+        let compute_budget = Duration::from_secs(5);
+        let budgets = WaitBudgets::with_budgets(Duration::from_millis(20), compute_budget);
         let done = (Mutex::new(()), Condvar::new());
 
-        // Pipeline has already been compiling for 80 ms of a 120 ms cap.
-        let started_making = Instant::now() - Duration::from_millis(80);
+        // Pipeline has already been compiling for all but 40 ms of its cap, so
+        // it waits only for those 40 ms, not for the frame's whole window.
+        let started_making = Instant::now() - (compute_budget - Duration::from_millis(40));
         let first = budgets.wait_for(1, true, || started_making.elapsed(), || false, &done);
         assert!(!first.ready);
         assert!(first.used_compute_budget);
         assert!(first.compute_timed_out);
         assert!(first.pipeline_timed_out);
-        assert!(first.waited < Duration::from_millis(100));
+        assert!(first.waited < compute_budget / 2);
 
         // On the next frame, the same stalled pipeline falls back to the short
         // graphics budget rather than burning another compute window.
         let next_frame = budgets.wait_for(2, true, || started_making.elapsed(), || false, &done);
         assert!(!next_frame.ready);
         assert!(!next_frame.used_compute_budget);
-        assert!(next_frame.waited < Duration::from_millis(80));
+        assert!(next_frame.waited < compute_budget / 2);
 
         // Frame 3: once the wall-clock compute window expires, another compute
         // dispatch on the same frame drops immediately without waiting again.
+        // A short window keeps the test fast; nothing here bounds a wait from
+        // above.
+        let budgets =
+            WaitBudgets::with_budgets(Duration::from_millis(20), Duration::from_millis(120));
         let frame3_a = budgets.wait_for(3, true, || Duration::ZERO, || false, &done);
         assert!(frame3_a.compute_timed_out);
         let frame3_b = budgets.wait_for(3, true, || Duration::ZERO, || false, &done);
