@@ -6008,9 +6008,36 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         batch.constants.next_list();
+        // Consecutive table slots of one heap, looked up under one take of
+        // its lock (`bindless::refresh_slots`); done before any other step,
+        // so the batch sees them in list order.
+        let mut slot_run: Option<&std::sync::Arc<crate::bindless::Viewed>> = None;
+        let mut slot_indices: Vec<u32> = Vec::new();
+        let flush_slots = |run: &mut Option<&std::sync::Arc<crate::bindless::Viewed>>,
+                           indices: &mut Vec<u32>,
+                           batch: &mut Batch| {
+            if let Some(viewed) = run.take()
+                && !indices.is_empty()
+            {
+                crate::bindless::refresh_slots(viewed, indices, |s, a, l| batch.add(s, a, l));
+            }
+            indices.clear();
+        };
         for step in steps {
+            if !matches!(step, Step::Slot(..)) {
+                flush_slots(&mut slot_run, &mut slot_indices, batch);
+            }
+            // Refreshes, slots, tables and constants (tens of thousands a
+            // frame, each well under a microsecond) read no clock here: two
+            // clock reads cost about what such a step does, a count in
+            // microseconds rounds them to nothing, and `StepTimer` samples
+            // them one in 16.
             #[cfg(feature = "diagnostics")]
-            let started = std::time::Instant::now();
+            let started = (!matches!(
+                step,
+                Step::Refresh(..) | Step::Slot(..) | Step::Table(..) | Step::Constant(..)
+            ))
+            .then(std::time::Instant::now);
             // The preparing report counts the copies' time only (the other
             // steps `continue` before it): they read no clock without
             // diagnostics.
@@ -6033,22 +6060,24 @@ impl HostList {
             };
             let _step = StepTimer::start(step_kind);
             #[cfg(feature = "diagnostics")]
-            let _timed = crate::watch::Timed(
-                started,
-                match step {
-                    Step::Refresh(..) | Step::Slot(..) | Step::Table(..) | Step::Constant(..) => {
-                        C::StepRefreshUs
-                    }
-                    Step::Copy(..) | Step::Move(..) | Step::Fill(..) | Step::Snapshot(..) => {
-                        C::StepCopyUs
-                    }
-                    Step::Host(_) => C::StepWorkUs,
-                    Step::GpuWrite(..) => C::StepGpuWriteUs,
-                    Step::Texture(..) => C::StepTextureUs,
-                    Step::Heap(_) => C::StepHeapUs,
-                    Step::Memory(_) => C::StepMemoryUs,
-                },
-            );
+            let _timed = started.map(|started| {
+                crate::watch::Timed(
+                    started,
+                    match step {
+                        Step::Refresh(..) | Step::Slot(..) | Step::Table(..) | Step::Constant(..) => {
+                            C::StepRefreshUs
+                        }
+                        Step::Copy(..) | Step::Move(..) | Step::Fill(..) | Step::Snapshot(..) => {
+                            C::StepCopyUs
+                        }
+                        Step::Host(_) => C::StepWorkUs,
+                        Step::GpuWrite(..) => C::StepGpuWriteUs,
+                        Step::Texture(..) => C::StepTextureUs,
+                        Step::Heap(_) => C::StepHeapUs,
+                        Step::Memory(_) => C::StepMemoryUs,
+                    },
+                )
+            });
             let copied = match step {
                 // `VICTORY_SAME_COPIES=skip`: a copy that changes nothing
                 // anywhere is left out (`same_copy`).
@@ -6113,7 +6142,11 @@ impl HostList {
                 }
                 Step::Slot(viewed, index) => {
                     if batch.need_slot(viewed, *index) {
-                        crate::bindless::refresh_slot(viewed, *index, |s, a, l| batch.add(s, a, l));
+                        if slot_run.is_some_and(|run| !std::sync::Arc::ptr_eq(run, viewed)) {
+                            flush_slots(&mut slot_run, &mut slot_indices, batch);
+                        }
+                        slot_run = Some(viewed);
+                        slot_indices.push(*index);
                     }
                     continue;
                 }
@@ -6128,7 +6161,7 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Runs, 1);
-                        add(C::RunUs, started.elapsed().as_micros() as u64);
+                        add(C::RunUs, started.map_or(0, |s| s.elapsed().as_micros() as u64));
                     }
                     continue;
                 }
@@ -6193,6 +6226,7 @@ impl HostList {
                 COPY_KINDS[kind + 2].fetch_add(copied as u64, Ordering::Relaxed);
             }
         }
+        flush_slots(&mut slot_run, &mut slot_indices, batch);
     }
 }
 

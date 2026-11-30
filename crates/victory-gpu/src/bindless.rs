@@ -1486,19 +1486,22 @@ pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize, 
     }
 }
 
-/// Per submission: the buffer range of the view currently in `index`. A
-/// table draw may have been recorded with another view in that slot.
-pub(crate) fn refresh_slot(
+/// Per submission: the buffer ranges of the views currently in `indices`
+/// (`add` each one not clean), in their order, under one take of the heap's
+/// lock. A table draw may have been recorded with another view in a slot.
+pub(crate) fn refresh_slots(
     viewed: &Viewed,
-    index: u32,
+    indices: &[u32],
     mut add: impl FnMut(&Arc<Shadow>, usize, usize),
 ) {
     let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(Seen::Buffer(shadow, address, len, _)) = inner.slots.get(&index) else {
-        return;
-    };
-    if !shadow.clean() && !crate::watch::clean_bit(shadow.dirty_bit()) {
-        add(shadow, *address as usize, *len as usize);
+    for index in indices {
+        let Some(Seen::Buffer(shadow, address, len, _)) = inner.slots.get(index) else {
+            continue;
+        };
+        if !shadow.clean() && !crate::watch::clean_bit(shadow.dirty_bit()) {
+            add(shadow, *address as usize, *len as usize);
+        }
     }
 }
 
