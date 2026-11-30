@@ -1426,10 +1426,7 @@ extern "system" fn clear_rtv(
         let Some(color) = (unsafe { color.as_ref() }) else {
             return;
         };
-        let rects = (count > 0 && !rects.is_null()).then(|| {
-            // SAFETY: the title passes `count` rectangles, laid out as the host's.
-            unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
-        });
+        let rects = clear_rects(count, rects);
         const RENDER_TARGET: u32 = 0x4;
         let rtv = host.rtv(&texture, record.desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
@@ -1442,11 +1439,28 @@ extern "system" fn clear_rtv(
                     State(RENDER_TARGET as i32),
                 )]);
             }
-            list.list.ClearRenderTargetView(rtv, color, rects);
         }
+        crate::backend::HostRenderTargets::clear_render_target_view(list, &rtv, *color, &rects);
     }
     #[cfg(not(windows))]
     let _ = (this, handle, color, count, rects);
+}
+
+#[cfg(windows)]
+fn clear_rects(count: u32, rects: *const Rect) -> Vec<crate::backend::ClearRect> {
+    if count == 0 || rects.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the title passes `count` `Rect`s with `{ left, top, right, bottom }`.
+    let raw = unsafe { std::slice::from_raw_parts(rects, count as usize) };
+    raw.iter()
+        .map(|r| crate::backend::ClearRect {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        })
+        .collect()
 }
 
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
@@ -1462,7 +1476,6 @@ extern "system" fn clear_dsv(
 ) {
     #[cfg(windows)]
     {
-        use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
         let Some(list) = host_list(this) else {
             return clear_lost(3, handle, std::ptr::null());
         };
@@ -1475,29 +1488,24 @@ extern "system" fn clear_dsv(
         ) else {
             return clear_lost(5, handle, record.resource);
         };
-        let rects = (count > 0 && !rects.is_null()).then(|| {
-            // SAFETY: the title passes `count` rectangles, laid out as the host's.
-            unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
-        });
+        let rects = clear_rects(count, rects);
         const DEPTH_WRITE: u32 = 0x10;
         // Without rectangles a clear of every plane needs none of the older
         // contents (`crate::twin`: a newer twin need not be copied in).
-        if rects.is_none() {
+        if rects.is_empty() {
             crate::twin::overwriting(flags, || ensure_state(list, record.resource, DEPTH_WRITE));
         } else {
             ensure_state(list, record.resource, DEPTH_WRITE);
         }
         let dsv = host.dsv(&texture, record.depth_desc().as_ref());
-        // SAFETY: an open list, a fresh view of a live texture.
-        unsafe {
-            list.list.ClearDepthStencilView(
-                dsv,
-                D3D12_CLEAR_FLAGS(flags as i32 & 3),
-                depth,
-                stencil,
-                rects,
-            )
-        };
+        crate::backend::HostRenderTargets::clear_depth_stencil_view(
+            list,
+            &dsv,
+            flags & 3,
+            depth,
+            stencil,
+            &rects,
+        );
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);

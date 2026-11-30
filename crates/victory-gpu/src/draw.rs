@@ -941,15 +941,7 @@ impl State {
         let dsv = dsv_view
             .as_ref()
             .map(|(texture, desc)| host.dsv(texture, desc.as_ref()));
-        // SAFETY: an open list; the views were just made.
-        unsafe {
-            list.list.OMSetRenderTargets(
-                rtvs.len() as u32,
-                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
-                false,
-                dsv.as_ref().map(std::ptr::from_ref),
-            )
-        };
+        crate::backend::HostRenderTargets::set_render_targets(list, &rtvs, dsv.as_ref());
         self.host_targets = Some((rtv_keys, dsv_key));
     }
 
@@ -1678,16 +1670,33 @@ impl State {
         self.bind_heaps(list, false);
         list.keep(&resource);
         let gpu = visible.gpu(slot);
-        // SAFETY: an open list; both slots view the live resource.
-        unsafe {
-            if float {
-                let values = values.map(f32::from_bits);
-                list.list
-                    .ClearUnorderedAccessViewFloat(gpu, at, &resource, &values, rects);
-            } else {
-                list.list
-                    .ClearUnorderedAccessViewUint(gpu, at, &resource, &values, rects);
-            }
+        let clear_rects: Vec<_> = rects
+            .iter()
+            .map(|r| crate::backend::ClearRect {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            })
+            .collect();
+        if float {
+            crate::backend::HostRenderTargets::clear_unordered_access_view_float(
+                list,
+                &gpu,
+                &at,
+                &resource,
+                values.map(f32::from_bits),
+                &clear_rects,
+            );
+        } else {
+            crate::backend::HostRenderTargets::clear_unordered_access_view_uint(
+                list,
+                &gpu,
+                &at,
+                &resource,
+                values,
+                &clear_rects,
+            );
         }
     }
 
@@ -6711,8 +6720,9 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
                 if flags == 1 {
                     crate::list::ensure_state(&list, target, 0x4);
                     let rtv = host.rtv(&gpu, None);
-                    // SAFETY: a live render target in the writable state.
-                    unsafe { list.list.ClearRenderTargetView(rtv, &expected, None) };
+                    crate::backend::HostRenderTargets::clear_render_target_view(
+                        &list, &rtv, expected, &[],
+                    );
                 } else {
                     let uav = View::Unordered(
                         target as usize,
