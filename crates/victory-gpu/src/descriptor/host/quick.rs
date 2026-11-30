@@ -353,6 +353,12 @@ mod tests {
     /// pages, made null with the title's own bytes and written again.
     #[test]
     fn gathered_heap_syncs_match_syncs_a_page_at_a_time() {
+        // Both heaps leave placed-texture slots null (`0`): with the default
+        // `keep`, a host texture another test made meanwhile could be made in
+        // one heap's sync and not the other's.
+        let _guard = crate::descriptor::host::tests::PlacedAtOnceGuard::set(
+            crate::descriptor::host::PlacedAtOnce::Off,
+        );
         if host().is_none() {
             return; // no host GPU here
         }
@@ -463,6 +469,9 @@ mod tests {
     /// placed textures, UAVs, refused views, duplicates, overwrites, and clears.
     #[test]
     fn quick_sync_matches_standard_across_buffer_views_textures_uavs_and_duplicates() {
+        // Placed-texture slots stay null until read (`0`), as this test expects;
+        // the default `keep` would make one at once when a host texture exists.
+        let _placed = crate::descriptor::host::tests::PlacedAtOnceGuard::set(crate::descriptor::host::PlacedAtOnce::Off);
         if host().is_none() {
             return; // no host GPU here
         }
@@ -666,6 +675,9 @@ mod tests {
     /// duplicate template slot.
     #[test]
     fn quick_sync_gpu_reads_match_standard_for_cbv_typed_structured_placed_and_widened_srvs() {
+        // Placed-texture slots stay null until read (`0`), as this test expects;
+        // the default `keep` would make one at once when a host texture exists.
+        let _placed = crate::descriptor::host::tests::PlacedAtOnceGuard::set(crate::descriptor::host::PlacedAtOnce::Off);
         const SHADER: &str = r#"
 ByteAddressBuffer cbv_raw : register(t0);
 Buffer<uint> typed_u32 : register(t1);
