@@ -17,13 +17,13 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::backend::{
-    BackendKind, BufferState, HostBackend, HostCommands, HostCompute, HostGpu, HostMemory,
-    HostPipelines, HostPresent, HostTextures, TextureBox, TextureCopyLocation, TextureState,
-    TitleBuffer,
+    BackendKind, BufferState, HostBackend, HostCommands, HostCompute, HostGpu, HostGraphics,
+    HostMemory, HostPipelines, HostPresent, HostRect, HostTextures, IndexBufferView, TextureBox,
+    TextureCopyLocation, TextureState, TitleBuffer, VertexBufferView, Viewport,
 };
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, D3D_PRIMITIVE_TOPOLOGY};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -7971,6 +7971,146 @@ impl HostTextures for HostList {
     }
 }
 
+impl HostGraphics for HostList {
+    fn set_primitive_topology(&self, topology: u32) {
+        // SAFETY: an open command list.
+        unsafe {
+            self.list
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(topology as i32));
+        }
+    }
+
+    fn set_viewports(&self, viewports: &[Viewport]) {
+        let d3d: Vec<_> = viewports
+            .iter()
+            .map(|v| D3D12_VIEWPORT {
+                TopLeftX: v.top_left_x,
+                TopLeftY: v.top_left_y,
+                Width: v.width,
+                Height: v.height,
+                MinDepth: v.min_depth,
+                MaxDepth: v.max_depth,
+            })
+            .collect();
+        // SAFETY: an open command list.
+        unsafe {
+            self.list.RSSetViewports(&d3d);
+        }
+    }
+
+    fn set_scissor_rects(&self, rects: &[HostRect]) {
+        let d3d: Vec<_> = rects
+            .iter()
+            .map(|r| RECT {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            })
+            .collect();
+        // SAFETY: an open command list.
+        unsafe {
+            self.list.RSSetScissorRects(&d3d);
+        }
+    }
+
+    fn set_blend_factor(&self, factor: Option<[f32; 4]>) {
+        // SAFETY: an open command list.
+        unsafe {
+            self.list.OMSetBlendFactor(factor.as_ref());
+        }
+    }
+
+    fn set_stencil_ref(&self, reference: u32) {
+        // SAFETY: an open command list.
+        unsafe {
+            self.list.OMSetStencilRef(reference);
+        }
+    }
+
+    fn set_depth_bounds(&self, min: f32, max: f32) {
+        if let Some(list) = &self.depth_bounds {
+            // SAFETY: the host supports depth bounds and the command list is open.
+            unsafe {
+                list.OMSetDepthBounds(min, max);
+            }
+        }
+    }
+
+    fn set_vertex_buffers(&self, start_slot: u32, views: &[VertexBufferView]) {
+        let d3d: Vec<_> = views
+            .iter()
+            .map(|v| D3D12_VERTEX_BUFFER_VIEW {
+                BufferLocation: v.gpu_address,
+                SizeInBytes: v.size_bytes,
+                StrideInBytes: v.stride_bytes,
+            })
+            .collect();
+        // SAFETY: an open command list; callers keep the referenced buffers alive.
+        unsafe {
+            self.list
+                .IASetVertexBuffers(start_slot, (!d3d.is_empty()).then_some(d3d.as_slice()));
+        }
+    }
+
+    fn set_index_buffer(&self, view: Option<&IndexBufferView>) {
+        let d3d = view.map(|v| D3D12_INDEX_BUFFER_VIEW {
+            BufferLocation: v.gpu_address,
+            SizeInBytes: v.size_bytes,
+            Format: DXGI_FORMAT(v.format as i32),
+        });
+        // SAFETY: an open command list; callers keep any referenced buffer alive.
+        unsafe {
+            self.list.IASetIndexBuffer(d3d.as_ref().map(std::ptr::from_ref));
+        }
+    }
+
+    fn draw_instanced(
+        &self,
+        vertex_count: u32,
+        instance_count: u32,
+        start_vertex: u32,
+        start_instance: u32,
+    ) {
+        // SAFETY: an open command list with graphics pipeline state configured.
+        unsafe {
+            self.list
+                .DrawInstanced(vertex_count, instance_count, start_vertex, start_instance);
+        }
+    }
+
+    fn draw_indexed_instanced(
+        &self,
+        index_count: u32,
+        instance_count: u32,
+        start_index: u32,
+        base_vertex: i32,
+        start_instance: u32,
+    ) {
+        // SAFETY: an open command list with graphics pipeline and index buffer configured.
+        unsafe {
+            self.list.DrawIndexedInstanced(
+                index_count,
+                instance_count,
+                start_index,
+                base_vertex,
+                start_instance,
+            );
+        }
+    }
+
+    fn dispatch_mesh(&self, x: u32, y: u32, z: u32) -> bool {
+        let Ok(l6) = self.list.cast::<ID3D12GraphicsCommandList6>() else {
+            return false;
+        };
+        // SAFETY: an open command list supporting `ID3D12GraphicsCommandList6`.
+        unsafe {
+            l6.DispatchMesh(x, y, z);
+        }
+        true
+    }
+}
+
 impl Host {
     /// An unmapped `D3D12_HEAP_TYPE_READBACK` buffer of `size` bytes in
     /// `D3D12_RESOURCE_STATE_COPY_DEST`.
@@ -11564,5 +11704,60 @@ void main(uint3 id : SV_DispatchThreadID) {
         };
         assert_eq!(host.kind(), BackendKind::D3D12);
         assert_eq!(host.name(), "d3d12");
+    }
+
+    #[test]
+    fn host_graphics_state_and_bindings_execute() {
+        use crate::backend::{
+            HostCommands, HostGpu, HostGraphics, HostMemory, HostRect, IndexBufferView,
+            VertexBufferView, Viewport,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UINT;
+
+        let Some(host) = super::host() else {
+            return;
+        };
+        let _mode = super::ModeGuard::new(false, false);
+
+        let vb = host.default_buffer(256).expect("vertex buffer");
+        let ib = host.default_buffer(64).expect("index buffer");
+        // SAFETY: live default buffers.
+        let (vb_gpu, ib_gpu) = unsafe { (vb.GetGPUVirtualAddress(), ib.GetGPUVirtualAddress()) };
+
+        let list = host.new_list().expect("new list");
+        list.set_primitive_topology(4);
+        list.set_viewports(&[Viewport {
+            top_left_x: 0.0,
+            top_left_y: 0.0,
+            width: 64.0,
+            height: 64.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }]);
+        list.set_scissor_rects(&[HostRect {
+            left: 0,
+            top: 0,
+            right: 64,
+            bottom: 64,
+        }]);
+        list.set_blend_factor(Some([1.0, 0.5, 0.25, 1.0]));
+        list.set_stencil_ref(3);
+        list.set_depth_bounds(0.0, 1.0);
+        list.set_vertex_buffers(
+            0,
+            &[VertexBufferView {
+                gpu_address: vb_gpu,
+                size_bytes: 256,
+                stride_bytes: 16,
+            }],
+        );
+        list.set_index_buffer(Some(&IndexBufferView {
+            gpu_address: ib_gpu,
+            size_bytes: 64,
+            format: DXGI_FORMAT_R16_UINT.0 as u32,
+        }));
+        list.set_index_buffer(None);
+        HostCommands::close(&list);
+        host.execute(&[&list]);
     }
 }
