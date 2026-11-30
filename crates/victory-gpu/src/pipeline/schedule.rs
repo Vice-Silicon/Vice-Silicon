@@ -2,10 +2,13 @@
 //! pipeline compilation.
 //!
 //! Requested compute pipelines jump ahead of requested graphics pipelines and
-//! early pre-warms, and get their own bounded wall-clock wait window
-//! (`VICTORY_SYNC_COMPUTE_PSO`, on by default) so one-time compute dispatches
-//! (such as initialization or geometry/skinning bakes) are not dropped when a
-//! cold frame exhausts the shorter graphics compilation budget.
+//! early pre-warms, and a compute dispatch waits for its pipeline
+//! (`VICTORY_SYNC_COMPUTE_PSO`, on by default) instead of being dropped when a
+//! cold frame exhausts the shorter graphics compilation budget: a title's
+//! compute work keeps state from frame to frame, and one frame without it can
+//! spoil the rest of a session (GTA VI's interiors stayed nearly black for
+//! whole runs after 36 to 102 compute dispatches of the world's first frame
+//! were dropped, on D3DMetal too; never in a run without such drops).
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -19,21 +22,76 @@ use std::time::{Duration, Instant};
 /// exceeds [`COMPUTE_BUDGET`]).
 pub(crate) const GRAPHICS_BUDGET: Duration = Duration::from_millis(500);
 
-/// Wall-clock cap for cold compute pipeline waits, both per title frame (from
-/// the frame's first compute wait across all recording threads) and per
-/// pipeline (from when a worker starts compiling it). Bounding both prevents
-/// a cold frame with many compute shaders or a stalled compiler from tripping
-/// a title's frame watchdog.
+/// How long a worker may take to make one compute pipeline (from when it
+/// starts on it) before a dispatch waiting for it gives up: a stalled
+/// compiler. With the title's hang watchdog on and no
+/// `VICTORY_COMPUTE_FRAME_BUDGET`, also the wall-clock window of a title
+/// frame's compute waits (from the frame's first one, across all recording
+/// threads), past which its compute dispatches are dropped, as before.
 pub(crate) const COMPUTE_BUDGET: Duration = Duration::from_secs(10);
+
+/// The longest one compute dispatch waits for its pipeline in all, queued
+/// or being made: a backstop should a pipeline never be started.
+pub(crate) const COMPUTE_WAIT_MAX: Duration = Duration::from_secs(120);
+
+/// How often a waiting compute dispatch looks at whether its pipeline has
+/// been in the making for longer than [`COMPUTE_BUDGET`].
+const COMPUTE_WAIT_SLICE: Duration = Duration::from_millis(50);
+
+/// The wall-clock window a title frame's compute waits share, past which its
+/// compute dispatches are dropped; `None`: no window, a compute dispatch
+/// waits until its pipeline is made unless the compiler stalls on it
+/// ([`COMPUTE_BUDGET`]).
+///
+/// `VICTORY_COMPUTE_FRAME_BUDGET=<seconds>` sets it (`0`: none). Unset, there
+/// is none when the title's hang watchdog is off (`VICTORY_NO_HANG_WATCHDOG=1`,
+/// in every switch set of `tools/macos/sets`): that watchdog ends a title
+/// whose main thread has not finished a frame for 30 s, which a cold first
+/// world frame waiting for all its compute pipelines could outlast.
+/// Otherwise it is [`COMPUTE_BUDGET`], as before.
+#[cfg(windows)]
+pub(crate) fn compute_frame_window() -> Option<Duration> {
+    static WINDOW: OnceLock<Option<Duration>> = OnceLock::new();
+    *WINDOW.get_or_init(|| {
+        let window = frame_window_from(
+            std::env::var("VICTORY_COMPUTE_FRAME_BUDGET").ok().as_deref(),
+            crate::switch::on("VICTORY_NO_HANG_WATCHDOG"),
+        );
+        match window {
+            Some(window) => tracing::info!(
+                secs = window.as_secs_f64(),
+                "a frame's compute dispatches are dropped once its compute waits pass the window (VICTORY_COMPUTE_FRAME_BUDGET)"
+            ),
+            None => tracing::info!(
+                "compute dispatches wait for their pipelines however long the frame takes (VICTORY_COMPUTE_FRAME_BUDGET=<seconds> bounds it)"
+            ),
+        }
+        window
+    })
+}
+
+/// [`compute_frame_window`] from the switch's value (seconds; `0` for none)
+/// and whether the title's hang watchdog is off, for an unset or unreadable
+/// value.
+pub(crate) fn frame_window_from(value: Option<&str>, no_hang_watchdog: bool) -> Option<Duration> {
+    match value.map(|v| v.trim().parse::<f64>()) {
+        // A window too long for a `Duration` is no window.
+        Some(Ok(secs)) if secs > 0.0 => Duration::try_from_secs_f64(secs).ok(),
+        Some(Ok(_)) => None,
+        _ if no_hang_watchdog => None,
+        _ => Some(COMPUTE_BUDGET),
+    }
+}
 
 /// Whether a default-on switch is enabled: unset or any value other than `"0"`.
 pub(crate) fn value_is_enabled(value: Option<&OsStr>) -> bool {
     value.is_none_or(|v| v != "0")
 }
 
-/// Whether cold compute dispatches wait within [`COMPUTE_BUDGET`] and get
-/// priority over queued graphics pipelines (`VICTORY_SYNC_COMPUTE_PSO`:
-/// default on; `"0"` disables).
+/// Whether cold compute dispatches wait for their pipelines (within
+/// [`COMPUTE_BUDGET`] of compiling each) and get priority over queued
+/// graphics pipelines (`VICTORY_SYNC_COMPUTE_PSO`: default on; `"0"`
+/// disables: they share the graphics budget and are dropped past it).
 #[cfg(windows)]
 pub(crate) fn sync_compute_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -42,7 +100,7 @@ pub(crate) fn sync_compute_enabled() -> bool {
         if on {
             tracing::info!(
                 secs = COMPUTE_BUDGET.as_secs(),
-                "compute dispatches wait for cold pipelines within a bounded budget"
+                "compute dispatches wait for cold pipelines (unless one takes longer than secs to make)"
             );
         }
         on
@@ -96,14 +154,15 @@ impl<T> PriorityQueue<T> {
 }
 
 /// Remaining compute wait allowance: the smaller of what remains in the
-/// frame's wall-clock window (`since_frame_first`) and what remains in this
-/// pipeline's own compilation window (`making_for`).
+/// frame's wall-clock `window` (`since_frame_first`) and what remains in this
+/// pipeline's own compilation `budget` (`making_for`).
 pub(crate) fn compute_left(
     since_frame_first: Duration,
     making_for: Duration,
+    window: Duration,
     budget: Duration,
 ) -> Duration {
-    budget
+    window
         .saturating_sub(since_frame_first)
         .min(budget.saturating_sub(making_for))
 }
@@ -121,7 +180,13 @@ pub(crate) struct WaitOutcome {
 /// Tracks per-frame graphics and compute wait budgets independently.
 pub(crate) struct WaitBudgets {
     graphics_budget: Duration,
+    /// Per pipeline: how long it may be in the making (a stalled compiler).
     compute_budget: Duration,
+    /// The frame's wall-clock compute window, if any
+    /// ([`compute_frame_window`]).
+    frame_window: Option<Duration>,
+    /// The longest one compute wait lasts in all ([`COMPUTE_WAIT_MAX`]).
+    compute_wait_max: Duration,
     /// `(frame, cumulative_spent)` for the shared graphics wait budget.
     graphics: Mutex<(u64, Duration)>,
     /// `(frame, first_wait_instant)` for the wall-clock compute wait window.
@@ -129,17 +194,79 @@ pub(crate) struct WaitBudgets {
 }
 
 impl WaitBudgets {
+    /// The runtime's: [`GRAPHICS_BUDGET`], [`COMPUTE_BUDGET`] and the
+    /// window `VICTORY_COMPUTE_FRAME_BUDGET` asks for (none by default).
     #[cfg(windows)]
-    pub(crate) const fn new() -> Self {
-        Self::with_budgets(GRAPHICS_BUDGET, COMPUTE_BUDGET)
+    pub(crate) fn new() -> Self {
+        Self::with_frame_window(
+            GRAPHICS_BUDGET,
+            COMPUTE_BUDGET,
+            compute_frame_window(),
+            COMPUTE_WAIT_MAX,
+        )
     }
 
+    /// With a frame window as long as the per-pipeline budget, as the
+    /// runtime had before compute dispatches waited for their pipelines.
+    #[cfg(test)]
     pub(crate) const fn with_budgets(graphics_budget: Duration, compute_budget: Duration) -> Self {
+        Self::with_frame_window(
+            graphics_budget,
+            compute_budget,
+            Some(compute_budget),
+            COMPUTE_WAIT_MAX,
+        )
+    }
+
+    pub(crate) const fn with_frame_window(
+        graphics_budget: Duration,
+        compute_budget: Duration,
+        frame_window: Option<Duration>,
+        compute_wait_max: Duration,
+    ) -> Self {
         Self {
             graphics_budget,
             compute_budget,
+            frame_window,
+            compute_wait_max,
             graphics: Mutex::new((u64::MAX, Duration::ZERO)),
             compute_first: Mutex::new((u64::MAX, None)),
+        }
+    }
+
+    /// A compute dispatch's wait without a frame window: until its pipeline
+    /// is made, unless the pipeline has been in the making for
+    /// `compute_budget` (a stalled compiler) or the wait has lasted
+    /// `compute_wait_max`. A pipeline still queued behind others is waited
+    /// for: the dispatch is the title's, and its work may be what later
+    /// frames build on.
+    fn wait_made(
+        &self,
+        making_elapsed: impl Fn() -> Duration,
+        is_ready: impl Fn() -> bool,
+        done: &(Mutex<()>, Condvar),
+    ) -> WaitOutcome {
+        let started = Instant::now();
+        let (lock, cond) = done;
+        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !is_ready()
+            && making_elapsed() < self.compute_budget
+            && started.elapsed() < self.compute_wait_max
+        {
+            let rest = self.compute_wait_max.saturating_sub(started.elapsed());
+            held = cond
+                .wait_timeout(held, rest.min(COMPUTE_WAIT_SLICE))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        drop(held);
+        let ready = is_ready();
+        WaitOutcome {
+            waited: started.elapsed(),
+            ready,
+            used_compute_budget: true,
+            compute_timed_out: !ready,
+            pipeline_timed_out: !ready && making_elapsed() >= self.compute_budget,
         }
     }
 
@@ -147,8 +274,9 @@ impl WaitBudgets {
     /// budget expires.
     ///
     /// When `sync_compute` is true and `making_elapsed()` is below
-    /// `compute_budget`, waits against the dedicated per-frame wall-clock
-    /// compute window without touching the graphics budget. Otherwise waits
+    /// `compute_budget`, waits until the pipeline is made ([`Self::wait_made`]),
+    /// or, with a frame window, against that per-frame wall-clock window,
+    /// without touching the graphics budget either way. Otherwise waits
     /// against the per-frame graphics budget.
     pub(crate) fn wait_for(
         &self,
@@ -160,13 +288,17 @@ impl WaitBudgets {
     ) -> WaitOutcome {
         let making_before = making_elapsed();
         let use_compute = sync_compute && making_before < self.compute_budget;
+        let window = match self.frame_window {
+            None if use_compute => return self.wait_made(making_elapsed, is_ready, done),
+            window => window.unwrap_or(self.compute_budget),
+        };
         let left = if use_compute {
             let mut first = self.compute_first.lock().unwrap_or_else(|e| e.into_inner());
             if first.0 == u64::MAX || frame > first.0 {
                 *first = (frame, Some(Instant::now()));
             }
             let since = first.1.map_or(Duration::ZERO, |at| at.elapsed());
-            compute_left(since, making_before, self.compute_budget)
+            compute_left(since, making_before, window, self.compute_budget)
         } else {
             let mut spent = self.graphics.lock().unwrap_or_else(|e| e.into_inner());
             if spent.0 != frame {
@@ -251,23 +383,17 @@ mod tests {
     #[test]
     fn compute_left_respects_frame_and_pipeline_bounds() {
         let s = Duration::from_secs;
-        assert_eq!(compute_left(s(0), s(0), COMPUTE_BUDGET), COMPUTE_BUDGET);
-        assert_eq!(
-            compute_left(COMPUTE_BUDGET, s(0), COMPUTE_BUDGET),
-            Duration::ZERO
-        );
-        assert_eq!(
-            compute_left(s(0), COMPUTE_BUDGET, COMPUTE_BUDGET),
-            Duration::ZERO
-        );
-        assert_eq!(
-            compute_left(s(3), s(8), COMPUTE_BUDGET),
-            COMPUTE_BUDGET - s(8)
-        );
-        assert_eq!(
-            compute_left(s(8), s(3), COMPUTE_BUDGET),
-            COMPUTE_BUDGET - s(8)
-        );
+        let (w, b) = (COMPUTE_BUDGET, COMPUTE_BUDGET);
+        assert_eq!(compute_left(s(0), s(0), w, b), COMPUTE_BUDGET);
+        assert_eq!(compute_left(COMPUTE_BUDGET, s(0), w, b), Duration::ZERO);
+        assert_eq!(compute_left(s(0), COMPUTE_BUDGET, w, b), Duration::ZERO);
+        assert_eq!(compute_left(s(3), s(8), w, b), COMPUTE_BUDGET - s(8));
+        assert_eq!(compute_left(s(8), s(3), w, b), COMPUTE_BUDGET - s(8));
+        // A frame window longer than the per-pipeline budget
+        // (`VICTORY_COMPUTE_FRAME_BUDGET=30`) is not cut to that budget.
+        assert_eq!(compute_left(s(12), s(0), s(30), b), COMPUTE_BUDGET);
+        assert_eq!(compute_left(s(25), s(0), s(30), b), s(5));
+        assert_eq!(compute_left(s(25), s(8), s(30), b), s(2));
     }
 
     /// A cold compute dispatch waits for its pipeline even after the frame's
@@ -373,5 +499,141 @@ mod tests {
         let frame3_b = budgets.wait_for(3, true, || Duration::ZERO, || false, &done);
         assert!(frame3_b.compute_timed_out);
         assert_eq!(frame3_b.waited, Duration::ZERO);
+    }
+
+    /// A cold first world frame: one worker makes the frame's compute
+    /// pipelines one after the other, each in 15 ms, while the recording
+    /// thread meets their dispatches in order. With a frame window (as
+    /// before) the dispatches past it are dropped, as GTA VI's first world
+    /// frame lost 36 to 102 of them, after which its interiors stayed dark
+    /// for the whole run; without one (the default with the title's hang
+    /// watchdog off) every dispatch gets its pipeline.
+    fn cold_frame(frame_window: Option<Duration>) -> (usize, usize) {
+        const PIPELINES: usize = 24;
+        const EACH: Duration = Duration::from_millis(15);
+        let budgets = WaitBudgets::with_frame_window(
+            Duration::from_millis(20),
+            Duration::from_millis(500),
+            frame_window,
+            Duration::from_secs(5),
+        );
+        let done = Arc::new((Mutex::new(()), Condvar::new()));
+        // Per pipeline: when the worker started it, whether it is made.
+        let started: Arc<Vec<Mutex<Option<Instant>>>> =
+            Arc::new((0..PIPELINES).map(|_| Mutex::new(None)).collect());
+        let made: Arc<Vec<AtomicBool>> =
+            Arc::new((0..PIPELINES).map(|_| AtomicBool::new(false)).collect());
+        let worker = {
+            let (done, started, made) = (done.clone(), started.clone(), made.clone());
+            std::thread::spawn(move || {
+                for i in 0..PIPELINES {
+                    *started[i].lock().unwrap() = Some(Instant::now());
+                    std::thread::sleep(EACH);
+                    made[i].store(true, Ordering::Release);
+                    let _held = done.0.lock().unwrap();
+                    done.1.notify_all();
+                }
+            })
+        };
+        let mut ran = 0;
+        for i in 0..PIPELINES {
+            let outcome = budgets.wait_for(
+                1,
+                true,
+                || {
+                    started[i]
+                        .lock()
+                        .unwrap()
+                        .map_or(Duration::ZERO, |at| at.elapsed())
+                },
+                || made[i].load(Ordering::Acquire),
+                &done,
+            );
+            assert!(outcome.used_compute_budget);
+            ran += usize::from(outcome.ready);
+        }
+        worker.join().unwrap();
+        (ran, PIPELINES)
+    }
+
+    #[test]
+    fn a_frame_window_drops_the_compute_dispatches_of_a_cold_frame() {
+        let (ran, all) = cold_frame(Some(Duration::from_millis(100)));
+        assert!(
+            ran < all,
+            "past the window dispatches are dropped ({ran} of {all} ran)"
+        );
+    }
+
+    #[test]
+    fn without_a_frame_window_every_compute_dispatch_of_a_cold_frame_runs() {
+        let (ran, all) = cold_frame(None);
+        assert_eq!(ran, all);
+    }
+
+    /// Without a frame window a pipeline the compiler has been on for longer
+    /// than the per-pipeline budget still ends the wait (a stalled compiler),
+    /// and the next frame's dispatch of it falls back to the graphics budget.
+    #[test]
+    fn without_a_frame_window_a_stalled_compiler_ends_the_wait() {
+        let budgets = WaitBudgets::with_frame_window(
+            Duration::from_millis(20),
+            Duration::from_millis(120),
+            None,
+            Duration::from_secs(5),
+        );
+        let done = (Mutex::new(()), Condvar::new());
+        let started_making = Instant::now() - Duration::from_millis(80);
+        let first = budgets.wait_for(1, true, || started_making.elapsed(), || false, &done);
+        assert!(!first.ready);
+        assert!(first.compute_timed_out);
+        assert!(first.pipeline_timed_out);
+        assert!(
+            first.waited < Duration::from_millis(200),
+            "{:?}",
+            first.waited
+        );
+        let next = budgets.wait_for(2, true, || started_making.elapsed(), || false, &done);
+        assert!(!next.used_compute_budget);
+        assert!(
+            next.waited <= Duration::from_millis(60),
+            "{:?}",
+            next.waited
+        );
+    }
+
+    /// A pipeline no worker ever starts is waited for at most the backstop.
+    #[test]
+    fn without_a_frame_window_a_pipeline_never_started_waits_the_backstop() {
+        let budgets = WaitBudgets::with_frame_window(
+            Duration::from_millis(20),
+            Duration::from_millis(120),
+            None,
+            Duration::from_millis(250),
+        );
+        let done = (Mutex::new(()), Condvar::new());
+        let outcome = budgets.wait_for(1, true, || Duration::ZERO, || false, &done);
+        assert!(!outcome.ready);
+        assert!(outcome.compute_timed_out);
+        assert!(!outcome.pipeline_timed_out);
+        assert!(outcome.waited >= Duration::from_millis(250));
+        assert!(outcome.waited < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn the_frame_window_follows_its_switch_and_the_hang_watchdog() {
+        let s = Duration::from_secs;
+        assert_eq!(frame_window_from(Some("4"), true), Some(s(4)));
+        assert_eq!(
+            frame_window_from(Some("2.5"), false),
+            Some(Duration::from_millis(2500))
+        );
+        assert_eq!(frame_window_from(Some("0"), false), None);
+        assert_eq!(frame_window_from(Some("1e30"), false), None);
+        assert_eq!(frame_window_from(Some("inf"), false), None);
+        assert_eq!(frame_window_from(None, true), None);
+        assert_eq!(frame_window_from(None, false), Some(COMPUTE_BUDGET));
+        assert_eq!(frame_window_from(Some("soon"), false), Some(COMPUTE_BUDGET));
+        assert_eq!(frame_window_from(Some("soon"), true), None);
     }
 }
