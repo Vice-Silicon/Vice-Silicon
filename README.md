@@ -58,6 +58,8 @@ Several people who own the game have run it on their Macs and reported back in t
 
 | Mac | What happened | Issue |
 | --- | --- | --- |
+| M4 Max, 128 GB, Series S, 29 November | With `VICTORY_SET=m5pro`, `VICTORY_UPSCALER=6` and `VICTORY_GPU_BUDGET_MB=49152` at 1280x720 the menus ran at 31 to 33 fps and the prologue's world at 11 to 12 fps (82 to 94 ms a frame) with the game's pools full. Without `VICTORY_UPSCALER=6` the world load stopped on the FSR4 size check. The budget held 15.8 GB of heaps and textures with no eviction. The tester warmed the pipelines first (2,440 compiled in 213 s). | #829 |
+| M4 Max, 128 GB, Series S, 29 November | With no switches the game reached the main menu at a steady 30 fps and aliased about 4.7 GB of title buffers with no copy. Two mesh shaders were over Metal's 32 KiB output limit and took the fallback path. The prison cell was not reached in the 10 minutes of the run. | #798 |
 | M5 MacBook Air | Got past the early Rosetta hang. The intro animation and the menu appeared with a local workaround that showed the game's 3840x2160 image directly, and the first scene's audio played. Without the workaround the window stays black. | #1, #15 |
 | M5 Pro | With the Series S profile the game presented 64 frames of real drawing, all of them black, and then stopped on one of the game's own checks during start-up. Packages kept one per subfolder made it stop even earlier, and VIctory now says so at start-up. | #24 |
 | M5 | At the Player prompt the game's 3840x2160 image held the picture while the 1920x1080 image sent to the window was black. | #15 |
