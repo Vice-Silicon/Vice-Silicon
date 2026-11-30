@@ -7227,3 +7227,264 @@ fn narrower_exec_completion() {
         }
     }
 }
+
+const GUARDED_FIRST_SEED: u32 = 0xA5A5_FFFF;
+
+/// Read two different values back to back under four independent masks. Keep
+/// both results live after restoring EXEC, including for the empty mask.
+fn guarded_first_pair_program(
+    threads: u32,
+    lds_bytes: u32,
+    repeats: u32,
+    guarded: bool,
+) -> NativeProgram {
+    let mut w = PROLOGUE.to_vec();
+    w.extend([
+        0x8F02_8701, // s_lshl_b32 s2, s1 (group id X), 7
+        0x4A22_0002, // v_add_nc_u32 v17, s2, v0
+        0x3420_2284, // v_lshlrev_b32 v16, 4, v17: 4 dwords per lane
+        0x3A08_00FF,
+        GUARDED_FIRST_SEED, // v_xor_b32 v4, seed, v0
+        0xBE9A_0380,        // s_mov_b32 s26, 0
+        0xBE9B_0380,        // s_mov_b32 s27, 0
+    ]);
+    if lds_bytes != 0 {
+        w.extend([
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0xD834_0000,
+            0x0000_0401, // ds_write_b32 v1, v4
+            S_WAITCNT_LGKM,
+            0xBF8A_0000, // s_barrier
+        ]);
+    }
+    for _ in 0..repeats {
+        for (and, compare) in [
+            (0x3606_00BF, 0x7D84_0688), // v0 & 63 == 8: lower only
+            (0x3606_00BF, 0x7D84_06A8), // v0 & 63 == 40: upper only
+            (0x3606_009F, 0x7D84_068C), // v0 & 31 == 12: both
+            (0x3606_00BF, 0x7D84_06C0), // v0 & 63 == 64: neither
+        ] {
+            if guarded {
+                w.extend([and, compare, S_AND_SAVEEXEC_S20_VCC]);
+            }
+            w.extend([
+                0x7E18_0500, // v_readfirstlane_b32 s12, v0
+                0x7E1A_0504, // v_readfirstlane_b32 s13, v4
+            ]);
+            if guarded {
+                w.push(S_MOV_EXEC_S20);
+            }
+            // Preserve site order so swapping two masks changes the output.
+            w.extend([
+                0x8F1A_811A, // s_lshl_b32 s26, s26, 1
+                0x8F1B_811B, // s_lshl_b32 s27, s27, 1
+                0x801A_0C1A, // s_add_u32 s26, s26, s12
+                0x801B_0D1B, // s_add_u32 s27, s27, s13
+            ]);
+        }
+    }
+    w.extend([
+        0x7E04_021A, // v_mov_b32 v2, s26
+        0x7E0C_021B, // v_mov_b32 v6, s27
+    ]);
+    w.extend(store(2, 0));
+    w.extend(store(6, 4));
+    if lds_bytes != 0 {
+        w.extend([
+            0xD8D8_0000,
+            0x0E00_0001, // ds_read_b32 v14, v1
+            S_WAITCNT_LGKM,
+        ]);
+        w.extend(store(14, 8));
+    }
+    w.push(S_ENDPGM);
+    let mut program = native(&w, true, threads, lds_bytes);
+    let StageIo::Cs(cs) = &mut program.io else {
+        unreachable!("compute fixture");
+    };
+    cs.rsrc2 |= 1 << 7;
+    program
+}
+
+#[test]
+fn guarded_first_pair_barriers() {
+    for ticket in [false, true] {
+        super::with_thread_ticket(ticket, || {
+            for threads in [64, 95, 96, 105, 128] {
+                for lds in [0, 32256, 32768] {
+                    let program = guarded_first_pair_program(threads, lds, 1, true);
+                    let l = lowered_with(&program, true, true).expect("lowers in halves");
+                    assert_eq!(l.wave_size, Some(32));
+                    let barriers = match lds {
+                        // Eight guarded reads with two barriers each.
+                        0 => 16 + usize::from(ticket),
+                        // Also synchronize the fixture's LDS initialization.
+                        32256 => 17 + usize::from(ticket),
+                        // Two five-barrier borrowed exchanges per read.
+                        _ => 81,
+                    };
+                    assert_eq!(
+                        l.barriers, barriers,
+                        "threads={threads}, LDS={lds}, ticket={ticket}"
+                    );
+                }
+            }
+        });
+    }
+}
+
+#[cfg(windows)]
+fn expected_guarded_first_pair(
+    threads: u32,
+    lane: u32,
+    lds_bytes: u32,
+    repeats: u32,
+    guarded: bool,
+) -> [u32; 4] {
+    if lane >= threads {
+        return [0; 4];
+    }
+    let base = lane & !63;
+    let first = |predicate: fn(u32) -> bool| {
+        (base..threads.min(base + 64))
+            .find(|&t| predicate(t - base))
+            .unwrap_or(base)
+    };
+    let chosen = if guarded {
+        [
+            first(|t| t == 8),
+            first(|t| t == 40),
+            first(|t| t % 32 == 12),
+            base,
+        ]
+    } else {
+        [base; 4]
+    };
+    let mut values = 0u32;
+    let mut seeded = 0u32;
+    for _ in 0..repeats {
+        for first in chosen {
+            values = (values << 1).wrapping_add(first);
+            seeded = (seeded << 1).wrapping_add(first ^ GUARDED_FIRST_SEED);
+        }
+    }
+    let lds = if lds_bytes > 0 {
+        lane ^ GUARDED_FIRST_SEED
+    } else {
+        0
+    };
+    [values, seeded, lds, 0]
+}
+
+#[cfg(windows)]
+fn run_guarded_first_pair(
+    host: &Host,
+    threads: u32,
+    lds_bytes: u32,
+    repeats: u32,
+    guarded: bool,
+    groups: u32,
+    samples: usize,
+) {
+    use super::{Options, translate_with};
+
+    let program = guarded_first_pair_program(threads, lds_bytes, repeats, guarded);
+    let l = lowered_with(&program, true, true).expect("lowering statistics");
+    eprintln!(
+        "shape guarded={guarded} threads={threads} lds={lds_bytes} barriers={}",
+        l.barriers
+    );
+    let shader = translate_with(
+        &compute_container(&program),
+        Options {
+            host_wave32: true,
+            narrow_waves: true,
+            halves_rendezvous: true,
+            ..Default::default()
+        },
+    )
+    .expect("production translation");
+    let (root, pipeline) = host.compute_pipeline(&shader).expect("compute pipeline");
+    let views = [
+        View::Texture(1, 1, &[[0.0; 4]]),
+        View::Buffer {
+            data: &[0; 4],
+            stride: Stride::Structured(16),
+        },
+        View::RawUav(groups * 128 * 4),
+    ];
+    let request = Dispatch {
+        roots: vec![(
+            0,
+            Root::Constants(vec![0; shader.user_data_dwords() as usize]),
+        )],
+        views: &views,
+        samplers: &[],
+        groups: [groups, 1, 1],
+    };
+    let expected: Vec<u32> = (0..128)
+        .flat_map(|lane| expected_guarded_first_pair(threads, lane, lds_bytes, repeats, guarded))
+        .collect();
+    for sample in 0..samples {
+        let (out, duration) = host
+            .dispatch_timed(&root, &pipeline, &request)
+            .expect("dispatch and readback");
+        assert_eq!(out[0].len(), (groups * 128 * 4) as usize);
+        for (group, got) in out[0].as_chunks::<{ 128 * 4 }>().0.iter().enumerate() {
+            assert_eq!(
+                got.as_slice(), expected,
+                "guarded={guarded} threads={threads} sample={sample} group={group}"
+            );
+        }
+        eprintln!(
+            "sample {guarded} {groups} {repeats} {sample} {}",
+            duration.as_nanos()
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn guarded_first_pair_gpu_readback() {
+    let hosts = Host::each_hardware();
+    let mut ran = false;
+    for (adapter, host) in &hosts {
+        if !host.wave32().expect("query hardware lane width") {
+            continue;
+        }
+        eprintln!("guarded first-lane readback on {adapter}");
+        for threads in [64, 95, 96, 105, 128] {
+            for lds in [0, 32256, 32768] {
+                run_guarded_first_pair(host, threads, lds, 2, true, 4, 1);
+            }
+        }
+        run_guarded_first_pair(host, 96, 0, 2, false, 4, 1);
+        ran = true;
+    }
+    if !ran {
+        assert!(
+            std::env::var_os("VICTORY_REQUIRE_GPU_TESTS").is_none(),
+            "requires a hardware D3D12 device with 32-lane waves"
+        );
+        eprintln!("no 32-lane hardware D3D12 device; skipped");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "isolated serial D3DMetal benchmark"]
+fn guarded_first_pair_completion() {
+    assert!(super::host::under_wine(), "requires Wine/D3DMetal");
+    let hosts = Host::each_hardware();
+    let (adapter, host) = hosts.first().expect("requires a hardware D3D12 device");
+    assert!(host.wave32().expect("query hardware lane width"));
+    eprintln!("guarded first-lane timing on {adapter}");
+    for (guarded, groups, repeats) in [
+        (true, 4096, 1),
+        (true, 4096, 4),
+        (false, 4096, 1),
+        (true, 1, 1),
+    ] {
+        run_guarded_first_pair(host, 128, 0, repeats, guarded, groups, 18);
+    }
+}

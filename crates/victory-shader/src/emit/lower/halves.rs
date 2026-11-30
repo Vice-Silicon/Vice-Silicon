@@ -322,6 +322,22 @@ impl Lower<'_> {
         // inside even where the group has no upper half.
         let dwords = group.div_ceil(2 * HALF) * 2;
         let (words, borrowed) = self.exchange_words(dwords)?;
+        let [[lo], [hi]] = self.exchange_half_payload([own], [missing], [words], borrowed, at);
+        Ok((lo, hi))
+    }
+
+    /// Every half publishes all of its payload between the same two group
+    /// barriers. None of these slots may be reused before all halves read
+    /// them, even across consecutive exchanges.
+    fn exchange_half_payload<const N: usize>(
+        &mut self,
+        own: [V; N],
+        missing: [V; N],
+        arrays: [V; N],
+        borrowed: bool,
+        at: usize,
+    ) -> [[V; N]; 2] {
+        let group: u32 = self.s.threads.map_or(0, |t| t.iter().product());
         let f = self.relabelled_flat();
         // Host wave `2w + h` (its flat ids `32 (2w + h)` on) holds console
         // wave `w`'s half `h`.
@@ -331,25 +347,53 @@ impl Lower<'_> {
         let low = self.s.m.bin(at, Bin::And, slot, not_one);
         let one = self.s.m.i32(1);
         let high = self.s.m.bin(at, Bin::Or, slot, one);
+        let high_present = (!group.is_multiple_of(2 * HALF)).then(|| {
+            let first = self.s.m.bin(at, Bin::Shl, high, five);
+            let n = self.s.m.i32(group);
+            self.s.m.cmp(at, pred::IULT, first, n)
+        });
+        // Even before substituting the fallback, only read a published slot.
+        let high = high_present.map_or(high, |present| self.s.m.select(at, present, high, low));
         self.group_sync(at);
         let saved = borrowed.then(|| self.borrow(f, at));
-        let mine = self.s.m.element(at, words, slot);
-        self.s.m.store(at, mine, own);
+        for (words, value) in arrays.into_iter().zip(own) {
+            let mine = self.s.m.element(at, words, slot);
+            self.s.m.store(at, mine, value);
+        }
         self.group_sync(at);
-        let lo = self.s.m.element(at, words, low);
-        let lo = self.s.m.load(at, lo);
-        let hi = self.s.m.element(at, words, high);
-        let mut hi = self.s.m.load(at, hi);
+        let [lo, mut hi] = [low, high].map(|index| {
+            arrays.map(|words| {
+                let ptr = self.s.m.element(at, words, index);
+                self.s.m.load(at, ptr)
+            })
+        });
         if let Some(saved) = saved {
             self.give_back(f, saved, at);
         }
-        if !group.is_multiple_of(2 * HALF) {
-            let first = self.s.m.bin(at, Bin::Shl, high, five);
-            let n = self.s.m.i32(group);
-            let there = self.s.m.cmp(at, pred::IULT, first, n);
-            hi = self.s.m.select(at, there, hi, missing);
+        if let Some(present) = high_present {
+            for (value, fallback) in hi.iter_mut().zip(missing) {
+                *value = self.s.m.select(at, present, *value, fallback);
+            }
         }
-        Ok((lo, hi))
+        [lo, hi]
+    }
+
+    /// Extra scratch for pairing a first-lane value with its activity flag.
+    /// Budget it alongside the normal exchange array, rendezvous words,
+    /// and the optional wave ticket. Full LDS retains the borrowed path.
+    fn half_ballot_words(&mut self, group: u32, dwords: u32) -> Option<V> {
+        let ticket = u32::from(group > HALF && super::super::thread_ticket());
+        if self.s.lds_dwords + dwords * (2 + self.meet_layout.stride) + ticket > GROUP_SHARED_DWORDS
+        {
+            return None;
+        }
+        if let Some(words) = self.half_ballots {
+            return Some(words);
+        }
+        let arr = self.s.m.array(dwords, self.s.t.i32);
+        let words = self.s.m.global("half_ballots", arr, 3);
+        self.half_ballots = Some(words);
+        Some(words)
     }
 
     /// Group sync with a group-shared memory fence.
@@ -461,8 +505,17 @@ impl Lower<'_> {
         let bit = self.unary_bits(c, 32, ballot);
         let lane = self.s.m.select(c, own_any, bit, zero);
         let own = self.read_lane(x, lane);
-        let (lo_val, hi_val) = self.exchange_halves(own, zero, c)?;
-        let (lo_ballot, hi_ballot) = self.exchange_halves(ballot, zero, c)?;
+        let group: u32 = self.s.threads.map_or(0, |t| t.iter().product());
+        let dwords = group.div_ceil(2 * HALF) * 2;
+        let [[lo_val, lo_ballot], [hi_val, hi_ballot]] =
+            if let Some(ballots) = self.half_ballot_words(group, dwords) {
+                let (words, borrowed) = self.exchange_words(dwords)?;
+                self.exchange_half_payload([own, ballot], [zero, zero], [words, ballots], borrowed, c)
+            } else {
+                let (lo_val, hi_val) = self.exchange_halves(own, zero, c)?;
+                let (lo_ballot, hi_ballot) = self.exchange_halves(ballot, zero, c)?;
+                [[lo_val, lo_ballot], [hi_val, hi_ballot]]
+            };
         let lo_empty = self.s.m.cmp(c, pred::EQ, lo_ballot, zero);
         let hi_any = self.s.m.cmp(c, pred::NE, hi_ballot, zero);
         let pick_hi = self.s.m.bin(c, Bin::And, lo_empty, hi_any);
