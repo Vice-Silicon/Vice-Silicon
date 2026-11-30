@@ -423,6 +423,84 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
     host_shader_with(container, runtime_options())
 }
 
+/// Whether a refusal may hide a first-lane read in divergent code, the one
+/// thing [`Options::halves_first_meet`] changes
+/// (`victory_shader::emit::lower::halves::FIRST_ACROSS`): the reason names
+/// one, or it is the whole-wave form's own (`lower::retry`), tried after the
+/// form that splits the halves refused, whose own reason it replaces. A
+/// reason that names a lane mask or a reduction is left alone: the meet form
+/// does not change those.
+fn first_lane_may_meet(why: &str) -> bool {
+    why.contains("a first-lane read of a value that may differ between 32-lane halves")
+        || why.contains("literal wave64 halves")
+}
+
+/// Whether the fallback tries again at all: on, unless
+/// `VICTORY_HALVES_FIRST_MEET=0` turns it off (the switch's own `1` makes
+/// every translation meet from the first attempt, in [`halves_first_meet`]).
+fn meeting_first_lanes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_HALVES_FIRST_MEET").as_deref() != Ok("0"))
+}
+
+/// [`host_shader`] and, where that refuses a wave64 program for a first-lane
+/// read in divergent code, the translation of its first-lane reads meeting
+/// between the halves ([`Options::halves_first_meet`]).
+///
+/// A program that refuses has no host pipeline, and every draw and every
+/// `ExecuteIndirect` that names its pipeline is dropped whole
+/// (`crate::pipeline::host_pipeline`, [`crate::draw`], [`crate::list`]); the
+/// mac fork (`VIctory-macOS-64bitmango`) translated such programs instead
+/// (kept at the console's wave size where it could not halve them), so its
+/// pipelines exist and their executions run. The meet form lays the two
+/// halves' first-lane reads out on group-shared memory as a lane mask's
+/// ballot already is (`victory_shader::emit::lower::meet`), with the
+/// console's first active lane: the lower half's first lane there, else the
+/// upper half's. A program whose halves still cannot meet refuses as
+/// before, and its draws stay dropped.
+pub fn host_shader_meeting_first_lanes(container: &[u8]) -> (Result<HostShader, String>, bool) {
+    let (first, cached) = host_shader(container);
+    let Err(why) = &first else {
+        return (first, cached);
+    };
+    if !first_lane_may_meet(why) {
+        return (first, cached);
+    }
+    if !meeting_first_lanes() {
+        return (first, cached);
+    }
+    let mut options = runtime_options();
+    // Elsewhere the first translation already is the meet form, or a
+    // program is not split into halves at all.
+    if options.halves_first_meet || !options.host_wave32 || !options.halves_rendezvous {
+        return (first, cached);
+    }
+    options.halves_first_meet = true;
+    let (meeting, cached_meeting) = host_shader_with(container, options);
+    let Ok(meeting) = meeting else {
+        return (first, cached);
+    };
+    // Once per program: the run's log says which ones now run.
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let hash = blake3::hash(container).to_hex()[..16].to_owned();
+    let first_time = {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.contains(&hash) {
+            false
+        } else {
+            said.push(hash.clone());
+            true
+        }
+    };
+    if first_time {
+        tracing::info!(
+            hash,
+            "a first-lane read in divergent code meets between the halves: the program runs"
+        );
+    }
+    (Ok(meeting), cached_meeting)
+}
+
 /// [`host_shader`] made as `options` say (cached under their own key).
 pub(crate) fn host_shader_with(
     container: &[u8],
@@ -903,6 +981,39 @@ mod tests {
     }
 
     use super::*;
+
+    /// A first-lane read refused in divergent code is tried again with the
+    /// halves meeting, and so is a refusal of the whole-wave form it fell
+    /// back to (which hides the halves form's reason); a lane mask or a
+    /// reduction, where the meet form changes nothing, is not.
+    #[test]
+    fn only_a_refusal_a_first_lane_read_may_cause_is_translated_again() {
+        assert!(first_lane_may_meet(
+            "GFX10 code at 0x1388: a first-lane read of a value that may differ between 32-lane \
+             halves (wave64 on a 32-lane host) is not supported"
+        ));
+        assert!(first_lane_may_meet(
+            "GFX10 code at 0x0: a resource waterfall in literal wave64 halves is not supported"
+        ));
+        assert!(!first_lane_may_meet(
+            "GFX10 code at 0x2c4c: a lane mask read as data (wave64 on a 32-lane host) is not \
+             supported"
+        ));
+        assert!(!first_lane_may_meet(
+            "GFX10 code at 0x808: a wave reduction over both 32-lane halves (wave64 on a 32-lane \
+             host) is not supported"
+        ));
+    }
+
+    /// A container that is not a shader refuses as without the fallback: no
+    /// second translation, the same reason.
+    #[test]
+    fn a_container_that_is_not_a_shader_refuses_as_before() {
+        let (first, _) = host_shader(b"not a shader container");
+        let (meeting, _) = host_shader_meeting_first_lanes(b"not a shader container");
+        assert!(first.is_err() && meeting.is_err());
+        assert_eq!(format!("{:?}", first.err()), format!("{:?}", meeting.err()));
+    }
 
     /// The rounds are on wherever the locks are, `VICTORY_ATOMIC_LOCK_ROUNDS=0`
     /// turns them off, and without the locks there are none (#240).
