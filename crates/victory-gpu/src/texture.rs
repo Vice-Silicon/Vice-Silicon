@@ -165,11 +165,11 @@ fn spans(layout: &victory_formats::texture::Layout, count: u32, mips: u32) -> Ve
 /// `Host::execute`, which waits for each submission, so the buffers of one
 /// submission are free from the next on.
 struct Buffers {
-    /// (bytes, buffer, mapping), oldest first.
+    /// (bytes, buffer, mapping), oldest first — shared across all flight slots.
     free: std::collections::VecDeque<(u64, ID3D12Resource, usize)>,
     free_bytes: u64,
-    /// Taken by the submission being prepared.
-    used: Vec<(u64, ID3D12Resource, usize)>,
+    /// Taken by each flight slot while its submission is in flight.
+    in_use: [Vec<(u64, ID3D12Resource, usize)>; crate::host::MAX_FLIGHTS_CAP],
     /// The bytes of buffers submissions needed lately.
     lately: crate::recent::Peak,
 }
@@ -179,20 +179,12 @@ unsafe impl Send for Buffers {}
 
 static ACTIVE_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-static BUFFERS: [Mutex<Buffers>; 2] = [
-    Mutex::new(Buffers {
-        free: std::collections::VecDeque::new(),
-        free_bytes: 0,
-        used: Vec::new(),
-        lately: crate::recent::Peak::new(),
-    }),
-    Mutex::new(Buffers {
-        free: std::collections::VecDeque::new(),
-        free_bytes: 0,
-        used: Vec::new(),
-        lately: crate::recent::Peak::new(),
-    }),
-];
+static BUFFERS: Mutex<Buffers> = Mutex::new(Buffers {
+    free: std::collections::VecDeque::new(),
+    free_bytes: 0,
+    in_use: [const { Vec::new() }; crate::host::MAX_FLIGHTS_CAP],
+    lately: crate::recent::Peak::new(),
+});
 
 /// Free staging buffers kept at least, and at most: between them, what any
 /// submission needed lately. A big texture that changes again has its
@@ -214,30 +206,36 @@ pub(crate) fn recycle() {
     recycle_slot(0);
 }
 
-/// [`recycle`] for flight slot `slot & 1` (`VICTORY_PREP_AHEAD=ranges` keeps
-/// two upload staging slots isolated so Flight N+1 never rewinds Flight N's
-/// in-flight staging buffers).
+/// [`recycle`] for flight slot `slot % MAX_FLIGHTS_CAP` (`VICTORY_PREP_AHEAD` /
+/// `VICTORY_MAX_FLIGHTS` keep up to `N` upload staging slots isolated while
+/// earlier flights are still in flight, while sharing one `free` pool so idle
+/// VRAM stays bounded by `KEPT_BYTES_MAX` / `CHUNKS_KEPT`).
 pub(crate) fn recycle_slot(slot: usize) {
-    let slot = slot & 1;
-    ACTIVE_SLOT.store(slot, std::sync::atomic::Ordering::Release);
+    let slot = slot % crate::host::MAX_FLIGHTS_CAP;
+    let prev = ACTIVE_SLOT.swap(slot, std::sync::atomic::Ordering::AcqRel)
+        % crate::host::MAX_FLIGHTS_CAP;
     let now = std::time::Instant::now();
     let mut big = SCRATCH_BIG.lock().unwrap_or_else(|e| e.into_inner());
     let freed = big.trim(now);
     drop(big);
     drop(freed);
     {
-        let mut c = CHUNKS[slot].lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
         let c = &mut *c;
-        let needed = c.current + usize::from(c.used > 0);
+        if let Some(cur) = c.current.take() {
+            c.in_use[prev].push(cur);
+            c.used = 0;
+        }
+        let needed = c.in_use[slot].len();
         let kept = c.lately.begin(now, needed).min(CHUNKS_KEPT);
-        (c.current, c.used) = (0, 0);
-        c.all.truncate(kept);
+        c.free.append(&mut c.in_use[slot]);
+        c.free.truncate(kept);
     }
-    let mut b = BUFFERS[slot].lock().unwrap_or_else(|e| e.into_inner());
+    let mut b = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
     let b = &mut *b;
-    let needed: u64 = b.used.iter().map(|e| e.0).sum();
+    let needed: u64 = b.in_use[slot].iter().map(|e| e.0).sum();
     let kept = (b.lately.begin(now, needed as usize) as u64).clamp(KEPT_BYTES, KEPT_BYTES_MAX);
-    for e in b.used.drain(..) {
+    for e in b.in_use[slot].drain(..) {
         b.free_bytes += e.0;
         b.free.push_back(e);
     }
@@ -253,10 +251,11 @@ pub(crate) fn recycle_slot(slot: usize) {
 /// textures of other sizes too: a new shot's textures came in new sizes and
 /// made buffers 10 % of the submitting thread (run evict5).
 fn staging_buffer(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    let slot = ACTIVE_SLOT.load(std::sync::atomic::Ordering::Acquire) & 1;
+    let slot = ACTIVE_SLOT.load(std::sync::atomic::Ordering::Acquire)
+        % crate::host::MAX_FLIGHTS_CAP;
     let class = size.max(1 << 16).next_power_of_two();
     let taken = {
-        let mut b = BUFFERS[slot].lock().unwrap_or_else(|e| e.into_inner());
+        let mut b = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
         let i = b.free.iter().position(|e| e.0 == class);
         i.and_then(|i| b.free.remove(i)).inspect(|_| b.free_bytes -= class)
     };
@@ -270,7 +269,7 @@ fn staging_buffer(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         }
     };
     let made = (e.1.clone(), e.2 as *mut u8);
-    BUFFERS[slot].lock().unwrap_or_else(|e| e.into_inner()).used.push(e);
+    BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).in_use[slot].push(e);
     Some(made)
 }
 
@@ -279,10 +278,12 @@ fn staging_buffer(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 /// upload buffers was 10 % of the submitting thread in a new shot, run
 /// evict5). Rewound at each submission ([`recycle`]): the last one has run.
 struct Chunks {
-    /// (buffer, mapping), [`CHUNK`] bytes each.
-    all: Vec<(ID3D12Resource, usize)>,
-    /// The chunk being carved and the bytes taken from it.
-    current: usize,
+    /// Free `(buffer, mapping)` chunks ([`CHUNK`] bytes each), shared across all flight slots.
+    free: Vec<(ID3D12Resource, usize)>,
+    /// Chunks held by each flight slot while its submission is in flight.
+    in_use: [Vec<(ID3D12Resource, usize)>; crate::host::MAX_FLIGHTS_CAP],
+    /// The chunk currently being carved for `ACTIVE_SLOT`, and bytes taken from it.
+    current: Option<(ID3D12Resource, usize)>,
     used: u64,
     /// The chunks submissions needed lately.
     lately: crate::recent::Peak,
@@ -291,20 +292,13 @@ struct Chunks {
 // SAFETY: the mappings are persistent mappings of the upload buffers.
 unsafe impl Send for Chunks {}
 
-static CHUNKS: [Mutex<Chunks>; 2] = [
-    Mutex::new(Chunks {
-        all: Vec::new(),
-        current: 0,
-        used: 0,
-        lately: crate::recent::Peak::new(),
-    }),
-    Mutex::new(Chunks {
-        all: Vec::new(),
-        current: 0,
-        used: 0,
-        lately: crate::recent::Peak::new(),
-    }),
-];
+static CHUNKS: Mutex<Chunks> = Mutex::new(Chunks {
+    free: Vec::new(),
+    in_use: [const { Vec::new() }; crate::host::MAX_FLIGHTS_CAP],
+    current: None,
+    used: 0,
+    lately: crate::recent::Peak::new(),
+});
 
 const CHUNK: u64 = 32 << 20;
 /// Chunks kept between submissions at most (more are made while one needs
@@ -318,22 +312,32 @@ fn staging_space(size: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
     if size > CHUNK {
         return staging_buffer(size).map(|(b, data)| (b, 0, data));
     }
-    let slot = ACTIVE_SLOT.load(std::sync::atomic::Ordering::Acquire) & 1;
-    let mut c = CHUNKS[slot].lock().unwrap_or_else(|e| e.into_inner());
+    let slot = ACTIVE_SLOT.load(std::sync::atomic::Ordering::Acquire)
+        % crate::host::MAX_FLIGHTS_CAP;
+    let mut c = CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some((buffer, data)) = c.all.get(c.current) {
+        if let Some((ref buffer, data)) = c.current {
             let at = c.used.next_multiple_of(512);
             if at + size <= CHUNK {
-                let made = (buffer.clone(), at, (*data + at as usize) as *mut u8);
+                let made = (buffer.clone(), at, (data + at as usize) as *mut u8);
                 c.used = at + size;
                 return Some(made);
             }
-            (c.current, c.used) = (c.current + 1, 0);
+            let full = c.current.take().expect("checked");
+            c.in_use[slot].push(full);
+            c.used = 0;
             continue;
         }
-        let (buffer, data) = host()?.upload_buffer(CHUNK)?;
-        crate::host::name(&buffer, || "texture staging chunk".into());
-        c.all.push((buffer, data as usize));
+        let next = match c.free.pop() {
+            Some(chunk) => chunk,
+            None => {
+                let (buffer, data) = host()?.upload_buffer(CHUNK)?;
+                crate::host::name(&buffer, || "texture staging chunk".into());
+                (buffer, data as usize)
+            }
+        };
+        c.current = Some(next);
+        c.used = 0;
     }
 }
 
