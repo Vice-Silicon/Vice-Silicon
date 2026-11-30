@@ -108,6 +108,9 @@ struct Last {
     /// part way).
     read: Vec<u8>,
     valid: bool,
+    /// The host permanently owns the texture. A compare that took `read`
+    /// out before the write must not put its snapshot back.
+    snapshot_retired: bool,
     /// A refresh compares `read` (taken out) with the memory on several
     /// workers, the lock let go meanwhile: a refresh that finds this set
     /// leaves the texture to it (it would have waited for it, then found
@@ -122,6 +125,14 @@ struct Last {
     /// `take_split` calls, cleared when a later `take_split` reports them
     /// mapped.
     unmapped: std::collections::BTreeSet<usize>,
+}
+
+impl Last {
+    fn retire_snapshot(&mut self) -> Vec<u8> {
+        self.snapshot_retired = true;
+        self.valid = false;
+        std::mem::take(&mut self.read)
+    }
 }
 
 /// Per subresource of `layout` (`mips` per array slice; a 3D texture's
@@ -338,7 +349,17 @@ unsafe impl Sync for Staging {}
 /// get its upload.
 pub(crate) fn host_writes(list: &HostList, resource: This) {
     if let Some(copy) = crate::resource::host_copy(resource) {
-        list.defer_host(move || copy.host_written.store(true, std::sync::atomic::Ordering::Relaxed));
+        list.defer_host(move || {
+            if copy.host_written.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let staging = copy.staging.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(staging) = staging.filter(|s| s.tracked.is_none()) {
+                // Keep the staging object for worker descriptor publication.
+                let last_bytes = staging.last.lock().unwrap_or_else(|e| e.into_inner()).retire_snapshot();
+                drop(last_bytes);
+            }
+        });
     }
 }
 
@@ -859,6 +880,9 @@ impl Staging {
         let size = self.layout.size as usize;
         let start = self.memory as usize;
         let mut guard = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.snapshot_retired {
+            return WorkerRefresh::Unchanged;
+        }
         let forced = self
             .force_refresh
             .swap(false, std::sync::atomic::Ordering::AcqRel);
@@ -1035,6 +1059,9 @@ impl Staging {
         let size = self.layout.size as usize;
         let start = self.memory as usize;
         let mut guard = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.snapshot_retired {
+            return (0, None);
+        }
         let forced = self
             .force_refresh
             .swap(false, std::sync::atomic::Ordering::AcqRel);
@@ -1591,7 +1618,11 @@ fn read_changed_in_parts<'a>(
     });
     drop(reset);
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    (guard.read, guard.comparing) = (kept, false);
+    guard.comparing = false;
+    if guard.snapshot_retired {
+        return (guard, Some(Vec::new()));
+    }
+    guard.read = kept;
     let whole = parts.iter().all(|&(whole, _)| whole);
     let runs: Vec<(usize, usize)> = parts.into_iter().flat_map(|(_, runs)| runs).collect();
     if !whole {
@@ -1793,6 +1824,11 @@ pub(crate) fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<St
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     let layout_size = layout.size as usize;
     let spans = spans(&layout, count, u32::from(d.MipLevels));
+    let tracked = crate::watch::track(memory as usize, layout_size, true);
+    // Use the staging lock from `host_writes` to cover a first stage made
+    // after host ownership changed, including worker-only publication.
+    let snapshot_retired = tracked.is_none()
+        && copy.host_written.load(std::sync::atomic::Ordering::Relaxed);
     let s = Arc::new(Staging {
         size: total,
         footprints,
@@ -1800,12 +1836,12 @@ pub(crate) fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<St
         layout,
         mips: u32::from(d.MipLevels),
         memory,
-        tracked: crate::watch::track(memory as usize, layout_size, true),
+        tracked,
         uploaded_once: std::sync::atomic::AtomicBool::new(false),
         force_refresh: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         checked_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
         spans,
-        last: Mutex::default(),
+        last: Mutex::new(Last { snapshot_retired, ..Last::default() }),
         uploads: Default::default(),
         copied: Default::default(),
     });
@@ -2131,6 +2167,8 @@ pub(crate) mod tests {
             }
         }
     }
+
+    mod host_owned_snapshot;
 
     /// While a refresh compares a texture's memory on the workers, another
     /// refresh of it finds `comparing` set (with the lock let go) and leaves
