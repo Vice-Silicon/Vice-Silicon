@@ -4,6 +4,7 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
+mod far_layers;
 mod inspect;
 #[cfg(windows)]
 mod prebuild;

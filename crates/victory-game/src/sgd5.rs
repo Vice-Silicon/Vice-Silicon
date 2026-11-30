@@ -53,6 +53,11 @@ pub struct Record<'a> {
 }
 
 impl Record<'_> {
+    /// The exact uncompressed record size declared by the SGD5 record header.
+    pub fn unpacked_size(&self) -> usize {
+        self.unpacked_size
+    }
+
     /// The container, or `None` if the stream is corrupt.
     pub fn unpack(&self) -> Option<Vec<u8>> {
         miniz_oxide::inflate::decompress_to_vec_with_limit(self.packed, self.unpacked_size)
@@ -128,6 +133,12 @@ pub fn databases(file: &[u8]) -> Vec<Database<'_>> {
         }
     }
     out
+}
+
+/// Parse one database at an exact byte offset. Callers that need to prove
+/// effect ownership can use this to reject malformed `SGD5` markers.
+pub fn database_at(file: &[u8], at: usize) -> Option<Database<'_>> {
+    parse(file, at)
 }
 
 /// Every record in an SGD5 file, in file order: from the tables, or found

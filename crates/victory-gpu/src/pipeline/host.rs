@@ -549,6 +549,15 @@ impl HostPipeline {
         g: Option<&GraphicsState>,
         record_refusal: impl Fn(&'static str, Option<i32>),
     ) -> Option<HostPipeline> {
+        // HostPipeline is also constructed by prebuild and replay tooling,
+        // outside Pending::new. Enforce the app-installed policy here before
+        // any stage can be translated through linked or standalone paths.
+        if let Some(shader) = shaders.iter().find(|shader| {
+            super::super::pipeline_filter::reason(&shader.full_hash).is_some()
+        }) {
+            super::super::pipeline_filter::note_match(&shader.full_hash);
+            return None;
+        }
         let refuse = |reason: &'static str| {
             // Record every affected pipeline, including those after the first warning.
             record_refusal(reason, None);

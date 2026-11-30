@@ -61,6 +61,7 @@ fn parse_selection(contents: &str) -> Result<BTreeSet<String>> {
 }
 
 pub fn run(paths: &[PathBuf], threads: usize, selection: Option<&BTreeSet<String>>) -> Result<()> {
+    crate::far_layers::reject_offline("pipeline prebuild")?;
     let started = Instant::now();
     // The files that hold shaders (or the pack itself).
     let files: Vec<(PathBuf, Vec<u8>)> = paths

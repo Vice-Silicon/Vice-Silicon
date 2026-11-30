@@ -389,6 +389,10 @@ The memo of table entries (`VICTORY_TABLE_MEMO`, #462) does not change which pas
 
 Root constant views aligned to 256 bytes, root shader resource views, other buffer views in tables and vertex and index buffers still read what the submission's last copy left.
 
+## Optional far-layer skips
+
+The release-build switches `VICTORY_SKIP_PROP_SLOD`, `VICTORY_SKIP_TERRAIN_SLOD`, `VICTORY_SKIP_GRASS_IMPOSTERS`, `VICTORY_SKIP_DISTANT_LIGHTS`, `VICTORY_SKIP_PED_SLOD`, `VICTORY_SKIP_WEAPON_SLOD`, `VICTORY_SKIP_RIVER_SLOD`, and `VICTORY_SKIP_FAR_LAYERS` omit selected shader pipelines when set to exactly `1`. They are off by default, including in named memory profiles. The aggregate switch defaults all seven groups on; an explicit per-group `=0` turns one back off. They omit category layers; they do not set a numeric draw distance or force model LOD. See [Experimental far-layer skips](far-layer-experiments.md) for the groups, a launch example, and limitations.
+
 ## Optional switches for slow storage, low memory and speed
 
 None of these changes the default, except `VICTORY_OUTPUT`, which sets the title's output size on a Mac (see above). Each is read from the environment when the game starts, and all of them are tools for testers, so please post what you see on #131 or #135 when you try one.

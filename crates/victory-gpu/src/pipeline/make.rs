@@ -81,10 +81,21 @@ impl Pending {
         });
         #[cfg(feature = "diagnostics")]
         let skipped_shader = super::skipped_shader(&shaders, skip_hashes).map(str::to_owned);
+        let policy_filtered = shaders.iter().any(|shader| {
+            if super::super::pipeline_filter::reason(&shader.full_hash).is_some() {
+                super::super::pipeline_filter::note_match(&shader.full_hash);
+                true
+            } else {
+                false
+            }
+        });
         let made = OnceLock::new();
         // Publish the completed result before the pipeline can be queued.
         #[cfg(feature = "diagnostics")]
-        if skipped_shader.is_some() {
+        let omitted = policy_filtered || skipped_shader.is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        let omitted = policy_filtered;
+        if omitted {
             let _ = made.set(None);
         }
         let compute = graphics.is_none()
@@ -665,5 +676,40 @@ mod tests {
         assert!(matches!(cold.made.get(), Some(None)));
         assert!(matches!(warm.made.get(), Some(None)));
         assert!(shader.translated.get().is_none());
+    }
+
+    #[test]
+    fn installed_filter_stops_pending_warm_and_direct_host_pipeline() {
+        let full_hash = *blake3::hash(b"pipeline filter synthetic unit-test shader").as_bytes();
+        crate::pipeline_filter::install(vec![(full_hash, "TEST_PIPELINE_FILTER".into())])
+            .unwrap();
+        let hash = blake3::Hash::from_bytes(full_hash).to_hex()[..16].to_owned();
+        let shader = Arc::new(Shader {
+            stage: "compute",
+            hash,
+            full_hash,
+            size: 4,
+            container: std::sync::Mutex::new(vec![0; 4]),
+            translated: OnceLock::new(),
+            spilled: OnceLock::new(),
+        });
+        let pending = Arc::new(Pending::new(
+            vec![shader.clone()],
+            None,
+            #[cfg(feature = "diagnostics")]
+            &[],
+        ));
+
+        assert!(matches!(pending.made.get(), Some(None)));
+        early(&pending);
+        pending.make();
+        assert!(!pending.queued.load(Ordering::Relaxed));
+        assert!(shader.translated.get().is_none());
+        assert!(
+            crate::pipeline::host::HostPipeline::new(std::slice::from_ref(&shader), None, |_, _| {})
+                .is_none()
+        );
+        assert!(shader.translated.get().is_none());
+        assert_eq!(crate::pipeline_filter::reason(&full_hash), Some("TEST_PIPELINE_FILTER"));
     }
 }

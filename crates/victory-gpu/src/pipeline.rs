@@ -241,6 +241,14 @@ impl Shader {
     /// The translation, made on first use (or taken from the cache); a
     /// shader that does not translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
+        // Check before consulting the shared cache as well: if an application
+        // installs the policy after a shader was translated, that cached
+        // original must not be handed back to a later pipeline.
+        if crate::pipeline_filter::reason(&self.full_hash).is_some() {
+            crate::pipeline_filter::note_match(&self.full_hash);
+            let _ = self.translated.set(None);
+            return None;
+        }
         self.translated
             .get_or_init(|| {
                 let (started, cpu) = (std::time::Instant::now(), thread_cpu());
@@ -777,6 +785,15 @@ pub(crate) fn translate_linked(
     ps: Option<&Shader>,
     per_vertex_center: bool,
 ) -> Option<(Arc<Shader>, Option<Arc<Shader>>)> {
+    if crate::pipeline_filter::reason(&ms.full_hash).is_some()
+        || ps.is_some_and(|shader| crate::pipeline_filter::reason(&shader.full_hash).is_some())
+    {
+        crate::pipeline_filter::note_match(&ms.full_hash);
+        if let Some(shader) = ps {
+            crate::pipeline_filter::note_match(&shader.full_hash);
+        }
+        return None;
+    }
     type LinkedCache = HashMap<LinkedKey, Arc<OnceLock<Option<LinkedPair>>>>;
     static LINKED: Mutex<Option<LinkedCache>> = Mutex::new(None);
     let key = (ms.full_hash, ps.map(|p| p.full_hash), per_vertex_center);
@@ -866,6 +883,10 @@ fn build_linked_pair(
 /// geometry-shader vertex deltas.
 #[cfg(windows)]
 pub(crate) fn translate_pixel_center(ps: &Shader) -> Option<Arc<Shader>> {
+    if crate::pipeline_filter::reason(&ps.full_hash).is_some() {
+        crate::pipeline_filter::note_match(&ps.full_hash);
+        return None;
+    }
     type CenterCache = HashMap<[u8; 32], Option<Arc<Shader>>>;
     static CENTER: Mutex<Option<CenterCache>> = Mutex::new(None);
     if let Some(hit) = CENTER
@@ -978,7 +999,23 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() || no_draws() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    let pipeline = pipeline(this);
+    if policy_filtered(&pipeline.shaders) {
+        return None;
+    }
+    make::ready(&pipeline.host)
+}
+
+#[cfg(windows)]
+fn policy_filtered(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|shader| {
+        if crate::pipeline_filter::reason(&shader.full_hash).is_some() {
+            crate::pipeline_filter::note_match(&shader.full_hash);
+            true
+        } else {
+            false
+        }
+    })
 }
 
 /// `VICTORY_NO_DRAWS=1`: no host pipeline is made and no shader is
@@ -1011,7 +1048,11 @@ pub(crate) fn host_pipeline_for<'a>(
     if this.is_null() || no_draws() {
         return None;
     }
-    let p = &pipeline(this).host;
+    let pipeline = pipeline(this);
+    if policy_filtered(&pipeline.shaders) {
+        return None;
+    }
+    let p = &pipeline.host;
     if p.formats != *bound && host::formats_differ(&p.formats, bound) {
         return make::for_formats(p, bound);
     }

@@ -139,6 +139,23 @@ For now this gets as far as VIctory does on Windows, as the note at the top expl
 
 To warm the pipelines a previous run requested, or recover a large D3DMetal cache, see [Prewarm a recorded working set](docs/macos.md#prewarm-a-recorded-working-set).
 
+### Experimental far-layer skips
+
+These optional switches omit selected shader pipelines; they do not set a numeric render distance or force the lowest model LOD. All are off by default, including with `VICTORY_SET=16gb`.
+
+| Switch | Layer |
+| --- | --- |
+| `VICTORY_SKIP_PROP_SLOD=1` | Prop SLOD |
+| `VICTORY_SKIP_TERRAIN_SLOD=1` | Terrain SLOD |
+| `VICTORY_SKIP_GRASS_IMPOSTERS=1` | Grass imposters/SLOD |
+| `VICTORY_SKIP_DISTANT_LIGHTS=1` | Distant lights and emissive effects |
+| `VICTORY_SKIP_PED_SLOD=1` | Pedestrian SLOD (may include nearby characters) |
+| `VICTORY_SKIP_WEAPON_SLOD=1` | Weapon SLOD (may include nearby objects) |
+| `VICTORY_SKIP_RIVER_SLOD=1` | River SLOD |
+| `VICTORY_SKIP_FAR_LAYERS=1` | Defaults all seven groups on; per-group switches can override |
+
+See [Experimental far-layer skips](docs/far-layer-experiments.md) for usage, scope, and limitations.
+
 Set `VICTORY_WINDOW_SECONDARY=1` to open the game window on the only non-primary
 display. This requires two extended displays. If VIctory cannot select a single
 secondary display, it leaves the game window hidden. With more than one extra display,

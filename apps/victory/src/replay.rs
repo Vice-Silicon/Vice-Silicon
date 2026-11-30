@@ -174,6 +174,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
 
 #[cfg(windows)]
 fn replay(r: Replay) -> Result<()> {
+    crate::far_layers::reject_offline("replay")?;
     // What a replay writes is made of the title's data, as the capture is.
     for out in r.retranslate.iter().chain(&r.image) {
         victory_core::ensure_outside_repo(out)?;

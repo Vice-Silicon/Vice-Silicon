@@ -65,6 +65,9 @@ pub fn run(
     let prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     let title_dir = exe.parent().unwrap_or(Path::new("."));
+    if execute {
+        crate::far_layers::configure(title_dir)?;
+    }
     let known = victory_game::identify(&hash);
     match known {
         Some(build) => {

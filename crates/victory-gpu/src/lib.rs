@@ -86,6 +86,7 @@ mod mac_pressure;
 mod memory;
 pub mod object;
 pub mod pipeline;
+pub mod pipeline_filter;
 #[cfg(windows)]
 mod placement;
 #[cfg(windows)]

@@ -164,6 +164,7 @@ pub fn run(
     wave32: bool,
 ) -> Result<()> {
     // Dumped shaders and validator reports are game-derived (rule #1).
+    crate::far_layers::reject_offline("translate")?;
     if let Some(dir) = std::env::var_os("VICTORY_EMIT_DUMP") {
         victory_core::ensure_outside_repo(Path::new(&dir))?;
     }
@@ -339,6 +340,7 @@ pub fn warm(
     pipelines: bool,
     pipeline_selection: Option<PathBuf>,
 ) -> Result<()> {
+    crate::far_layers::reject_offline("translate --cache")?;
     let paths = crate::default_paths(paths)?;
     let threads = thread_count(jobs);
     let keys_only = std::env::var_os("VICTORY_PREBUILD_KEYS").is_some();

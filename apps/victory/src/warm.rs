@@ -27,6 +27,7 @@ fn folder() -> Result<PathBuf> {
 }
 
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
+    crate::far_layers::reject_offline("warm")?;
     let dir = folder()?;
     if let Some(these) = these {
         return make(&dir, &these);
