@@ -278,6 +278,34 @@ pub fn contents(folder: &Path, line: &mut dyn FnMut(&str)) -> Result<()> {
     Ok(())
 }
 
+/// Writes, one line each, the CPU writes of the frame (by submission) that
+/// cover byte `at` of resource `id`, and where their bytes are in
+/// `deltas.bin`; and whether the starting contents hold it.
+pub fn writes_at(folder: &Path, id: u32, at: u64, line: &mut dyn FnMut(&str)) -> Result<()> {
+    let frame = Frame::read(&find(folder)?.join("frame.bin"))?;
+    for c in frame.contents.iter().filter(|c| c.res == id) {
+        if c.count == 0 && c.first <= at && at < c.first + c.len {
+            line(&format!(
+                "start: bytes {}+{} at {} in contents.bin",
+                c.first, c.len, c.file
+            ));
+        }
+    }
+    for (i, s) in frame.submits.iter().enumerate() {
+        for d in s
+            .deltas
+            .iter()
+            .filter(|d| d.res == id && d.at <= at && at < d.at + d.len)
+        {
+            line(&format!(
+                "submission {i}: bytes {}+{} at {} in deltas.bin",
+                d.at, d.len, d.file
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// What a pipeline does in the frame.
 #[derive(Default)]
 struct Use {

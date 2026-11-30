@@ -178,6 +178,11 @@ pub(crate) struct Replay {
     /// `contents.bin`, with its description (tab-separated). Needs no GPU.
     #[arg(long)]
     contents: bool,
+    /// Only write which CPU writes of the frame (by submission) cover byte
+    /// `<offset>` of resource `<id>`, as `<id>:<offset>`, and whether the
+    /// starting contents hold it. Needs no GPU.
+    #[arg(long)]
+    writes_at: Option<String>,
 }
 
 /// `<list>` or `<list>:<command>`.
@@ -204,6 +209,13 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     if let Some(text) = &r.listing {
         let lists = range(text).with_context(|| format!("--listing {text}"))?;
         return look::listing(&r.folder, lists, &mut |line| println!("{line}"));
+    }
+    if let Some(text) = &r.writes_at {
+        let (id, at) = text
+            .split_once(':')
+            .and_then(|(i, a)| Some((i.trim().parse().ok()?, a.trim().parse().ok()?)))
+            .with_context(|| format!("--writes-at {text}: <id>:<offset>"))?;
+        return look::writes_at(&r.folder, id, at, &mut |line| println!("{line}"));
     }
     if r.contents {
         return look::contents(&r.folder, &mut |line| println!("{line}"));
