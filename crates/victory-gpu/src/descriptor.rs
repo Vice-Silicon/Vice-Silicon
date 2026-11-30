@@ -1084,7 +1084,9 @@ struct Views {
 /// Read by every view written and every slot a draw binds, on the
 /// title's threads at once; written when a view is first seen or its
 /// resource released.
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
+/// Its read lock costs every reading thread a line of its own, not one
+/// they all write (`crate::read_mostly`).
+static VIEWS: crate::read_mostly::ReadMostly<Views> = crate::read_mostly::ReadMostly::new(Views {
     list: Vec::new(),
     address_entries: [0, 0],
     index: std::collections::BTreeMap::new(),

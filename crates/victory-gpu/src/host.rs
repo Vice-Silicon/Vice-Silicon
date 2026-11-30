@@ -2059,8 +2059,14 @@ const STAMPS: u32 = 4096;
 #[cfg(feature = "diagnostics")]
 type Note = (String, Option<(u64, u64)>);
 
-type States =
-    std::collections::HashMap<usize, (u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
+/// Asked for every texture a draw reads: hashed as [`SlotHasher`] does, not
+/// with SipHash (these sets and maps are a list's own; the per-list sets of
+/// [`Deferred`] are too).
+type States = std::collections::HashMap<
+    usize,
+    (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
+    std::hash::BuildHasherDefault<SlotHasher>,
+>;
 
 /// Whether device-removed data is on (`VICTORY_D3D12_DRED`, diagnostics
 /// builds).
@@ -2771,7 +2777,7 @@ struct Deferred {
     /// Raw COM pointers already pushed into [`Self::kept`] by [`HostList::keep`].
     kept_ptrs: std::collections::HashSet<usize, std::hash::BuildHasherDefault<PtrHasher>>,
     /// Pipelines [`HostList::bind_pipeline`] already kept and noted since reset.
-    bound_pipelines: std::collections::HashSet<usize>,
+    bound_pipelines: std::collections::HashSet<usize, std::hash::BuildHasherDefault<SlotHasher>>,
     /// Unaligned root-CBV scratch copies (`(source, bytes)` → host GPU address)
     /// valid until the next title copy or list reset.
     filled_scratch: std::collections::HashMap<(usize, usize), u64>,
@@ -2785,11 +2791,12 @@ struct Deferred {
     written: crate::ranges::Ranges,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
-    refreshed: std::collections::HashSet<(usize, usize, usize)>,
+    refreshed:
+        std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<SlotHasher>>,
     /// Table slots asked for since the last title write (heap, index).
-    slots: std::collections::HashSet<(usize, u32)>,
+    slots: SlotSet,
     /// Textures whose contents the list brings up to date.
-    textures: std::collections::HashSet<usize>,
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<SlotHasher>>,
     /// Title textures written by GPU shaders that match `VICTORY_TEXTURE_BACK`,
     /// copied into readback buffers when the list closes.
     back_wanted: Vec<crate::texback::Target>,

@@ -103,6 +103,8 @@ mod ranges;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod ray_skip;
+// Plain std, so its tests run everywhere.
+mod read_mostly;
 #[cfg(any(windows, test))]
 mod recent;
 // The capture format is plain std: read, and tested, everywhere.
