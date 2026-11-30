@@ -254,6 +254,30 @@ pub fn views_of(folder: &Path, id: u32, line: &mut dyn FnMut(&str)) -> Result<()
     Ok(())
 }
 
+/// Writes, one line each (tab-separated), the starting contents of the
+/// frame's resources: id, dimension, width, height, depth or slices, levels,
+/// format, flags, first subresource (or byte), subresources (or 0), bytes,
+/// where in `contents.bin` (`zero` if all zero), name. A texture's are laid
+/// out as `GetCopyableFootprints` lays them out on the host it was recorded on.
+pub fn contents(folder: &Path, line: &mut dyn FnMut(&str)) -> Result<()> {
+    let frame = Frame::read(&find(folder)?.join("frame.bin"))?;
+    let by_id: HashMap<u32, &wire::Resource> = frame.resources.iter().map(|r| (r.id, r)).collect();
+    for c in &frame.contents {
+        let Some(r) = by_id.get(&c.res) else { continue };
+        let d = &r.desc;
+        let file = match c.file {
+            wire::ZERO => "zero".to_string(),
+            at => at.to_string(),
+        };
+        let (w, h, depth, mips) = (d.width, d.height, d.depth, d.mips);
+        line(&format!(
+            "{}\t{}\t{w}\t{h}\t{depth}\t{mips}\t{}\t{:#x}\t{}\t{}\t{}\t{file}\t{}",
+            r.id, d.dimension, d.format, d.flags, c.first, c.count, c.len, r.name
+        ));
+    }
+    Ok(())
+}
+
 /// What a pipeline does in the frame.
 #[derive(Default)]
 struct Use {

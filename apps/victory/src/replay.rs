@@ -174,6 +174,10 @@ pub(crate) struct Replay {
     /// the frame's start and as its submissions write them. Needs no GPU.
     #[arg(long)]
     views_of: Option<u32>,
+    /// Only write where each resource's starting contents are in
+    /// `contents.bin`, with its description (tab-separated). Needs no GPU.
+    #[arg(long)]
+    contents: bool,
 }
 
 /// `<list>` or `<list>:<command>`.
@@ -200,6 +204,9 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     if let Some(text) = &r.listing {
         let lists = range(text).with_context(|| format!("--listing {text}"))?;
         return look::listing(&r.folder, lists, &mut |line| println!("{line}"));
+    }
+    if r.contents {
+        return look::contents(&r.folder, &mut |line| println!("{line}"));
     }
     if let Some(id) = r.views_of {
         return look::views_of(&r.folder, id, &mut |line| println!("{line}"));
