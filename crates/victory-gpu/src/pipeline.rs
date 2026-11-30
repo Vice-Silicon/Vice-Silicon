@@ -157,11 +157,20 @@ fn spill(shader: &Shader, full: &[u8; 32]) {
 /// [`spill`] into `dir`.
 #[cfg(windows)]
 fn spill_to(dir: &std::path::Path, shader: &Shader, full: &[u8; 32]) {
+    use std::io::Read;
+
+    let mut container = shader.container.lock().unwrap_or_else(|e| e.into_inner());
+    // A pipeline worker can translate this shader as soon as it is
+    // interned. Its translation may already have released these bytes.
+    if container.is_empty() {
+        return;
+    }
     let path = spill_path(dir, full);
-    let there = std::fs::File::open(&path).is_ok();
+    // An older run may have published an empty spill. Read a byte rather
+    // than asking Wine's mount manager for file metadata.
+    let there = std::fs::File::open(&path).is_ok_and(|mut f| f.read_exact(&mut [0]).is_ok());
     if !there {
         let Some(shard) = path.parent() else { return };
-        let mut container = shader.container.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         let ok = crate::make_dir(shard).is_ok()
             && std::fs::write(&tmp, &*container).is_ok()
@@ -170,11 +179,11 @@ fn spill_to(dir: &std::path::Path, shader: &Shader, full: &[u8; 32]) {
             let _ = std::fs::remove_file(&tmp);
             return;
         }
-        *container = Vec::new();
-    } else {
-        *shader.container.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
     }
+    // Translation takes the same lock, so it always sees the original
+    // container or a file it can reload.
     let _ = shader.spilled.set(*full);
+    *container = Vec::new();
 }
 
 impl Shader {

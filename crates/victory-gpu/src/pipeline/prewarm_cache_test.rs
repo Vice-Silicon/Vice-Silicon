@@ -440,3 +440,5 @@ fn synthetic_prewarm_cache() {
         _ => panic!("unknown synthetic phase"),
     }
 }
+
+mod spill_publication;
