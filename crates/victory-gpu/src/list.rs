@@ -1577,20 +1577,17 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 /// `E_NOTIMPL` as a pointer).
 extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
     let align = usize::try_from(alignment).unwrap_or(0).max(16);
-    let Some(len) = usize::try_from(size)
-        .ok()
-        .and_then(|s| s.checked_add(align))
-    else {
+    let Ok(size) = usize::try_from(size) else {
         return std::ptr::null_mut();
     };
     if this.is_null() || !align.is_power_of_two() {
         return std::ptr::null_mut();
     }
-    let Some(block) = Upload::new(len) else {
+    let Some(block) = Upload::new(size, align) else {
         return std::ptr::null_mut();
     };
     let start = block.start();
-    // SAFETY: the offset is below `align`, so `size` bytes fit after it.
+    // SAFETY: the base is already aligned or the block includes alignment padding.
     let at = unsafe { start.add(start.align_offset(align)) };
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
@@ -1614,11 +1611,29 @@ struct Upload {
 
 impl Upload {
     #[cfg(windows)]
-    fn new(len: usize) -> Option<Upload> {
-        use windows_sys::Win32::System::Memory::{
-            MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE,
-            MemExtendedParameterAddressRequirements, PAGE_READWRITE, VirtualAlloc2,
+    fn new(size: usize, align: usize) -> Option<Upload> {
+        use windows_sys::Win32::System::{
+            Memory::{
+                MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE,
+                MemExtendedParameterAddressRequirements, PAGE_READWRITE, VirtualAlloc2,
+            },
+            SystemInformation::{GetSystemInfo, SYSTEM_INFO},
         };
+        static PAGES: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+        let &(page, granularity) = PAGES.get_or_init(|| {
+            let mut info = SYSTEM_INFO::default();
+            // SAFETY: writable system information structure.
+            unsafe { GetSystemInfo(&mut info) };
+            (info.dwPageSize as usize, info.dwAllocationGranularity as usize)
+        });
+        // With Alignment = 0, VirtualAlloc2 aligns its base to the system
+        // allocation granularity. Keep padding only for greater alignments.
+        let len = if align <= granularity {
+            size.max(1)
+        } else {
+            size.checked_add(align)?
+        };
+        let span = len.checked_next_multiple_of(page)?;
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         let mut requirements = MEM_ADDRESS_REQUIREMENTS {
             LowestStartingAddress: (1usize << 32) as *mut _,
@@ -1635,7 +1650,7 @@ impl Upload {
             VirtualAlloc2(
                 std::ptr::null_mut(),
                 std::ptr::null(),
-                len,
+                span,
                 MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
                 PAGE_READWRITE,
                 &mut parameter,
@@ -1652,7 +1667,8 @@ impl Upload {
     }
 
     #[cfg(not(windows))]
-    fn new(len: usize) -> Option<Upload> {
+    fn new(size: usize, align: usize) -> Option<Upload> {
+        let len = size.checked_add(align)?;
         Some(Upload {
             block: vec![0; len],
         })
@@ -2724,7 +2740,11 @@ mod tests {
     #[cfg(windows)]
     fn allocate_upload_survives_early_reset_body() {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            assert!(
+                std::env::var_os("VICTORY_REQUIRE_GPU_TESTS").is_none(),
+                "a real D3D12 device is required to verify held upload lifetime"
+            );
+            return;
         };
         // Synchronous, and not while another test runs Flight-1: what it
         // checks right after submitting assumes the submission has run.
@@ -2849,6 +2869,157 @@ mod tests {
 
         assert_eq!(release(queue), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn list_upload_respects_windows_commit_granularity() {
+        let (page, granularity) = upload_page_sizes();
+        let upload = Upload::new(page, granularity).expect("page-sized upload");
+        assert!((upload.start() as usize).is_multiple_of(granularity));
+        assert_eq!(upload_commit(upload.start()), page);
+        let empty = Upload::new(0, 16).expect("zero-byte upload");
+        assert_eq!(upload_commit(empty.start()), page);
+        assert!(Upload::new(usize::MAX, 16).is_none());
+        assert!(Upload::new(usize::MAX, granularity * 2).is_none());
+    }
+
+    #[cfg(windows)]
+    fn upload_page_sizes() -> (usize, usize) {
+        use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+
+        let mut info = SYSTEM_INFO::default();
+        // SAFETY: writable system information structure.
+        unsafe { GetSystemInfo(&mut info) };
+        (info.dwPageSize as usize, info.dwAllocationGranularity as usize)
+    }
+
+    #[cfg(windows)]
+    fn upload_commit(at: *const u8) -> usize {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+
+        let query = |at| {
+            let mut result = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: queries address metadata without accessing its contents.
+            let len = unsafe { VirtualQuery(at, &mut result, size_of_val(&result)) };
+            assert_eq!(len, size_of_val(&result));
+            assert_eq!(result.State, MEM_COMMIT);
+            result
+        };
+        query(query(at.cast()).AllocationBase).RegionSize
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a real D3D12 device and a GPU readback"]
+    fn list_upload_commits_only_its_required_extent() {
+        let host = crate::host::host().expect("a real D3D12 device is required");
+        let _mode = crate::host::ModeGuard::new(false, false);
+        let (page, granularity) = upload_page_sizes();
+        let cases = [
+            ("page boundary", page, 64, page),
+            ("allocation boundary", granularity, granularity, granularity),
+            ("partial page", 257, 16, page),
+            (
+                "large alignment",
+                granularity,
+                2 * granularity,
+                3 * granularity,
+            ),
+        ];
+
+        let null = std::ptr::null();
+        let mut allocator = null;
+        let mut list = null;
+        let mut queue = null;
+        assert_eq!(
+            create_allocator(null, 2, &ALLOCATOR_IIDS[0], &mut allocator),
+            S_OK
+        );
+        assert_eq!(
+            create_list(null, 0, 2, allocator, null, &LIST_IIDS[1], &mut list),
+            S_OK
+        );
+        let queue_desc = crate::queue::QueueDesc::compute();
+        assert_eq!(
+            crate::queue::create(null, &queue_desc, &crate::queue::QUEUE_IID, &mut queue),
+            S_OK
+        );
+        let host_list = host_list(list).expect("real command list");
+        let useful = cases.iter().map(|(_, bytes, _, _)| bytes).sum::<usize>();
+        let (dst, mapped) = host
+            .shared_buffer(useful as u64)
+            .expect("mapped GPU destination");
+        // SAFETY: mapped address of the live destination, of length `useful`.
+        unsafe { mapped.write_bytes(0x5a, useful) };
+        let mut expected = Vec::with_capacity(useful);
+        let mut measured = Vec::new();
+
+        for (n, (case, size, alignment, wanted_commit)) in cases.into_iter().enumerate() {
+            let title = allocate_upload(list, size as u64, alignment as u64);
+            assert!(!title.is_null(), "{case} must allocate");
+            assert!((title as usize).is_multiple_of(alignment));
+            assert!((1 << 32..(1 << 40) - size).contains(&(title as usize)));
+            let committed = upload_commit(title);
+            // SAFETY: the returned aligned upload exposes the requested writable bytes.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(title, size) };
+            assert!(bytes.iter().all(|&x| x == 0), "{case} must start zeroed");
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = ((n * 43 + i * 17 + (i / 32)) % 251) as u8;
+            }
+            let offset = expected.len() as u64;
+            expected.extend_from_slice(bytes);
+            let shadow =
+                crate::shadow::find(title as u64, size as u64).expect("registered title upload");
+            let source = title as u64 - shadow.range().0;
+            assert!(shadow.refresh(host_list, title as u64, size as u64));
+            // SAFETY: the list is open; the exact requested GPU copy ranges fit the retained buffers.
+            let backing = unsafe {
+                host_list
+                    .list
+                    .CopyBufferRegion(&dst, offset, &shadow.buffer, source, size as u64);
+                shadow.buffer.GetDesc().Width
+            };
+            let wanted_backing = if alignment <= granularity {
+                size
+            } else {
+                size + alignment
+            };
+            measured.push((
+                case,
+                size,
+                committed,
+                wanted_commit,
+                backing,
+                wanted_backing.next_multiple_of(1 << 16) as u64,
+            ));
+        }
+
+        host_list.keep(&dst);
+        assert_eq!(close(list), S_OK);
+        crate::queue::submit_one(queue, list);
+        // SAFETY: synchronous title submission is complete, with the retained destination still mapped.
+        let actual = unsafe { std::slice::from_raw_parts(mapped, useful) };
+        assert!(actual == expected, "GPU copied different useful bytes");
+        // SAFETY: querying the live D3D12 device after submission.
+        unsafe { host.device.GetDeviceRemovedReason() }
+            .expect("GPU submission completed without device removal");
+        eprintln!(
+            "Checked {useful} useful GPU bytes, Windows page {page}, allocation granularity {granularity}"
+        );
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(list), 0);
+        assert_eq!(release(queue), 0);
+        assert_eq!(release(allocator), 0);
+
+        let mut differs = false;
+        for (case, size, committed, wanted_commit, backing, wanted_backing) in measured {
+            eprintln!(
+                "{case}: useful {size}, committed {committed} (expected {wanted_commit}), D3D12 backing {backing} (expected {wanted_backing})"
+            );
+            differs |= (committed, backing) != (wanted_commit, wanted_backing);
+        }
+        assert!(!differs, "upload memory exceeds the required extent");
     }
 
     /// A stand-in host list for `restart_hosts` (tests).
