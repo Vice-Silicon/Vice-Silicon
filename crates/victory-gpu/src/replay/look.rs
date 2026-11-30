@@ -208,6 +208,104 @@ pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> 
     Ok(())
 }
 
+/// Writes, one line each, the descriptor slots that name resource `id` at
+/// the frame's start and those the frame's submissions write: the heap,
+/// the first slot and how many in a row, the kind, and the description's
+/// words (a view's format, dimension and component mapping first).
+pub fn views_of(folder: &Path, id: u32, line: &mut dyn FnMut(&str)) -> Result<()> {
+    let frame = Frame::read(&find(folder)?.join("frame.bin"))?;
+    let words = |s: &wire::Slot| -> String {
+        let n = s
+            .desc
+            .iter()
+            .rposition(|&b| b != 0)
+            .map_or(0, |i| i / 4 + 1);
+        s.desc[..n * 4]
+            .chunks(4)
+            .map(|c| format!("{:#x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    for h in &frame.descriptor_heaps {
+        for (first, count, s) in &h.runs {
+            if s.res == id || (s.counter == id && id != NONE) {
+                line(&format!(
+                    "heap {} slots {first}+{count}: kind {} described {}: {}",
+                    h.id,
+                    s.kind,
+                    s.described,
+                    words(s)
+                ));
+            }
+        }
+    }
+    for (i, sub) in frame.submits.iter().enumerate() {
+        for (heap, slot, s) in &sub.views {
+            if s.res == id || (s.counter == id && id != NONE) {
+                line(&format!(
+                    "submission {i}: heap {heap} slot {slot}: kind {} described {}: {}",
+                    s.kind,
+                    s.described,
+                    words(s)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes, one line each (tab-separated), the starting contents of the
+/// frame's resources: id, dimension, width, height, depth or slices, levels,
+/// format, flags, first subresource (or byte), subresources (or 0), bytes,
+/// where in `contents.bin` (`zero` if all zero), name. A texture's are laid
+/// out as `GetCopyableFootprints` lays them out on the host it was recorded on.
+pub fn contents(folder: &Path, line: &mut dyn FnMut(&str)) -> Result<()> {
+    let frame = Frame::read(&find(folder)?.join("frame.bin"))?;
+    let by_id: HashMap<u32, &wire::Resource> = frame.resources.iter().map(|r| (r.id, r)).collect();
+    for c in &frame.contents {
+        let Some(r) = by_id.get(&c.res) else { continue };
+        let d = &r.desc;
+        let file = match c.file {
+            wire::ZERO => "zero".to_string(),
+            at => at.to_string(),
+        };
+        let (w, h, depth, mips) = (d.width, d.height, d.depth, d.mips);
+        line(&format!(
+            "{}\t{}\t{w}\t{h}\t{depth}\t{mips}\t{}\t{:#x}\t{}\t{}\t{}\t{file}\t{}",
+            r.id, d.dimension, d.format, d.flags, c.first, c.count, c.len, r.name
+        ));
+    }
+    Ok(())
+}
+
+/// Writes, one line each, the CPU writes of the frame (by submission) that
+/// cover byte `at` of resource `id`, and where their bytes are in
+/// `deltas.bin`; and whether the starting contents hold it.
+pub fn writes_at(folder: &Path, id: u32, at: u64, line: &mut dyn FnMut(&str)) -> Result<()> {
+    let frame = Frame::read(&find(folder)?.join("frame.bin"))?;
+    for c in frame.contents.iter().filter(|c| c.res == id) {
+        if c.count == 0 && c.first <= at && at < c.first + c.len {
+            line(&format!(
+                "start: bytes {}+{} at {} in contents.bin",
+                c.first, c.len, c.file
+            ));
+        }
+    }
+    for (i, s) in frame.submits.iter().enumerate() {
+        for d in s
+            .deltas
+            .iter()
+            .filter(|d| d.res == id && d.at <= at && at < d.at + d.len)
+        {
+            line(&format!(
+                "submission {i}: bytes {}+{} at {} in deltas.bin",
+                d.at, d.len, d.file
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// What a pipeline does in the frame.
 #[derive(Default)]
 struct Use {

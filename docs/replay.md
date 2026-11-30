@@ -171,12 +171,32 @@ the BLAKE3 of their DXIL.
 | `--no-restore` | leaves what a loop changed, and makes no copies to restore from |
 | `--listing 3..7` | only writes the frame's resources and those lists' commands (no GPU needed, any host) |
 | `--image <file>` | where the picture goes |
+| `--until <list>[:<command>]` | cuts the frame after that list (by its place, as `--listing` numbers them) or that command of it; what follows is left out, and the textures are then taken to the states the whole frame leaves them in, so restoring and reading back work as after a whole frame |
+| `--dump <folder>` | after the run, writes the textures the frame wrote (by its targets, clears, copies and the barriers around writes), from `--dump-from <list>[:<command>]` (default: the start) to the cut, each subresource as the host lays it out for a copy (`<id>-<sub>.bin`), with `index.tsv` (id, subresource, format, width, height, depth, row pitch, rows, bytes, name); `--dump-id <id>` adds a resource. With `--also`, one process dumps one cut after the other: two hosts that run the same cuts tell the first pass whose output differs |
+| `--poison <id>` | before the submission that holds `--dump-from`'s list (after what the CPU wrote by then), fills buffer `<id>` the CPU maps with the byte `0xA5` (repeatable): what it holds after the cut is then what the work from there wrote, not what the recorded frame had there already (a pass whose results are those of the frame before, or that writes nothing, looks alike otherwise). Dump it with `--dump-id`; with `--also`, each run poisons again |
+| `--views-of <id>` | only writes the descriptor slots that name a resource, at the frame's start and as its submissions write them: format, dimension, component mapping and the rest of the description, in words (no GPU needed) |
+| `--writes-at <id>:<offset>` | only writes which of the frame's CPU writes (by submission) cover that byte of a resource, and whether the starting contents hold it: whether a value the GPU reads was written by the title's CPU in the frame (no GPU needed) |
+| `--contents` | only writes, a line each (tab-separated), where each resource's starting contents lie in `contents.bin` with its description: id, dimension, width, height, depth or slices, levels, format, flags, first subresource, subresources, bytes, offset (`zero` if all zero), name. A texture's subresources are laid out as the recording host's `GetCopyableFootprints` lays them out, so two captures' textures can be hashed and compared level by level (no GPU needed) |
 
 To measure a change of the translator: record once with the build in use
 (its containers are kept), then, with the changed build and its switches,
 
     tools/macos/replay.sh <folder> --retranslate <shaders>
     tools/macos/replay.sh <folder> --compare --shaders <shaders>
+
+To check what one pass writes (two translations of it, or two hosts):
+find its list and command with `--listing`, then cut the frame right after
+it, fill the buffers it writes with `0xA5` before its submission, and dump
+them:
+
+    tools/macos/replay.sh <folder> --listing 30..40
+    tools/macos/replay.sh <folder> --until 34:11 --dump-from 34 --poison 812 --dump-id 812 --dump <out>
+
+`<out>/812-0.bin` then holds what list 34 wrote up to command 11, and
+`0xA5` where it wrote nothing. Without `--poison` a pass that writes what
+the frame before wrote (the capture's start holds that) cannot be told from
+one that writes nothing. Run the same cut with `--shaders <other>` into
+another folder and compare the files.
 
 ### What a replay takes
 
@@ -235,6 +255,8 @@ next to a title or a large build on a 48 GB machine.
 Tests: `tools/macos/test-wine.sh -p victory-gpu --test replay` (a made-up
 frame through the host layer, recorded and replayed in every way: the same
 picture, buffers and textures of every format; two of its draws read
-arguments the host layer clamps, one in the list before), `--test replay_big --
+arguments the host layer clamps, one in the list before; the frame cut after
+its compute pass with the pass's buffer poisoned and dumped, and looked into
+with `--contents` and `--writes-at`), `--test replay_big --
 --ignored --nocapture` (what a frame of a title's size costs), and the
 format's own in the native suite.
