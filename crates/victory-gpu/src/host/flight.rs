@@ -2842,8 +2842,13 @@ void main() {
     static MAPPING_FENCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static MAPPED: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
 
-    fn recording_mapper(to: u64, _from: u64, _len: u64) -> bool {
+    mod mapping_tests;
+
+    fn recording_mapper(to: u64, from: u64, len: u64) -> bool {
         let fence = MAPPING_FENCE.load(Ordering::Acquire) as This;
+        if let Some(mapped) = mapping_tests::remap(to, from, len, fence) {
+            return mapped;
+        }
         MAPPED.lock().unwrap().push((to, crate::fence::value(fence)));
         true
     }
@@ -2876,7 +2881,7 @@ void main() {
         queue_execute(q, &[la]);
         queue_signal(q, f, 1);
         let destination = 0x7_1234_0000;
-        assert_eq!(crate::queue::map_pages_for_test(q, destination, UNMAPPED, 0, 1), S_OK);
+        assert_eq!(crate::queue::map_pages_for_test(q, destination, UNMAPPED, 0, 1, 0), S_OK);
         assert!(MAPPED.lock().unwrap().is_empty(), "mapped ahead of the work its queue holds");
         close_title_list(lb);
         queue_execute(q, &[lb]);

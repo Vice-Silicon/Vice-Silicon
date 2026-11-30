@@ -204,12 +204,28 @@ pub(crate) fn wait_for_test(this: This, fence: This, value: u64) -> HRESULT {
     wait(this, fence, value)
 }
 
+/// Whether the queue has a FIFO item besides its currently running action.
+#[cfg(all(windows, test))]
+pub(crate) fn pending_operation_for_test(this: This) -> bool {
+    held()
+        .blocked(&read_value)
+        .iter()
+        .any(|&(queue, ..)| queue == this as usize)
+}
+
 /// `CopyPageMappingsBatchX` with one batch of one range.
 #[cfg(all(windows, test))]
-pub(crate) fn map_pages_for_test(this: This, destination: u64, kind: u32, start: u32, count: u32) -> HRESULT {
+pub(crate) fn map_pages_for_test(
+    this: This,
+    destination: u64,
+    kind: u32,
+    start: u32,
+    count: u32,
+    pool: u64,
+) -> HRESULT {
     let range = PageRange { kind, start, count };
     let batch = PageBatch { destination, count: 1, ranges: &raw const range };
-    copy_page_mappings(this, 1, &batch, 0, 0, 0)
+    copy_page_mappings(this, 1, &batch, pool, start + count, 0)
 }
 
 /// What ran held work: the title's submission, a queue's Signal or Wait, a
@@ -487,12 +503,13 @@ fn pump_ready_under_drain(why: Why) -> bool {
         };
         moved_any = true;
         match ready {
-            Ready::Action(act) => {
+            Ready::Action { queue, run } => {
                 // The queue's work before it is on the host GPU: land it
                 // (as the next preparation would), so its copy-back reaches
                 // memory as it was mapped, then act.
                 host.finish_flight_now();
-                act();
+                run();
+                held().finish_running(&[queue]);
             }
             Ready::Signal { fence, value } => {
                 if !crate::host::flight1_enabled()
@@ -621,8 +638,8 @@ pub(crate) fn before_sync() {
 enum Drain {
     /// PresentX waited for all queued work.
     Present,
-    /// A page mapping batch was done at once: its queue held nothing and no
-    /// host submission was in flight.
+    /// A page mapping batch was done at once: its queue held nothing, the
+    /// submission pump was idle, and no flight was in the air or landing.
     MappingAtOnce,
     /// A page mapping batch was queued behind its queue's work.
     MappingQueued,
@@ -1809,12 +1826,10 @@ const PAGE: u64 = 64 << 10;
 /// one constant page or of unmapped pages).
 ///
 /// On the console the batch is a queue operation, in the queue's order.
-/// With `VICTORY_ASYNC_SUBMIT=1` or `VICTORY_FLIGHT1=1` it is: while the
-/// queue holds work or a host submission is in flight, the batch is queued
-/// as an [`Item::Action`] (the submit worker lands the flight, maps, then
-/// prepares the queue's later work) and the title's thread goes on; else it
-/// is done at once. (It drained all queued work before: 124-182 ms of a
-/// 428 ms frame on the title's thread.)
+/// With `VICTORY_ASYNC_SUBMIT=1` or `VICTORY_FLIGHT1=1` it is: the batch
+/// runs at once if its queue and the submission pump are idle and no
+/// flight is in progress. Otherwise it is queued as an [`Item::Action`]
+/// (the pump lands the flight, maps, then prepares the queue's later work).
 ///
 /// shortcut: otherwise done at once, ahead of work the queue still holds
 /// (counted in the frame line).
@@ -1849,19 +1864,36 @@ extern "system" fn copy_page_mappings(
     };
     #[cfg(windows)]
     {
-        let queued = crate::host::async_submit_enabled() || crate::host::flight1_enabled();
-        let mut held = if queued { held_for(Why::Sync) } else { held() };
-        if queued
-            && (held.holds_work(this as usize)
-                || crate::host::host().is_some_and(crate::host::Host::has_in_flight))
+        let async_submit = crate::host::async_submit_enabled();
+        let queue = this as usize;
+        if (async_submit || crate::host::flight1_enabled())
+            && let Some(host) = crate::host::host()
         {
-            held.push(
-                this as usize,
+            // A pump can be preparing work even when there is no flight in
+            // the air. Hold SUBMIT_DRAIN across the immediate mapping and
+            // reserve this queue so its signals cannot pass the mapping.
+            let drain = match SUBMIT_DRAIN.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            let mut queues = held_for(Why::Sync);
+            if drain.is_some() && !host.has_in_flight() && queues.start_if_idle(queue) {
+                drop(queues);
+                let _on = OnSubmit::enter();
+                note_drain(Drain::MappingAtOnce);
+                map_pages(map, &batches, pool, pool_pages);
+                held().finish_running(&[queue]);
+                return S_OK;
+            }
+            queues.push(
+                queue,
                 Item::Action(Box::new(move || map_pages(map, &batches, pool, pool_pages))),
             );
-            drop(held);
+            drop(queues);
+            drop(drain);
             note_drain(Drain::MappingQueued);
-            if crate::host::async_submit_enabled() {
+            if async_submit {
                 ensure_submit_worker();
                 wake_submit();
             } else {
@@ -1869,12 +1901,8 @@ extern "system" fn copy_page_mappings(
             }
             return S_OK;
         }
-        if held.holds_work(this as usize) {
+        if held().holds_work(queue) {
             account().mappings += 1;
-        }
-        drop(held);
-        if queued {
-            note_drain(Drain::MappingAtOnce);
         }
     }
     #[cfg(not(windows))]

@@ -187,15 +187,15 @@ pub(crate) enum Ready<S> {
     },
     /// A fence signal ready at the head of a queue with no preceding segments.
     Signal { fence: usize, value: u64 },
-    /// An [`Item::Action`] at the head of a queue, nothing taken before it in
-    /// this call: the caller runs it before taking anything else.
-    Action(Action),
+    /// An [`Item::Action`] at the head of a queue. The queue stays running
+    /// until the action returns, so new operations cannot pass it.
+    Action { queue: usize, run: Action },
 }
 
 /// Every queue's held work.
 pub(crate) struct Held<S> {
     queues: Vec<(usize, Fifo<S>)>,
-    /// Queues whose popped segments are currently launching outside the lock.
+    /// Queues whose work is currently launching or running outside the lock.
     running: Vec<usize>,
 }
 
@@ -595,8 +595,8 @@ impl<S> Held<S> {
     /// deferred Signal of the segment's own queue, by `can_join` asked of the
     /// whole run the per-queue pump kept together from there) and
     /// defers mid-batch `Item::Signal`s into `Ready::Segments::signals`.
-    /// When [`Ready::Segments`] is returned, the caller must call
-    /// [`Self::finish_running`] with `queues` once the submission call returns.
+    /// After running [`Ready::Segments`] or [`Ready::Action`], the caller must
+    /// clear the returned queues with [`Self::finish_running`].
     #[cfg(any(windows, test))]
     pub(crate) fn take_ready_with(
         &mut self,
@@ -666,8 +666,10 @@ impl<S> Held<S> {
                                 && signals.is_empty()
                                 && let Some((Item::Action(act), ..)) = items.pop_front()
                             {
+                                let queue = *queue;
+                                self.running.push(queue);
                                 self.queues.retain(|(_, q)| !q.is_empty());
-                                return Some(Ready::Action(act));
+                                return Some(Ready::Action { queue, run: act });
                             }
                             for entry in popped_pending_waits.drain(..).rev() {
                                 items.push_front(entry);
@@ -829,8 +831,10 @@ impl<S> Held<S> {
                             break;
                         }
                         if let Some((Item::Action(act), ..)) = items.pop_front() {
+                            let queue = *queue;
+                            self.running.push(queue);
                             self.queues.retain(|(_, q)| !q.is_empty());
-                            return Some(Ready::Action(act));
+                            return Some(Ready::Action { queue, run: act });
                         }
                         break;
                     }
@@ -874,8 +878,19 @@ impl<S> Held<S> {
         None
     }
 
-    /// Clears the running markers set by [`Self::take_ready_with`] once the
-    /// popped batch has been handed to the host GPU.
+    /// Reserves an idle queue while its caller executes an immediate action
+    /// outside the lock. The caller must hold the submission drain lock.
+    #[cfg(windows)]
+    pub(crate) fn start_if_idle(&mut self, queue: usize) -> bool {
+        if self.holds_work(queue) {
+            return false;
+        }
+        self.running.push(queue);
+        true
+    }
+
+    /// Releases running queues once their batches or actions have been
+    /// handed to the host.
     #[cfg(any(windows, test))]
     pub(crate) fn finish_running(&mut self, queues: &[usize]) {
         self.running.retain(|q| !queues.contains(q));
@@ -887,7 +902,7 @@ impl<S> Held<S> {
         self.running.is_empty() && self.queues.is_empty()
     }
 
-    /// Whether `queue` holds anything or has a popped batch still launching.
+    /// Whether `queue` holds anything or is running work outside the lock.
     pub(crate) fn holds_work(&self, queue: usize) -> bool {
         self.running.contains(&queue)
             || self.queues.iter().any(|(q, items)| *q == queue && !items.is_empty())
@@ -1470,11 +1485,15 @@ mod tests {
                 Some(_) => panic!("the action came out while its queue's work was being handed over"),
             }
             held.finish_running(&queues);
-            let Some(Ready::Action(action)) = take(&mut held) else {
+            let Some(Ready::Action { queue, run }) = take(&mut held) else {
                 panic!("expected the action (coalesce {coalesce})");
             };
+            assert_eq!(queue, 1);
+            assert!(held.holds_work(queue), "running until the action returns");
+            assert!(take(&mut held).is_none(), "the next segment cannot pass the action");
             ORDER.with(|o| o.borrow_mut().clear());
-            action();
+            run();
+            held.finish_running(&[queue]);
             assert_eq!(ORDER.with(|o| o.borrow().clone()), ["act map"]);
             let mut rest = Vec::new();
             while let Some(Ready::Segments { queues, segments, .. }) = take(&mut held) {
@@ -1762,7 +1781,7 @@ mod tests {
                     held.finish_running(&queues);
                 }
                 Ready::Signal { .. } => panic!("no signal stands alone here"),
-                Ready::Action(_) => panic!("no action here"),
+                Ready::Action { .. } => panic!("no action here"),
             }
         }
         assert_eq!(
