@@ -17,7 +17,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::backend::{
-    BufferState, HostCommands, HostGpu, HostMemory, HostPipelines, TitleBuffer,
+    BufferState, HostCommands, HostCompute, HostGpu, HostMemory, HostPipelines, TitleBuffer,
 };
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -7665,6 +7665,52 @@ impl HostCommands for HostList {
     }
 }
 
+impl HostCompute for HostList {
+    type RootSignature = ID3D12RootSignature;
+    type PipelineState = ID3D12PipelineState;
+
+    fn set_compute_root_signature(&self, root: &ID3D12RootSignature) {
+        // SAFETY: an open command list and a live root signature.
+        unsafe { self.list.SetComputeRootSignature(root) };
+    }
+
+    fn set_pipeline_state(&self, pipeline: &ID3D12PipelineState) {
+        // SAFETY: an open command list and a live pipeline state.
+        unsafe { self.list.SetPipelineState(pipeline) };
+    }
+
+    fn set_compute_constants(&self, slot: u32, words: &[u32], offset: u32) {
+        if words.is_empty() {
+            return;
+        }
+        // SAFETY: an open command list and `words` covers `words.len()` dwords.
+        unsafe {
+            self.list
+                .SetComputeRoot32BitConstants(slot, words.len() as u32, words.as_ptr().cast(), offset);
+        }
+    }
+
+    fn set_compute_cbv(&self, slot: u32, gpu_address: u64) {
+        // SAFETY: an open command list and a live host GPU buffer address.
+        unsafe { self.list.SetComputeRootConstantBufferView(slot, gpu_address) };
+    }
+
+    fn set_compute_srv(&self, slot: u32, gpu_address: u64) {
+        // SAFETY: an open command list and a live host GPU buffer address.
+        unsafe { self.list.SetComputeRootShaderResourceView(slot, gpu_address) };
+    }
+
+    fn set_compute_uav(&self, slot: u32, gpu_address: u64) {
+        // SAFETY: an open command list and a live host GPU buffer address.
+        unsafe { self.list.SetComputeRootUnorderedAccessView(slot, gpu_address) };
+    }
+
+    fn dispatch(&self, x: u32, y: u32, z: u32) {
+        // SAFETY: an open command list with bound pipeline and root arguments.
+        unsafe { self.list.Dispatch(x, y, z) };
+    }
+}
+
 impl Host {
     /// An unmapped `D3D12_HEAP_TYPE_READBACK` buffer of `size` bytes in
     /// `D3D12_RESOURCE_STATE_COPY_DEST`.
@@ -10883,9 +10929,8 @@ mod tiled_tests {
 
         // 1. Existing contents survived creation (`preserve_contents = true`).
         let list = host.new_list().expect("list 1");
-        // SAFETY: open list, live buffers.
-        unsafe { list.list.CopyBufferRegion(&readback, 0, &tb.buffer, tb.offset, 4) };
-        list.close();
+        list.copy_buffer(&readback, 0, &tb.buffer, tb.offset, 4);
+        HostCommands::close(&list);
         host.execute(&[&list]);
         // SAFETY: `host.execute` waited for completion.
         assert_eq!(unsafe { readback_ptr.cast::<u32>().read_volatile() }, 0x1357_2468);
@@ -10894,9 +10939,8 @@ mod tiled_tests {
         // SAFETY: `ptr` is mapped title memory.
         unsafe { ptr.cast::<u32>().write_volatile(0xCAFE_BABE) };
         let list = host.new_list().expect("list 2");
-        // SAFETY: open list, live buffers.
-        unsafe { list.list.CopyBufferRegion(&readback, 0, &tb.buffer, tb.offset, 4) };
-        list.close();
+        list.copy_buffer(&readback, 0, &tb.buffer, tb.offset, 4);
+        HostCommands::close(&list);
         host.execute(&[&list]);
         // SAFETY: `host.execute` waited for completion.
         assert_eq!(unsafe { readback_ptr.cast::<u32>().read_volatile() }, 0xCAFE_BABE);
@@ -10905,9 +10949,8 @@ mod tiled_tests {
         // SAFETY: `upload_ptr` is mapped upload memory.
         unsafe { upload_ptr.cast::<u32>().write_volatile(0xBEEF_F00D) };
         let list = host.new_list().expect("list 3");
-        // SAFETY: open list, live buffers.
-        unsafe { list.list.CopyBufferRegion(&tb.buffer, tb.offset + 16, &upload, 0, 4) };
-        list.close();
+        list.copy_buffer(&tb.buffer, tb.offset + 16, &upload, 0, 4);
+        HostCommands::close(&list);
         host.execute(&[&list]);
         // SAFETY: `host.execute` waited for completion.
         assert_eq!(unsafe { ptr.add(16).cast::<u32>().read_volatile() }, 0xBEEF_F00D);
@@ -11029,5 +11072,64 @@ void main() { out_buf.Store(0, 0xCAFEBABEu); }";
 
         // SAFETY: `host.execute` waited for completion.
         assert_eq!(unsafe { out_ptr.cast::<u32>().read_volatile() }, 0xCAFE_BABE);
+    }
+
+    #[test]
+    fn host_compute_dispatch_roundtrip() {
+        use crate::backend::{BufferState, HostCommands, HostCompute, HostGpu, HostMemory};
+        use crate::compute::{Param, pipeline};
+        use windows::core::s;
+
+        let Some(host) = super::host() else {
+            return;
+        };
+        let _mode = super::ModeGuard::new(false, false);
+
+        let Ok((root, pso)) = pipeline(
+            r#"
+cbuffer C : register(b0) { uint addend; uint unused0; uint unused1; uint unused2; };
+RWByteAddressBuffer dst : register(u0);
+[numthreads(4, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    dst.Store(id.x * 4, addend + id.x);
+}
+"#,
+            s!("host_compute_roundtrip"),
+            0,
+            &[
+                Param::Constants {
+                    register: 0,
+                    count: 4,
+                },
+                Param::Uav { register: 0 },
+            ],
+        ) else {
+            return;
+        };
+        let (out, _) = host.shared_buffer(64).expect("shared buffer");
+        let (readback, readback_ptr) = host.readback_buffer(64).expect("readback buffer");
+        // SAFETY: `readback_ptr` is a mapped 64-byte readback buffer.
+        unsafe { std::ptr::write_bytes(readback_ptr, 0, 16) };
+        // SAFETY: `out` is a live UAV-capable buffer in `COMMON`.
+        let out_gpu = unsafe { out.GetGPUVirtualAddress() };
+
+        let list = host.new_list().expect("new list");
+        list.buffer_barrier(&out, BufferState::Common, BufferState::UnorderedAccess);
+        list.set_compute_root_signature(&root);
+        list.set_pipeline_state(&pso);
+        list.set_compute_constants(0, &[100, 0, 0, 0], 0);
+        list.set_compute_constant(0, 200, 0);
+        list.set_compute_uav(1, out_gpu);
+        list.dispatch(1, 1, 1);
+        list.buffer_barrier(&out, BufferState::UnorderedAccess, BufferState::CopySource);
+        list.copy_buffer(&readback, 0, &out, 0, 16);
+        HostCommands::close(&list);
+        host.execute(&[&list]);
+
+        let got = unsafe {
+            // SAFETY: `host.execute` waited for completion.
+            std::slice::from_raw_parts(readback_ptr.cast::<u32>(), 4)
+        };
+        assert_eq!(got, &[200, 201, 202, 203]);
     }
 }

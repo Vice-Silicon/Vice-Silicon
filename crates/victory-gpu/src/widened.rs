@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{Interface, s};
 
-use crate::backend::{BufferState, HostCommands, HostMemory};
+use crate::backend::{BufferState, HostCommands, HostCompute, HostMemory};
 use crate::compute::{Param, pipeline};
 use crate::host::HostList;
 use crate::shadow::{Shadow, Widened};
@@ -432,18 +432,12 @@ fn record(
     while done < count as usize {
         let n = (count as usize - done).min(MAX_ELEMENTS) as u32;
         let constants = [first + done as u32, n, view.w, 0];
-        // SAFETY: an open list, our pipeline and live buffers. The caller
-        // checked that the source range starts inside the writer shadow.
-        unsafe {
-            list.list.SetComputeRootSignature(&copier.root);
-            list.list.SetPipelineState(&copier.pso);
-            list.list
-                .SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-            list.list
-                .SetComputeRootShaderResourceView(1, shadow.gpu(view.start));
-            list.list.SetComputeRootUnorderedAccessView(2, destination);
-            list.list.Dispatch(n.div_ceil(64), 1, 1);
-        }
+        list.set_compute_root_signature(&copier.root);
+        list.set_pipeline_state(&copier.pso);
+        list.set_compute_constants(0, &constants, 0);
+        list.set_compute_srv(1, shadow.gpu(view.start));
+        list.set_compute_uav(2, destination);
+        list.dispatch(n.div_ceil(64), 1, 1);
         done += n as usize;
     }
     #[cfg(feature = "diagnostics")]
@@ -512,20 +506,14 @@ fn patch(list: &HostList, copier: &Copier, view: &Widened, prepared: Prepared) {
     while (first as usize) < count {
         let n = (count - first as usize).min(MAX_ELEMENTS) as u32;
         let constants = [first, n, segments, view.w];
-        // SAFETY: an open list, our pipeline and live buffers. Each thread
-        // rebuilds one element from the origin and the ordered patch stream.
-        unsafe {
-            list.list.SetComputeRootSignature(&copier.root);
-            list.list.SetPipelineState(&copier.patch);
-            list.list
-                .SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-            list.list
-                .SetComputeRootShaderResourceView(1, origin.gpu(view.start));
-            list.list.SetComputeRootUnorderedAccessView(2, destination);
-            list.list.SetComputeRootShaderResourceView(3, patches);
-            list.list.SetComputeRootShaderResourceView(4, metadata);
-            list.list.Dispatch(n.div_ceil(64), 1, 1);
-        }
+        list.set_compute_root_signature(&copier.root);
+        list.set_pipeline_state(&copier.patch);
+        list.set_compute_constants(0, &constants, 0);
+        list.set_compute_srv(1, origin.gpu(view.start));
+        list.set_compute_uav(2, destination);
+        list.set_compute_srv(3, patches);
+        list.set_compute_srv(4, metadata);
+        list.dispatch(n.div_ceil(64), 1, 1);
         first += n;
     }
     #[cfg(feature = "diagnostics")]

@@ -19,10 +19,12 @@
 //!   shader-write barriers, and closing a list for submission.
 //! - [`HostPipelines`]: host root signature and compute pipeline creation
 //!   (`docs/backend.md`, step 4).
+//! - [`HostCompute`]: compute root signatures, pipelines, root arguments, and
+//!   dispatches.
 //!
-//! Not yet: draws, dispatches, bindings, texture copies and barriers
-//! (`HostList::list` is still a D3D12 command list), descriptor heaps and
-//! views, graphics pipelines and archives, textures, and presentation.
+//! Not yet: draws, graphics bindings, descriptor table bindings, texture copies
+//! and barriers (`HostList::list` is still a D3D12 command list), descriptor
+//! heaps and views, graphics pipelines and archives, textures, and presentation.
 //! `docs/backend.md` lists the order they are meant to follow in.
 
 /// The host GPU: what it can run, its command lists, and its submissions.
@@ -329,9 +331,46 @@ pub(crate) trait HostPipelines: Send + Sync {
     ) -> Result<Self::PipelineState, Self::PipelineError>;
 }
 
+/// Compute pipeline, root argument, and dispatch commands recorded into a
+/// host command list (`docs/backend.md`, step 1).
+#[allow(dead_code)]
+pub(crate) trait HostCompute {
+    /// A host root signature.
+    type RootSignature;
+    /// A host pipeline state.
+    type PipelineState;
+
+    /// Binds the compute root signature.
+    fn set_compute_root_signature(&self, root: &Self::RootSignature);
+
+    /// Binds a pipeline state.
+    fn set_pipeline_state(&self, pipeline: &Self::PipelineState);
+
+    /// Sets `words` as consecutive 32-bit compute root constants starting at
+    /// `offset` dwords in root parameter `slot`.
+    fn set_compute_constants(&self, slot: u32, words: &[u32], offset: u32);
+
+    /// Sets a single 32-bit compute root constant at `offset` dwords in `slot`.
+    fn set_compute_constant(&self, slot: u32, value: u32, offset: u32) {
+        self.set_compute_constants(slot, &[value], offset);
+    }
+
+    /// Sets a compute root constant buffer view by host GPU virtual address.
+    fn set_compute_cbv(&self, slot: u32, gpu_address: u64);
+
+    /// Sets a compute root shader resource view by host GPU virtual address.
+    fn set_compute_srv(&self, slot: u32, gpu_address: u64);
+
+    /// Sets a compute root unordered access view by host GPU virtual address.
+    fn set_compute_uav(&self, slot: u32, gpu_address: u64);
+
+    /// Dispatches `x` by `y` by `z` compute thread groups.
+    fn dispatch(&self, x: u32, y: u32, z: u32);
+}
+
 #[cfg(test)]
 mod command_tests {
-    use super::{BufferState, HostCommands};
+    use super::{BufferState, HostCommands, HostCompute};
     use std::cell::RefCell;
 
     #[derive(Debug, PartialEq, Eq)]
@@ -447,6 +486,103 @@ mod command_tests {
                     with_uav: true,
                 },
                 Op::Close,
+            ]
+        );
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ComputeOp {
+        RootSig(u32),
+        Pso(u32),
+        Constants { slot: u32, words: Vec<u32>, offset: u32 },
+        Cbv { slot: u32, gpu: u64 },
+        Srv { slot: u32, gpu: u64 },
+        Uav { slot: u32, gpu: u64 },
+        Dispatch(u32, u32, u32),
+    }
+
+    #[derive(Default)]
+    struct RecordingCompute {
+        ops: RefCell<Vec<ComputeOp>>,
+    }
+
+    impl HostCompute for RecordingCompute {
+        type RootSignature = u32;
+        type PipelineState = u32;
+
+        fn set_compute_root_signature(&self, root: &u32) {
+            self.ops.borrow_mut().push(ComputeOp::RootSig(*root));
+        }
+
+        fn set_pipeline_state(&self, pipeline: &u32) {
+            self.ops.borrow_mut().push(ComputeOp::Pso(*pipeline));
+        }
+
+        fn set_compute_constants(&self, slot: u32, words: &[u32], offset: u32) {
+            self.ops.borrow_mut().push(ComputeOp::Constants {
+                slot,
+                words: words.to_vec(),
+                offset,
+            });
+        }
+
+        fn set_compute_cbv(&self, slot: u32, gpu_address: u64) {
+            self.ops.borrow_mut().push(ComputeOp::Cbv {
+                slot,
+                gpu: gpu_address,
+            });
+        }
+
+        fn set_compute_srv(&self, slot: u32, gpu_address: u64) {
+            self.ops.borrow_mut().push(ComputeOp::Srv {
+                slot,
+                gpu: gpu_address,
+            });
+        }
+
+        fn set_compute_uav(&self, slot: u32, gpu_address: u64) {
+            self.ops.borrow_mut().push(ComputeOp::Uav {
+                slot,
+                gpu: gpu_address,
+            });
+        }
+
+        fn dispatch(&self, x: u32, y: u32, z: u32) {
+            self.ops.borrow_mut().push(ComputeOp::Dispatch(x, y, z));
+        }
+    }
+
+    #[test]
+    fn host_compute_records_bindings_and_dispatch() {
+        let list = RecordingCompute::default();
+        list.set_compute_root_signature(&7);
+        list.set_pipeline_state(&11);
+        list.set_compute_constants(0, &[1, 2], 0);
+        list.set_compute_constant(0, 64, 2);
+        list.set_compute_cbv(1, 0x1000);
+        list.set_compute_srv(2, 0x2000);
+        list.set_compute_uav(3, 0x3000);
+        list.dispatch(4, 2, 1);
+
+        assert_eq!(
+            &*list.ops.borrow(),
+            &[
+                ComputeOp::RootSig(7),
+                ComputeOp::Pso(11),
+                ComputeOp::Constants {
+                    slot: 0,
+                    words: vec![1, 2],
+                    offset: 0,
+                },
+                ComputeOp::Constants {
+                    slot: 0,
+                    words: vec![64],
+                    offset: 2,
+                },
+                ComputeOp::Cbv { slot: 1, gpu: 0x1000 },
+                ComputeOp::Srv { slot: 2, gpu: 0x2000 },
+                ComputeOp::Uav { slot: 3, gpu: 0x3000 },
+                ComputeOp::Dispatch(4, 2, 1),
             ]
         );
     }

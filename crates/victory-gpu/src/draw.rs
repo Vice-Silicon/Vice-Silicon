@@ -19,6 +19,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
+use crate::backend::HostCompute;
 use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
@@ -1130,21 +1131,18 @@ impl State {
         self.bind_heaps(list, memory_heap);
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
-            // SAFETY: an open list and a live root signature.
-            unsafe {
-                if compute {
-                    l.SetComputeRootSignature(&p.root);
-                } else {
-                    l.SetGraphicsRootSignature(&p.root);
-                }
+            if compute {
+                list.set_compute_root_signature(&p.root);
+            } else {
+                // SAFETY: an open list and a live root signature.
+                unsafe { l.SetGraphicsRootSignature(&p.root) };
             }
             self.host_roots[usize::from(compute)] = root;
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            list.set_pipeline_state(&p.pso);
             // Also reached after the indirect clamp invalidates the pipeline.
             if !compute {
                 self.apply_depth_bounds(list);
@@ -1173,19 +1171,19 @@ impl State {
             };
             list.keep(table);
             list.note_marks();
-            // SAFETY: an open list; the table lives while the list holds it,
-            // the bitmap for good.
-            unsafe {
-                let table = table.GetGPUVirtualAddress();
-                if compute {
-                    l.SetComputeRootShaderResourceView(table_param, table);
-                    l.SetComputeRootUnorderedAccessView(bitmap_param, bitmap);
-                } else {
+            // SAFETY: `table` lives while the list holds it, `bitmap` for good.
+            let table = unsafe { table.GetGPUVirtualAddress() };
+            if compute {
+                list.set_compute_srv(table_param, table);
+                list.set_compute_uav(bitmap_param, bitmap);
+            } else {
+                // SAFETY: an open list; both addresses lie in live buffers.
+                unsafe {
                     l.SetGraphicsRootShaderResourceView(table_param, table);
                     l.SetGraphicsRootUnorderedAccessView(bitmap_param, bitmap);
                 }
-                Some((table_param, table, bitmap_param, bitmap))
             }
+            Some((table_param, table, bitmap_param, bitmap))
         } else {
             None
         };
@@ -1244,17 +1242,14 @@ impl State {
             // (`crate::twin`), with a compute pipeline: this one's again
             // (root arguments are set below).
             if list.take_rebind() {
-                // SAFETY: an open list, a live root signature and pipeline.
-                unsafe {
-                    if compute {
-                        l.SetComputeRootSignature(&p.root);
-                        if let Some((tp, table, bp, bitmap)) = marks {
-                            l.SetComputeRootShaderResourceView(tp, table);
-                            l.SetComputeRootUnorderedAccessView(bp, bitmap);
-                        }
+                if compute {
+                    list.set_compute_root_signature(&p.root);
+                    if let Some((tp, table, bp, bitmap)) = marks {
+                        list.set_compute_srv(tp, table);
+                        list.set_compute_uav(bp, bitmap);
                     }
-                    l.SetPipelineState(&p.pso);
                 }
+                list.set_pipeline_state(&p.pso);
                 self.host_pipeline = p.pso.as_raw() as usize;
                 self.host_roots[1] = if compute { root } else { 0 };
             }
@@ -1334,11 +1329,11 @@ impl State {
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
+                if compute {
+                    list.set_compute_constants(param, values, 0);
+                } else {
+                    // SAFETY: an open list; `values` covers the parameter.
+                    unsafe {
                         l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                     }
                 }
@@ -1357,15 +1352,13 @@ impl State {
                             return false;
                         };
                         list.keep(table);
-                        // SAFETY: an open list; the table lives while the list
-                        // holds it.
-                        unsafe {
-                            let gpu = table.GetGPUVirtualAddress();
-                            if compute {
-                                l.SetComputeRootShaderResourceView(param, gpu);
-                            } else {
-                                l.SetGraphicsRootShaderResourceView(param, gpu);
-                            }
+                        // SAFETY: the table lives while the list holds it.
+                        let gpu = unsafe { table.GetGPUVirtualAddress() };
+                        if compute {
+                            list.set_compute_srv(param, gpu);
+                        } else {
+                            // SAFETY: an open list and live buffer address.
+                            unsafe { l.SetGraphicsRootShaderResourceView(param, gpu) };
                         }
                         continue;
                     }
@@ -1398,15 +1391,20 @@ impl State {
                         not_run("no fallback buffer for a null or unmapped root view");
                         return false;
                     };
-                    // SAFETY: an open list; `gpu` lies in a live host buffer.
-                    unsafe {
-                        match (compute, kind) {
-                            (false, 0) => l.SetGraphicsRootConstantBufferView(param, gpu),
-                            (false, 1) => l.SetGraphicsRootShaderResourceView(param, gpu),
-                            (false, _) => l.SetGraphicsRootUnorderedAccessView(param, gpu),
-                            (true, 0) => l.SetComputeRootConstantBufferView(param, gpu),
-                            (true, 1) => l.SetComputeRootShaderResourceView(param, gpu),
-                            (true, _) => l.SetComputeRootUnorderedAccessView(param, gpu),
+                    if compute {
+                        match kind {
+                            0 => list.set_compute_cbv(param, gpu),
+                            1 => list.set_compute_srv(param, gpu),
+                            _ => list.set_compute_uav(param, gpu),
+                        }
+                    } else {
+                        // SAFETY: an open list; `gpu` lies in a live host buffer.
+                        unsafe {
+                            match kind {
+                                0 => l.SetGraphicsRootConstantBufferView(param, gpu),
+                                1 => l.SetGraphicsRootShaderResourceView(param, gpu),
+                                _ => l.SetGraphicsRootUnorderedAccessView(param, gpu),
+                            }
                         }
                     }
                 }
@@ -1422,13 +1420,11 @@ impl State {
                     return false;
                 };
                 list.keep(buffer);
-                // SAFETY: an open list; the list retains the metadata buffer.
-                unsafe {
-                    if compute {
-                        l.SetComputeRootShaderResourceView(param, gpu);
-                    } else {
-                        l.SetGraphicsRootShaderResourceView(param, gpu);
-                    }
+                if compute {
+                    list.set_compute_srv(param, gpu);
+                } else {
+                    // SAFETY: an open list; the list retains the metadata buffer.
+                    unsafe { l.SetGraphicsRootShaderResourceView(param, gpu) };
                 }
             }
             if let Some(param) = stage.memory {
@@ -1448,18 +1444,18 @@ impl State {
                         map.precise(*address, len);
                     }
                 }
-                // SAFETY: an open list; list memory alive until it is reset.
-                unsafe {
-                    if compute {
-                        l.SetComputeRootShaderResourceView(param, table);
-                    } else {
-                        l.SetGraphicsRootShaderResourceView(param, table);
-                    }
+                if compute {
+                    list.set_compute_srv(param, table);
                     if let Some(param) = stage.memory_dirty {
                         list.note_unknown_gpu_write();
-                        if compute {
-                            l.SetComputeRootUnorderedAccessView(param, dirty);
-                        } else {
+                        list.set_compute_uav(param, dirty);
+                    }
+                } else {
+                    // SAFETY: an open list; list memory alive until it is reset.
+                    unsafe {
+                        l.SetGraphicsRootShaderResourceView(param, table);
+                        if let Some(param) = stage.memory_dirty {
+                            list.note_unknown_gpu_write();
                             l.SetGraphicsRootUnorderedAccessView(param, dirty);
                         }
                     }
@@ -1777,12 +1773,7 @@ impl State {
             return;
         }
         if let Some((param, word)) = limit {
-            // SAFETY: an open list; the root signature has the word (`bind`
-            // set it to 0, all of every group).
-            unsafe {
-                list.list
-                    .SetComputeRoot32BitConstant(param, threads[0], word)
-            };
+            list.set_compute_constant(param, threads[0], word);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -1794,8 +1785,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.probe_small(list, true);
         crate::census::direct(&p.name, [x, y, z], p.stages.first().and_then(|s| s.translated().threads));
-        // SAFETY: an open list with everything set.
-        unsafe { list.list.Dispatch(x, y, z) };
+        list.dispatch(x, y, z);
         self.probe_hdr_compute(list);
         #[cfg(feature = "diagnostics")]
         self.probe_written(list);
