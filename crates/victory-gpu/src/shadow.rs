@@ -217,6 +217,7 @@ unsafe fn flush_writeback_spans(start: usize, data: *const u8, writes: &[(usize,
         }
         let guard_from = run_first_page * PAGE;
         let guard_len = (run_last_page - run_first_page) * PAGE;
+        let _own = crate::watch::own_write(crate::watch::Own::CopyBack);
         let _writing = crate::watch::writing(guard_from, guard_len);
         for &(span_from, span_to) in &writes[idx..end_idx] {
             // SAFETY: caller guarantees `[span_from, span_to)` is inside the shadow.
@@ -646,6 +647,7 @@ impl Shadow {
                 let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
                 self.refresh_widened(from, to);
             }
+            let _own = crate::watch::own_write(crate::watch::Own::CopyBack);
             crate::watch::notify_written(from, to - from);
             return 0;
         }
@@ -675,6 +677,7 @@ impl Shadow {
             return 0;
         }
         {
+            let _own = crate::watch::own_write(crate::watch::Own::CopyBack);
             let _writing = crate::watch::writing(from, n);
             crate::host::write_mapped(from as *mut u8, host.as_ptr(), n);
         }
@@ -1040,6 +1043,7 @@ impl Shadow {
                     let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
                     self.refresh_widened(start + from, start + to);
                 }
+                let _own = crate::watch::own_write(crate::watch::Own::CopyBack);
                 crate::watch::notify_written(start + from, to - from);
             }
             return 0;
@@ -1151,6 +1155,7 @@ impl Shadow {
                     let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
                     self.refresh_widened(from, to);
                 }
+                let _own = crate::watch::own_write(crate::watch::Own::CopyBack);
                 crate::watch::notify_written(from, to - from);
             };
             for &page in pages {

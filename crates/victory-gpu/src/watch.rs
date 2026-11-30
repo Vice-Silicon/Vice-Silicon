@@ -1257,6 +1257,7 @@ fn protect_with_aliases(
         }
     }
 
+    causes::protect_asked(already_ready.len(), candidates.len());
     if !already_ready.is_empty() {
         on_commit(&already_ready);
     }
@@ -1304,7 +1305,9 @@ fn protect_with_aliases(
             tests::PROTECTS.with(|n| n.set(n.get() + 1));
             let mut old = 0;
             // SAFETY: title memory; only its protection changes.
-            unsafe { VirtualProtect((from * PAGE) as *const _, (to - from) * PAGE, PAGE_READONLY, &mut old) != 0 }
+            let ok = unsafe { VirtualProtect((from * PAGE) as *const _, (to - from) * PAGE, PAGE_READONLY, &mut old) != 0 };
+            causes::protected(ok.then_some(to - from));
+            ok
         };
         let unmapped_region = |page: usize| -> Option<usize> {
             // SAFETY: plain data filled in by the query.
@@ -1597,8 +1600,9 @@ fn filter_runtime_pages(
 /// elsewhere: gives write access back where we guarded them (outside
 /// [`GUARDS`]) and marks them in every tracker holding them. True if one of
 /// `[first, last)` was guarded.
-fn changed(g: &mut Held, first: usize, last: usize, save: bool) -> bool {
+fn changed(g: &mut Held, first: usize, last: usize, save: bool, why: Open) -> bool {
     let to_open: Vec<usize> = g.protected.range(first..last).copied().collect();
+    causes::opened(why, to_open.len());
     for &page in &to_open {
         g.protected.remove(&page);
     }
@@ -1681,7 +1685,7 @@ impl Drop for Writing {
         if let Some(i) = g.busy.iter().position(|&r| r == (self.first, self.last)) {
             g.busy.swap_remove(i);
         }
-        changed(&mut g, self.first, self.last, false);
+        changed(&mut g, self.first, self.last, false, Open::Own(causes::own()));
     }
 }
 
@@ -1696,8 +1700,9 @@ pub fn writing(at: usize, len: usize) -> Writing {
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     let mut g = guards();
     g.busy.push((first, last));
+    causes::own_bytes(len);
     loop {
-        changed(&mut g, first, last, true);
+        changed(&mut g, first, last, true, Open::Own(causes::own()));
         if g.guarding.range(first..last).next().is_some() {
             g.wait(&GUARDING_CV);
             continue;
@@ -1792,7 +1797,7 @@ fn allocation_len(at: usize) -> usize {
 /// [`title_memory_remapped`] of pages `[first, last)`, under the guard lock.
 fn remapped(g: &mut Held, first: usize, last: usize) {
     // What it showed is gone already: nothing to keep.
-    changed(g, first, last, false);
+    changed(g, first, last, false, Open::Remap);
     mark_retaken(g, first, last);
     // What it showed is not what it shows now: its links go, both ways.
     let stale: Vec<usize> = g.alias_of.range(first..last).map(|(&p, _)| p).collect();
@@ -1823,7 +1828,8 @@ pub(crate) fn notify_written(at: usize, len: usize) {
     {
         return;
     }
-    changed(&mut g, first, last, false);
+    causes::own_bytes(len);
+    changed(&mut g, first, last, false, Open::Own(causes::own()));
 }
 
 /// What shaders wrote into host copies of `[at, at + len)` is dropped:
@@ -1907,7 +1913,7 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
         g.protected.contains(&op) || g.guarding.contains_key(&op)
     });
     if need_guard && protect(&mut g, &[page]).is_empty() {
-        changed(&mut g, page, page + 1, false);
+        changed(&mut g, page, page + 1, false, Open::Remap);
     }
 }
 
@@ -1998,7 +2004,7 @@ fn handle_write_fault(at: usize) -> bool {
             g.wait(&GUARDING_CV);
         }
     }
-    if changed(&mut g, page, page + 1, true) {
+    if changed(&mut g, page, page + 1, true, Open::Fault) {
         drop(g);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::GuardFaults, 1);
@@ -3481,5 +3487,224 @@ pub(crate) mod tests {
         drop(t);
         title_memory_remapped(a, 2 * PAGE);
         title_memory_remapped(b, 2 * PAGE);
+    }
+}
+
+/// Why guarded pages were opened ([`changed`]).
+#[derive(Clone, Copy)]
+pub(crate) enum Open {
+    /// The title wrote a guarded page ([`handle_write_fault`]).
+    Fault,
+    /// The runtime mapped or unmapped title memory, or an alias could not
+    /// be guarded.
+    Remap,
+    /// Our own write into title memory, which the guards do not see.
+    Own(Own),
+}
+
+/// Whose write into title memory opens its guards ([`writing`],
+/// [`notify_written`]), as the caller tells by [`own_write`]; untold, the
+/// runtime's (the title's kernel reads into its memory, DirectStorage).
+#[derive(Clone, Copy)]
+pub(crate) enum Own {
+    /// A kernel read or DirectStorage write (`kernel_will_write`).
+    Kernel,
+    /// What shaders wrote going back into title memory once a submission
+    /// ran (`crate::shadow`'s copy-back and merge).
+    CopyBack,
+    /// A texture read back into the title's buffer (`crate::list::read_back`).
+    ReadBack,
+    /// A copy into title memory on the CPU (`crate::host::copy_mapped`).
+    CopyMapped,
+}
+
+/// Marks the writes into title memory this thread makes until the result
+/// drops as `own`'s (`VICTORY_GUARD_CAUSES`).
+pub(crate) fn own_write(own: Own) -> causes::OwnWrite {
+    causes::OwnWrite::new(own)
+}
+
+/// [`own_write`] unless a caller up the stack told the cause already (a
+/// copy-back that copies through [`crate::host::copy_mapped`] stays a
+/// copy-back).
+pub(crate) fn own_write_untold(own: Own) -> causes::OwnWrite {
+    let told = causes::own();
+    causes::OwnWrite::new(if matches!(told, Own::Kernel) { own } else { told })
+}
+
+/// Guard opens by cause, real protections against pages only counted, and
+/// flights, a frame (`VICTORY_GUARD_CAUSES=1`). Counting only.
+pub(crate) mod causes {
+    use super::{Open, Own};
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Whether the frame report gives the guard-cause line.
+    pub(crate) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_GUARD_CAUSES"))
+    }
+
+    thread_local! {
+        static OWN: Cell<Own> = const { Cell::new(Own::Kernel) };
+    }
+
+    /// Restores the thread's earlier [`Own`] when dropped.
+    pub(crate) struct OwnWrite(Own);
+
+    impl OwnWrite {
+        pub(super) fn new(own: Own) -> Self {
+            Self(OWN.with(|c| c.replace(own)))
+        }
+    }
+
+    impl Drop for OwnWrite {
+        fn drop(&mut self) {
+            OWN.with(|c| c.set(self.0));
+        }
+    }
+
+    pub(super) fn own() -> Own {
+        OWN.with(Cell::get)
+    }
+
+    /// Fault, remap, then each [`Own`].
+    const CAUSES: usize = 6;
+
+    fn index(why: Open) -> usize {
+        match why {
+            Open::Fault => 0,
+            Open::Remap => 1,
+            Open::Own(o) => 2 + o as usize,
+        }
+    }
+
+    /// Per cause: calls that opened pages, and pages opened.
+    static OPENS: [[AtomicU64; 2]; CAUSES] = [const { [const { AtomicU64::new(0) }; 2] }; CAUSES];
+    /// Per [`Own`]: bytes written.
+    static OWN_BYTES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    /// Pages asked to be guarded that already were; pages that needed a
+    /// protection change; `VirtualProtect` calls that succeeded, the pages
+    /// they guarded, and calls that failed.
+    static PROTECT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    static FLIGHTS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn opened(why: Open, pages: usize) {
+        if pages > 0 {
+            let o = &OPENS[index(why)];
+            o[0].fetch_add(1, Ordering::Relaxed);
+            o[1].fetch_add(pages as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn own_bytes(len: usize) {
+        OWN_BYTES[own() as usize].fetch_add(len as u64, Ordering::Relaxed);
+    }
+
+    pub(super) fn protect_asked(already: usize, changing: usize) {
+        PROTECT[0].fetch_add(already as u64, Ordering::Relaxed);
+        PROTECT[1].fetch_add(changing as u64, Ordering::Relaxed);
+    }
+
+    /// One `VirtualProtect(PAGE_READONLY)`: the pages it guarded, or none
+    /// when it failed.
+    pub(super) fn protected(pages: Option<usize>) {
+        match pages {
+            Some(n) => {
+                PROTECT[2].fetch_add(1, Ordering::Relaxed);
+                PROTECT[3].fetch_add(n as u64, Ordering::Relaxed);
+            }
+            None => {
+                PROTECT[4].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// A flight was launched (`crate::host::flight`).
+    pub(crate) fn flight() {
+        FLIGHTS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts per frame.
+    struct Taken {
+        opens: [[f64; 2]; CAUSES],
+        own_mb: [f64; 4],
+        protect: [f64; 5],
+        flights: f64,
+    }
+
+    fn take(frames: f64) -> Taken {
+        let per = |a: &AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / frames;
+        Taken {
+            opens: OPENS.each_ref().map(|o| o.each_ref().map(per)),
+            own_mb: OWN_BYTES.each_ref().map(|a| per(a) / f64::from(1u32 << 20)),
+            protect: PROTECT.each_ref().map(per),
+            flights: per(&FLIGHTS),
+        }
+    }
+
+    fn line(t: &Taken) -> String {
+        let [fault, remap, kernel, back, read, mapped] = t.opens;
+        let [kernel_mb, back_mb, read_mb, mapped_mb] = t.own_mb;
+        let [already, changing, calls, pages, failed] = t.protect;
+        let per_flight = if t.flights > 0.0 { pages / t.flights } else { 0.0 };
+        format!(
+            "guard opens per frame (calls, pages): title write faults {:.0}, {:.0}; our copy-back {:.0}, {:.0} \
+             ({back_mb:.1} MB written); read-backs {:.0}, {:.0} ({read_mb:.1} MB); CPU copies into title memory \
+             {:.0}, {:.0} ({mapped_mb:.1} MB); kernel and DirectStorage writes {:.0}, {:.0} ({kernel_mb:.1} MB); \
+             remaps {:.0}, {:.0}; guarding: {already:.0} pages already guarded, {changing:.0} to guard, \
+             VirtualProtect {calls:.0} calls for {pages:.0} pages ({failed:.0} failed), {per_flight:.1} pages \
+             a flight over {:.1} flights",
+            fault[0], fault[1], back[0], back[1], read[0], read[1], mapped[0], mapped[1], kernel[0], kernel[1],
+            remap[0], remap[1], t.flights,
+        )
+    }
+
+    /// The frame report's guard-cause line over `frames` frames, or none
+    /// when off; the counts are cleared either way.
+    pub(crate) fn report(frames: f64) -> Option<String> {
+        let t = take(frames.max(1.0));
+        on().then(|| line(&t))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The line names every cause's calls and pages, the MB of our own
+        /// writes, and the pages guarded a flight.
+        #[test]
+        fn guard_cause_line_names_each_cause_and_the_pages_guarded_a_flight() {
+            let mut opens = [[0.0; 2]; CAUSES];
+            opens[index(Open::Fault)] = [1230.0, 1230.0];
+            opens[index(Open::Own(Own::CopyBack))] = [40.0, 300.0];
+            let t = Taken {
+                opens,
+                own_mb: [0.0, 18.5, 0.0, 0.0],
+                protect: [3600.0, 1500.0, 900.0, 1500.0, 0.0],
+                flights: 30.0,
+            };
+            let l = line(&t);
+            assert!(l.contains("title write faults 1230, 1230; our copy-back 40, 300 (18.5 MB written)"), "{l}");
+            assert!(l.contains("3600 pages already guarded, 1500 to guard"), "{l}");
+            assert!(l.contains("VirtualProtect 900 calls for 1500 pages (0 failed), 50.0 pages a flight"), "{l}");
+        }
+
+        /// A marked write restores the thread's earlier cause.
+        #[test]
+        fn own_write_restores_the_cause_before_it() {
+            assert!(matches!(own(), Own::Kernel));
+            {
+                let _back = super::super::own_write(Own::CopyBack);
+                assert!(matches!(own(), Own::CopyBack));
+                {
+                    let _read = super::super::own_write(Own::ReadBack);
+                    assert!(matches!(own(), Own::ReadBack));
+                }
+                assert!(matches!(own(), Own::CopyBack));
+            }
+            assert!(matches!(own(), Own::Kernel));
+        }
     }
 }
