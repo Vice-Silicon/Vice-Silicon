@@ -176,7 +176,7 @@ pub(crate) fn note_site(width: u64) {
 fn sites_report(per: f64) -> Option<String> {
     let taken = SITES.lock().unwrap_or_else(|e| e.into_inner()).take()?;
     let mut all: Vec<_> = taken.into_iter().collect();
-    all.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+    all.sort_by_key(|e| std::cmp::Reverse(e.1.1));
     let items: Vec<String> = all
         .iter()
         .take(12)

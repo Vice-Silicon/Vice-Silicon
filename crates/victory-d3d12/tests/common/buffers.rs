@@ -121,7 +121,9 @@ impl Kit {
         r.expect("a buffer")
     }
 
-    /// `r`'s bytes, through its CPU address.
+    /// `r`'s bytes, through its CPU address: the buffer's memory, not
+    /// `self`'s or `r`'s, which a test writes and reads as D3D12 lets it.
+    #[allow(clippy::mut_from_ref)]
     pub fn mapped(&self, r: &ID3D12Resource, len: u64) -> &mut [u8] {
         let mut p = std::ptr::null_mut();
         // SAFETY: our buffers are shared memory, mappable whole; the slice
