@@ -2,6 +2,14 @@
 
 Screenshots and videos that testers posted in the issues. The newest are at the top, and the older ones follow. They are kept here rather than in the README so the README loads quickly. Each one is the game window only, from the tester's own copy of the game.
 
+- Driving a pickup truck through town in the open world, 1 fps (986 ms a frame, 10,064 draws) on Animacustoms's 32 GB M1 Max, main, 30 November 2026 (#662).
+
+  <img src="https://github.com/user-attachments/assets/6aaefdbd-88fb-42c2-a9eb-2b19b298af6c" width="480" alt="Jason drives a pickup truck through town on an M1 Max under VIctory" loading="lazy">
+
+- A dockside house with a boat tip on screen, 1 fps (1,011 ms a frame, 10,639 draws) on Animacustoms's 32 GB M1 Max, main, 30 November 2026 (#662).
+
+  <img src="https://github.com/user-attachments/assets/33660478-f610-4357-94e2-4d58db587885" width="480" alt="A dockside house by the water on an M1 Max under VIctory" loading="lazy">
+
 - The cell with depth of field and glass drawn, Series S with `VICTORY_AMBIENT=estimate`, 2 fps (573 ms a frame), main `64ade10` on Animacustoms's 32 GB M1 Max, 28 and 29 November 2026 (#662).
 
   <img src="https://github.com/user-attachments/assets/e81f3e3f-6872-4001-b5ab-5e4ae641659f" width="480" alt="The prison cell with depth of field on an M1 Max under VIctory" loading="lazy">
