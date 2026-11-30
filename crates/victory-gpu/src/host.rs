@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::backend::{BufferState, HostCommands, HostGpu, HostMemory, TitleBuffer};
+use crate::backend::{
+    BufferState, HostCommands, HostGpu, HostMemory, HostPipelines, TitleBuffer,
+};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -7546,6 +7548,35 @@ impl HostMemory for Host {
     }
 }
 
+impl HostPipelines for Host {
+    type RootSignature = ID3D12RootSignature;
+    type PipelineState = ID3D12PipelineState;
+    type PipelineError = windows::core::Error;
+
+    fn create_root_signature(&self, blob: &[u8]) -> windows::core::Result<ID3D12RootSignature> {
+        // SAFETY: `blob` contains serialized root signature bytes or embedded container bytes.
+        unsafe { self.device.CreateRootSignature(0, blob) }
+    }
+
+    fn create_compute_pipeline(
+        &self,
+        root: &ID3D12RootSignature,
+        bytecode: &[u8],
+    ) -> windows::core::Result<ID3D12PipelineState> {
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            // SAFETY: a borrowed pointer the description never releases.
+            pRootSignature: unsafe { std::mem::transmute_copy(root) },
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytecode.as_ptr().cast(),
+                BytecodeLength: bytecode.len(),
+            },
+            ..Default::default()
+        };
+        // SAFETY: `desc` points to `root` and `bytecode` for the duration of the call.
+        unsafe { self.device.CreateComputePipelineState(&desc) }
+    }
+}
+
 fn d3d_buffer_state(state: BufferState) -> D3D12_RESOURCE_STATES {
     match state {
         BufferState::Common => D3D12_RESOURCE_STATE_COMMON,
@@ -10893,5 +10924,110 @@ mod tiled_tests {
         };
         let _mode = super::ModeGuard::new(false, false);
         copy_and_barrier_roundtrip(host);
+    }
+
+    #[test]
+    fn host_pipelines_create_root_and_compute_roundtrip() {
+        use crate::backend::{HostCommands, HostGpu, HostMemory, HostPipelines};
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::s;
+
+        let Some(host) = super::host() else {
+            return;
+        };
+        let _mode = super::ModeGuard::new(false, false);
+
+        const SRC: &[u8] = b"RWByteAddressBuffer out_buf : register(u0);
+[numthreads(1, 1, 1)]
+void main() { out_buf.Store(0, 0xCAFEBABEu); }";
+
+        let mut code: Option<ID3DBlob> = None;
+        // SAFETY: valid static HLSL source string.
+        unsafe {
+            D3DCompile(
+                SRC.as_ptr().cast(),
+                SRC.len(),
+                None,
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                None,
+            )
+        }
+        .expect("D3DCompile cs_5_1");
+        let code = code.unwrap();
+        // SAFETY: compiled blob owns its bytecode slice.
+        let cs_bytes = unsafe {
+            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
+        };
+
+        let param = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let rs_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: 1,
+                    pParameters: &param,
+                    NumStaticSamplers: 0,
+                    pStaticSamplers: std::ptr::null(),
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+                },
+            },
+        };
+        let mut rs_blob: Option<ID3DBlob> = None;
+        // SAFETY: valid versioned root signature description.
+        unsafe { D3D12SerializeVersionedRootSignature(&rs_desc, &mut rs_blob, None) }
+            .expect("serialize root signature");
+        let rs_blob = rs_blob.unwrap();
+        // SAFETY: serialized blob owns its bytes.
+        let rs_bytes = unsafe {
+            std::slice::from_raw_parts(
+                rs_blob.GetBufferPointer().cast::<u8>(),
+                rs_blob.GetBufferSize(),
+            )
+        };
+
+        let root = host
+            .create_root_signature(rs_bytes)
+            .expect("create_root_signature");
+        let pso = host
+            .create_compute_pipeline(&root, cs_bytes)
+            .expect("create_compute_pipeline");
+
+        let (out, out_ptr) = host.shared_buffer(64).expect("shared buffer");
+        // SAFETY: mapped 64-byte shared buffer owned by this test.
+        unsafe { out_ptr.cast::<u32>().write_volatile(0) };
+        // SAFETY: live shared buffer.
+        let gpu = unsafe { out.GetGPUVirtualAddress() };
+
+        let list = host.new_list().expect("new list");
+        // SAFETY: open list, live root signature, pipeline, and UAV buffer.
+        unsafe {
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetComputeRootUnorderedAccessView(0, gpu);
+            list.list.SetPipelineState(&pso);
+            list.list.Dispatch(1, 1, 1);
+        }
+        HostCommands::close(&list);
+        host.execute(&[&list]);
+
+        // SAFETY: `host.execute` waited for completion.
+        assert_eq!(unsafe { out_ptr.cast::<u32>().read_volatile() }, 0xCAFE_BABE);
     }
 }

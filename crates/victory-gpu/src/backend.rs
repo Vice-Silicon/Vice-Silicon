@@ -17,10 +17,12 @@
 //!   in-place title buffers and residency.
 //! - [`HostCommands`]: buffer copies, buffer state barriers, global
 //!   shader-write barriers, and closing a list for submission.
+//! - [`HostPipelines`]: host root signature and compute pipeline creation
+//!   (`docs/backend.md`, step 4).
 //!
 //! Not yet: draws, dispatches, bindings, texture copies and barriers
 //! (`HostList::list` is still a D3D12 command list), descriptor heaps and
-//! views, root signatures and pipelines, textures, and presentation.
+//! views, graphics pipelines and archives, textures, and presentation.
 //! `docs/backend.md` lists the order they are meant to follow in.
 
 /// The host GPU: what it can run, its command lists, and its submissions.
@@ -301,6 +303,32 @@ pub(crate) trait HostCommands {
     fn close(&self);
 }
 
+/// Root signature and compiled pipeline creation (`docs/backend.md`, step 4).
+#[allow(dead_code)]
+pub(crate) trait HostPipelines: Send + Sync {
+    /// A host root signature (`ID3D12RootSignature` under D3D12).
+    type RootSignature;
+    /// A compiled pipeline state object (`ID3D12PipelineState` under D3D12).
+    type PipelineState;
+    /// Why root signature or pipeline creation failed.
+    type PipelineError;
+
+    /// Creates a root signature from serialized root signature bytes (or an
+    /// embedded DXBC/DXIL container).
+    fn create_root_signature(
+        &self,
+        blob: &[u8],
+    ) -> Result<Self::RootSignature, Self::PipelineError>;
+
+    /// Compiles/creates a compute pipeline state from `root` and DXIL/DXBC
+    /// shader `bytecode`.
+    fn create_compute_pipeline(
+        &self,
+        root: &Self::RootSignature,
+        bytecode: &[u8],
+    ) -> Result<Self::PipelineState, Self::PipelineError>;
+}
+
 #[cfg(test)]
 mod command_tests {
     use super::{BufferState, HostCommands};
@@ -419,6 +447,65 @@ mod command_tests {
                     with_uav: true,
                 },
                 Op::Close,
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod pipeline_tests {
+    use super::HostPipelines;
+    use std::sync::Mutex;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Op {
+        CreateRootSignature(Vec<u8>),
+        CreateComputePipeline { root: usize, bytecode: Vec<u8> },
+    }
+
+    #[derive(Default)]
+    struct MockHost {
+        ops: Mutex<Vec<Op>>,
+    }
+
+    impl HostPipelines for MockHost {
+        type RootSignature = usize;
+        type PipelineState = usize;
+        type PipelineError = ();
+
+        fn create_root_signature(&self, blob: &[u8]) -> Result<usize, ()> {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(Op::CreateRootSignature(blob.to_vec()));
+            Ok(blob.len())
+        }
+
+        fn create_compute_pipeline(&self, root: &usize, bytecode: &[u8]) -> Result<usize, ()> {
+            self.ops.lock().unwrap().push(Op::CreateComputePipeline {
+                root: *root,
+                bytecode: bytecode.to_vec(),
+            });
+            Ok(*root + bytecode.len())
+        }
+    }
+
+    #[test]
+    fn host_pipelines_records_root_and_compute_creation() {
+        let host = MockHost::default();
+        let root = host.create_root_signature(&[1, 2, 3, 4]).unwrap();
+        let pso = host.create_compute_pipeline(&root, &[9, 8, 7]).unwrap();
+
+        assert_eq!(root, 4);
+        assert_eq!(pso, 7);
+        assert_eq!(
+            &*host.ops.lock().unwrap(),
+            &[
+                Op::CreateRootSignature(vec![1, 2, 3, 4]),
+                Op::CreateComputePipeline {
+                    root: 4,
+                    bytecode: vec![9, 8, 7],
+                },
             ]
         );
     }

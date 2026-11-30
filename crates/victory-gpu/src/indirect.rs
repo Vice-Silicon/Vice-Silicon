@@ -1078,20 +1078,15 @@ fn make_fxc() -> windows::core::Result<Clamp> {
 }
 
 fn from_bytes(bytes: &[u8]) -> windows::core::Result<Clamp> {
-    let device = &host().ok_or_else(windows::core::Error::empty)?.device;
-    // SAFETY: D3D12 validates the bytecode and its embedded root signature.
-    unsafe {
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
-            CS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: bytes.as_ptr().cast(),
-                BytecodeLength: bytes.len(),
-            },
-            ..Default::default()
-        })?;
-        Ok(Clamp { root, pso, words: false })
-    }
+    use crate::backend::HostPipelines;
+    let host = host().ok_or_else(windows::core::Error::empty)?;
+    let root = host.create_root_signature(bytes)?;
+    let pso = host.create_compute_pipeline(&root, bytes)?;
+    Ok(Clamp {
+        root,
+        pso,
+        words: false,
+    })
 }
 
 /// Records, in `list`, the clamp of `records` records of `kind` (PC

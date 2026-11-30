@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, PCSTR};
 
 use super::{Shader, Translated};
-use crate::backend::HostGpu;
+use crate::backend::{HostGpu, HostPipelines};
 use crate::host::host;
 
 /// A stream's graphics state, owned (the title's stream lives only for the
@@ -766,7 +766,7 @@ impl HostPipeline {
                 }
                 (first, first + 1)
             });
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        let (root, root_blob) = match root_signature(host, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
                 record_refusal("root signature refused", Some(e.code().0));
@@ -784,19 +784,20 @@ impl HostPipeline {
             )
         };
         if compute.is_some() {
+            let cs = code(0);
+            let cs_bytes = code_bytes(&cs);
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-                CS: code(0),
+                CS: cs,
                 ..Default::default()
             };
-            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = super::library::name("compute", &root_blob, &[&cs_bytes], "");
             let made = super::library::pipeline(
                 &name,
                 // SAFETY: the description points at live data.
                 |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
-                // SAFETY: as above.
-                || unsafe { host.device.CreateComputePipelineState(&desc) },
+                || host.create_compute_pipeline(&root, &cs_bytes),
             );
             let pso = match made {
                 Ok(pso) => pso,
@@ -1097,7 +1098,7 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
 }
 
 fn root_signature(
-    device: &ID3D12Device,
+    host: &crate::host::Host,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
@@ -1139,7 +1140,7 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        Ok((host.create_root_signature(bytes)?, bytes.to_vec()))
     }
 }
 

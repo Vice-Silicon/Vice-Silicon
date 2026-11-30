@@ -13,6 +13,7 @@ The step 0 probe for that work, which needs no game files, is in issue #221.
 | `HostGpu` | What the host can run (mesh shaders, waves of 32, 64-bit heap atomics), new command lists, holding submissions off, and running a submission | Done |
 | `HostMemory` | Host buffers by how the CPU and the GPU share them (GPU-only, upload, readback, shared), plus in-place title buffers (`title_buffer`) and residency (`Residency`, `make_title_memory_resident`) | Done |
 | `HostCommands` | Buffer copies, buffer state barriers, global shader-write barriers, and closing a list for submission | Partial (copies and barriers; draws, dispatches and bindings next) |
+| `HostPipelines` | Root signature creation and compute pipeline compilation (`create_root_signature`, `create_compute_pipeline`) | Partial (root signatures and compute pipelines; graphics pipelines and Metal archive cache next) |
 
 ## What comes next, in order
 
