@@ -356,7 +356,10 @@ impl SwapChain {
             ..Default::default()
         };
         (0..desc.BufferCount)
-            .map(|_| resource::committed(gpu, &resource, self.device.clone()).map(Into::into))
+            .map(|_| {
+                resource::committed(gpu, &resource, D3D12_HEAP_FLAG_NONE, self.device.clone())
+                    .map(Into::into)
+            })
             .collect()
     }
 

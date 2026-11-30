@@ -455,6 +455,7 @@ pub mod patches;
 mod pipeline;
 mod private;
 mod prof;
+mod recycle;
 mod repeat;
 mod residency;
 mod resource;
@@ -588,4 +589,22 @@ pub(crate) fn adapter_luid() -> LUID {
                 .unwrap_or_default()
         }
     })
+}
+
+/// Committed buffers taken again from the pool so far
+/// (`VICTORY_D3D12_BUFFER_POOL`). For tests.
+pub fn buffers_taken_again() -> u64 {
+    recycle::TAKEN_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Committed buffers made and taken again so far, in words. For benches.
+pub fn buffer_counts() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    format!(
+        "{} committed buffers made, {} taken again, {:.0} MB zeroed beside in {:.1} ms",
+        recycle::MADE_TOTAL.load(Relaxed),
+        recycle::TAKEN_TOTAL.load(Relaxed),
+        recycle::ZEROED_BYTES_TOTAL.load(Relaxed) as f64 / (1 << 20) as f64,
+        recycle::ZEROED_NS_TOTAL.load(Relaxed) as f64 / 1e6
+    )
 }

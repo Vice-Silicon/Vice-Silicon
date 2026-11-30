@@ -7,6 +7,7 @@ use super::*;
 pub(crate) fn committed(
     gpu: &'static Gpu,
     desc: &D3D12_RESOURCE_DESC,
+    flags: D3D12_HEAP_FLAGS,
     device: ID3D12Device2,
 ) -> windows_core::Result<Resource> {
     if desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -28,12 +29,27 @@ pub(crate) fn committed(
             base: 0,
         });
     }
-    let (buffer, va, cpu) = gpu
-        .wm
-        .new_buffer(gpu.device, desc.Width.max(1), victory_metal::STORAGE_SHARED)
-        .ok_or(windows_core::Error::from(E_OUTOFMEMORY))?;
-    // SAFETY: fresh memory of at least this size; D3D12 buffers start zeroed.
-    unsafe { std::ptr::write_bytes(cpu, 0, desc.Width as usize) };
+    recycle::note_site(desc.Width);
+    // D3D12 buffers start zeroed, unless asked not to be.
+    let zeroed = (flags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED).0 == 0;
+    let (buffer, va, cpu) = match recycle::take(desc.Width, zeroed) {
+        // One released before, zeroed (`recycle`), still resident.
+        Some(k) => (k.buffer, k.va, k.cpu),
+        None => {
+            let (buffer, va, cpu) = gpu
+                .wm
+                .new_buffer(gpu.device, desc.Width.max(1), victory_metal::STORAGE_SHARED)
+                .ok_or(windows_core::Error::from(E_OUTOFMEMORY))?;
+            // Metal's new buffers are zero-filled (`recycle`).
+            if recycle::cpu_zero() {
+                // SAFETY: fresh memory of at least this size.
+                unsafe { std::ptr::write_bytes(cpu, 0, desc.Width as usize) };
+            }
+            recycle::made(buffer, desc.Width);
+            residency::add(buffer);
+            (buffer, va, cpu)
+        }
+    };
     BUFFERS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -42,7 +58,6 @@ pub(crate) fn committed(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(va, cpu as usize);
-    residency::add(buffer);
     Ok(Resource {
         device,
         desc: *desc,
@@ -177,8 +192,11 @@ impl Drop for Resource {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&self.gpu);
         }
+        // A committed resource's buffer goes to the pool, where it is kept.
+        let kept =
+            self.buffer != 0 && recycle::give(self.buffer, self.gpu, self.cpu, self.desc.Width);
         if let Some(g) = gpu() {
-            for h in [self.buffer, self.texture] {
+            for h in [if kept { 0 } else { self.buffer }, self.texture] {
                 if h != 0 {
                     residency::remove(g, h);
                     // SAFETY: our object, released once, out of the set.

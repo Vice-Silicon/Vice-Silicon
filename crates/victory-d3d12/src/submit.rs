@@ -1197,6 +1197,7 @@ fn finish(gpu: &Gpu, done: Done, report: bool) -> Option<(CommandBufferStatus, S
         .then(|| unsafe {
             let pool = (wm.NSAutoreleasePool_alloc_init)();
             (wm.MTLCommandBuffer_waitUntilCompleted)(done.cmdbuf);
+            DONE_SEQ.fetch_max(done.meta.seq, Ordering::Release);
             let status = (wm.MTLCommandBuffer_status)(done.cmdbuf);
             let start = (wm.MTLCommandBuffer_property)(done.cmdbuf, property::GPU_START_TIME);
             let end = (wm.MTLCommandBuffer_property)(done.cmdbuf, property::GPU_END_TIME);
@@ -1621,6 +1622,8 @@ pub(crate) fn report() {
     .flatten()
     .collect();
     // Heaps written in GPU order (`patches`, `VICTORY_HEAP_PATCHES=1`).
+    // Committed buffers made and taken again (`recycle`).
+    let buffers = crate::recycle::report(per);
     let patched = if g(S::HeapPatches) > 0 {
         format!(
             "; heap slots written at submissions' heads {:.0} ({:.2} ms gathering them)",
@@ -1637,7 +1640,7 @@ pub(crate) fn report() {
          ms: in ExecuteCommandLists {:.1}, GPU busy {:.1} (command buffers end to end {:.1}); CPU waits \
          for the GPU: {}; pipelines made at a draw {:.1} ({:.1} ms), made {:.1} ({:.1} ms: conversions {:.1}, \
          Metal functions {:.1}, Metal pipeline states {:.1}), shaders converted \
-         {:.1} and read from the cache {:.1}; {} failed{patched}",
+         {:.1} and read from the cache {:.1}; {} failed{patched}{buffers}",
         n(S::Submissions),
         n(S::Lists),
         n(S::CommandBuffers),
@@ -1725,6 +1728,20 @@ pub(crate) fn report() {
 static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
 /// Command buffers committed so far, which number them.
 static COMMAND_BUFFERS: AtomicU64 = AtomicU64::new(0);
+/// The number of the last command buffer the GPU finished (they finish in
+/// the order they were committed, on our one queue).
+static DONE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The number of the last command buffer committed.
+pub(crate) fn committed_seq() -> u64 {
+    COMMAND_BUFFERS.load(Ordering::Acquire)
+}
+
+/// The number of the last command buffer the GPU finished: every one
+/// committed up to it is done.
+pub(crate) fn done_seq() -> u64 {
+    DONE_SEQ.load(Ordering::Acquire)
+}
 /// Command buffers the submission being encoded committed so far.
 static ENCODING_COMMITTED: AtomicU64 = AtomicU64::new(0);
 
