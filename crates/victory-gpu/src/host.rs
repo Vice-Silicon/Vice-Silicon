@@ -3152,8 +3152,9 @@ impl Host {
             removed_in,
             done,
         );
-        // A listed frame: what this submission's lists drew, as it is now
-        // (the dumps submit lists of their own).
+        // A listed frame: what this submission's lists drew. The dump is held
+        // until this call has returned (`crate::capture::dump_pending`): it
+        // submits lists of its own, which cannot run inside a submission.
         #[cfg(feature = "diagnostics")]
         if prep.traced {
             let sub = *submitted;

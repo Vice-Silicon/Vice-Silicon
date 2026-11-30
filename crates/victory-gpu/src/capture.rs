@@ -363,11 +363,34 @@ pub(crate) fn dump_targets(frame: u64) {
 /// After submission `sub` of a listed frame has run: the textures its lists
 /// rendered to or wrote, as `frame-<n>-s<sub>-<i>-...` (what each holds
 /// then, to follow a frame pass by pass).
+///
+/// Only records the request ([`crate::capture_after`]): this runs inside
+/// `Host::execute`, with the thread marked as holding the submission lock
+/// and, when a title submission ran it, with the queue's lock held, and a
+/// dump submits lists of its own ([`dump_one`]) — a submission inside the
+/// one it follows froze the frame it named (#585). [`dump_pending`] dumps
+/// them once the submission has landed and the queue's pump has let go.
 pub(crate) fn dump_submission(sub: u64, targets: &[(usize, String)]) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let Some(host) = crate::host::host() else { return };
     let frame = crate::queue::presented() + 1;
     peek(&format!("frame-{frame}-s{sub:04}"));
+    if !targets.is_empty() {
+        crate::capture_after::add(frame, sub, targets);
+    }
+}
+
+/// Dumps what [`dump_submission`] recorded, oldest first: the queue calls
+/// this once its pump has released its lock, and the present for what no
+/// submission's pump ran.
+pub(crate) fn dump_pending() {
+    for (frame, sub, targets) in crate::capture_after::take() {
+        dump_submission_now(frame, sub, &targets);
+    }
+}
+
+/// [`dump_submission`]'s dumps, once the submission they follow has landed.
+fn dump_submission_now(frame: u64, sub: u64, targets: &[(usize, String)]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(host) = crate::host::host() else { return };
     for (i, (resource, by)) in targets.iter().enumerate() {
         let Some(copy) = crate::resource::host_copy(*resource as crate::object::This) else {
             continue;

@@ -160,7 +160,12 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             add_run(Why::Submission, entered);
             pump_unlocked(Why::Submission);
         } else {
-            pump(&mut held, Why::Submission);
+            // The submission has landed and the queues' lock is free: a
+            // listed frame's per-submission dumps run now, not inside the
+            // submission they follow (#585). Behind the submit worker or
+            // Flight-1 the pump runs elsewhere: `present` dumps what it
+            // recorded.
+            pump_then_dump(held, Why::Submission);
         }
         return;
     }
@@ -934,6 +939,17 @@ fn pump(held: &mut Holding, why: Why) {
     add_run(why, entered);
 }
 
+/// [`pump`], and then the per-submission dumps of a listed frame that the work
+/// it ran recorded, once its lock is free: a dump submits lists of its own, so
+/// it cannot run while the work it follows is held (#585).
+#[cfg(windows)]
+fn pump_then_dump(mut held: std::sync::MutexGuard<'static, Holding>, why: Why) {
+    pump(&mut held, why);
+    drop(held);
+    #[cfg(feature = "diagnostics")]
+    crate::capture::dump_pending();
+}
+
 #[cfg(windows)]
 fn pump_work(held: &mut Holding, why: Why) {
     if held.is_empty() {
@@ -1167,7 +1183,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
                 drop(held);
                 pump_unlocked(Why::Signal);
             } else {
-                pump(&mut held, Why::Signal);
+                pump_then_dump(held, Why::Signal);
             }
         } else if crate::host::flight1_enabled()
             && crate::host::host().is_some_and(|h| h.attach_signal(fence, value, false))
@@ -1184,7 +1200,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
                 drop(held);
                 pump_unlocked(Why::Signal);
             } else {
-                pump(&mut held, Why::Signal);
+                pump_then_dump(held, Why::Signal);
             }
         }
     }
@@ -1215,7 +1231,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             drop(held);
             pump_unlocked(Why::Wait);
         } else {
-            pump(&mut held, Why::Wait);
+            pump_then_dump(held, Why::Wait);
         }
     }
     #[cfg(not(windows))]
@@ -1676,6 +1692,10 @@ fn show(planes: u32, found: &[Vec<This>], drained: bool) {
     #[cfg(all(windows, feature = "diagnostics"))]
     {
         crate::capture::presented(frame);
+        // A listed frame's submission whose work a Signal, a Wait, the submit
+        // worker or this present ran holds its dumps back; they go before the
+        // frame's own.
+        crate::capture::dump_pending();
         if crate::capture::listed(frame) || crate::capture::has_targets() {
             crate::capture::dump_targets(frame);
         }

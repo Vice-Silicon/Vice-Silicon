@@ -254,6 +254,10 @@ A standalone D3D12 program did not reproduce it: 16 threads writing and reading 
 
 Buffers are another matter, still open. `root_views_reach_their_copy_and_read_zeros_past_it` and the two `heap_views_` tests still fail in a few runs in a hundred, with or without the change. In a failed `root_views` run the source's host copy held the title's values while the output stayed zero, when run again at once, 100 ms later and with its view written again, so it does not come back by itself as the textures do.
 
+## Per-submission dumps run after the queue's pump
+
+`VICTORY_DUMP_TARGETS` with `VICTORY_CAPTURE_WORLD` froze the game on the frame it named, before a single file was written, and every thread of the process waited (#585). The per-submission dumps are wanted inside `Host::execute`, which the queue's pump runs while it holds the lock of the work its queues hold and with the thread marked as holding the submission lock. A dump submits host lists of its own, so it was a submission inside the one it followed, with the queue's lock held. Now `capture::dump_submission` only records what to dump there, and the queue runs the dumps (`capture::dump_pending`) once its pump has released its lock — for a submission's own `ExecuteCommandLists`, a `Signal` or a `Wait` — or at the present, for what the submit worker ran (`VICTORY_ASYNC_SUBMIT=1`, `VICTORY_FLIGHT1=1`). The files and their names are the same, written a moment later: after the submission they follow, and before the frame's end-of-frame dumps.
+
 ## Masked stores into protected pages hang Rosetta
 
 On macOS 27.3 (M3 Max) the game stops at start-up with `rosetta error: unexpectedly need to EmulateForward on a synchronous exception` and the process hangs (issue #1). The faulting instruction is `vpmaskmovd [rax], ymm6, ymm4`, an AVX2 masked store in a loop that steps 32 bytes at a time.

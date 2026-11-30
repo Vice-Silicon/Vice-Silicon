@@ -36,6 +36,9 @@ mod batch;
 mod bindless;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
+// Plain std, so its tests run everywhere.
+#[cfg(any(all(windows, feature = "diagnostics"), test))]
+mod capture_after;
 #[cfg(any(windows, test))]
 mod caption;
 // Plain std, so its tests run everywhere.
