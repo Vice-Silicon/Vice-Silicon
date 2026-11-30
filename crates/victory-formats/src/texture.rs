@@ -675,7 +675,32 @@ impl Layout {
             slice,
             row_pitch,
             depth_pitch,
-            Some(rows),
+            Some((rows, false)),
+        )
+    }
+
+    /// Detiles a band of a two-dimensional subresource into consecutive
+    /// output rows starting at row zero, keeping the supplied row pitch.
+    pub fn detile_packed_rows(
+        &self,
+        tiled: &[u8],
+        mip: u32,
+        slice: u32,
+        linear: &mut [u8],
+        row_pitch: usize,
+        rows: std::ops::Range<u32>,
+    ) -> Result<(), Error> {
+        let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
+        if self.desc.dimension != Dimension::Tex2d || rows.is_empty() || rows.end > m.height {
+            return Err(Error::Invalid);
+        }
+        self.walk(
+            Buffers::Detile { tiled, linear },
+            mip,
+            slice,
+            row_pitch,
+            0,
+            Some((rows, true)),
         )
     }
 
@@ -843,7 +868,7 @@ impl Layout {
         )
     }
 
-    /// Validates the full subresource before writing any bytes.
+    /// Validates the source and destination footprint before writing any bytes.
     fn walk(
         &self,
         mut copy: Buffers<'_>,
@@ -851,7 +876,7 @@ impl Layout {
         slice: u32,
         row_pitch: usize,
         depth_pitch: usize,
-        rows: Option<std::ops::Range<u32>>,
+        rows: Option<(std::ops::Range<u32>, bool)>,
     ) -> Result<(), Error> {
         let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
         let depth = m.depth;
@@ -871,7 +896,15 @@ impl Layout {
         }
         let n = self.desc.element_bytes as usize;
         let bytes = m.width as usize * n;
-        let slice_bytes = (m.height as usize - 1)
+        let (row_range, packed) = rows.map_or((0..m.height, false), |(r, packed)| {
+            (r.start.min(m.height)..r.end.min(m.height), packed)
+        });
+        let (first_row, output_rows) = if packed {
+            (row_range.start, row_range.len())
+        } else {
+            (0, m.height as usize)
+        };
+        let slice_bytes = (output_rows - 1)
             .checked_mul(row_pitch)
             .and_then(|offset| offset.checked_add(bytes))
             .ok_or(Error::TooSmall)?;
@@ -893,10 +926,6 @@ impl Layout {
         if tiled_len < tiled_need as usize || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
         }
-        let row_range = match rows {
-            Some(r) => r.start.min(m.height)..r.end.min(m.height),
-            None => 0..m.height,
-        };
         if row_range.is_empty() {
             return Ok(());
         }
@@ -905,9 +934,10 @@ impl Layout {
                 let base = (u64::from(first + z) * self.slice_size + m.offset) as usize;
                 if row_pitch == bytes && m.pitch as usize * n == bytes {
                     let y = row_range.start as usize;
+                    let out = (row_range.start - first_row) as usize;
                     copy.span(
                         base + y * bytes,
-                        z as usize * depth_pitch + y * bytes,
+                        z as usize * depth_pitch + out * bytes,
                         row_range.len() * bytes,
                     );
                     continue;
@@ -915,7 +945,7 @@ impl Layout {
                 for y in row_range.start as usize..row_range.end as usize {
                     copy.span(
                         base + y * m.pitch as usize * n,
-                        z as usize * depth_pitch + y * row_pitch,
+                        z as usize * depth_pitch + (y - first_row as usize) * row_pitch,
                         bytes,
                     );
                 }
@@ -931,11 +961,12 @@ impl Layout {
             .enumerate()
             .take_while(|&(x, &offset)| offset as usize == x * n)
             .count();
+        let output = (row_range, first_row);
         match run * n {
-            4 => self.walk_runs::<4>(m, first, row_pitch, depth_pitch, row_range, &mut copy),
-            8 => self.walk_runs::<8>(m, first, row_pitch, depth_pitch, row_range, &mut copy),
-            16 => self.walk_runs::<16>(m, first, row_pitch, depth_pitch, row_range, &mut copy),
-            32 => self.walk_runs::<32>(m, first, row_pitch, depth_pitch, row_range, &mut copy),
+            4 => self.walk_runs::<4>(m, first, row_pitch, depth_pitch, output, &mut copy),
+            8 => self.walk_runs::<8>(m, first, row_pitch, depth_pitch, output, &mut copy),
+            16 => self.walk_runs::<16>(m, first, row_pitch, depth_pitch, output, &mut copy),
+            32 => self.walk_runs::<32>(m, first, row_pitch, depth_pitch, output, &mut copy),
             _ => unreachable!("GFX10 contiguous run width"),
         }
         Ok(())
@@ -947,7 +978,7 @@ impl Layout {
         first: u32,
         row_pitch: usize,
         depth_pitch: usize,
-        row_range: std::ops::Range<u32>,
+        (row_range, first_row): (std::ops::Range<u32>, u32),
         copy: &mut Buffers<'_>,
     ) {
         let n = self.desc.element_bytes as usize;
@@ -976,7 +1007,8 @@ impl Layout {
                 // Depth slices in this slab share the same physical blocks.
                 for inner in 0..bd.min(m.depth - slab) {
                     let t = row as usize + self.pattern[2][inner as usize] as usize;
-                    let l = (slab + inner) as usize * depth_pitch + y as usize * row_pitch;
+                    let l = (slab + inner) as usize * depth_pitch
+                        + (y - first_row) as usize * row_pitch;
                     copy.runs::<N>(&columns, t, l, row_pitch, second);
                     if let Some(col) = last {
                         copy.span(t + col, l + end, bytes - end);
@@ -1729,6 +1761,13 @@ mod tests {
                                             assert!(odd_out[r].iter().all(|&x| x == 0xcc));
                                         }
                                     }
+                                }
+                                if d.dimension == Dimension::Tex2d {
+                                    let mut packed = vec![0; row * odd.len()];
+                                    l.detile_packed_rows(&b, mip, slice, &mut packed, row, odd.clone())
+                                        .unwrap();
+                                    let expected = odd.start as usize * row..odd.end as usize * row;
+                                    assert_eq!(packed, lb[expected], "packed {d:?}");
                                 }
                                 odd_start += 1;
                             }
