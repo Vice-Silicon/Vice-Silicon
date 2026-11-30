@@ -1337,6 +1337,28 @@ fn held_at(script: &[Scripted], now: Duration) -> Vec<u8> {
         .collect()
 }
 
+/// The whole file, read with plain reads and nothing else. `std::fs::read`
+/// and `File::read_to_end` first ask for the file's size, and Wine answers
+/// `GetFileInformationByHandle` with a volume query that waits on the mount
+/// manager (`IOCTL_MOUNTMGR_QUERY_UNIX_DRIVE`). On macOS that query was seen
+/// to hang for good mid-run, and with it the input poll, which reads this
+/// file: no key from the file or the host was taken again.
+#[cfg(any(test, windows))]
+fn read_plain(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => return Ok(bytes),
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// The complete `\n`-terminated lines in `bytes`, and how many bytes they
 /// span. A trailing line without `\n` is left alone: its writer may still
 /// be writing it, so it is consumed only once the `\n` arrives.
@@ -1391,7 +1413,7 @@ impl FileKeys {
             return;
         }
         self.looked = now;
-        let Ok(bytes) = std::fs::read(path) else {
+        let Ok(bytes) = read_plain(path) else {
             return;
         };
         let offset = self.offset as usize;
@@ -1660,6 +1682,17 @@ mod script_tests {
         assert_eq!(keys.take_held(s(1.7)), Some(0x28));
         assert_eq!(keys.take_held(s(2.0)), None);
         assert_eq!(keys.take_held(s(2.2)), Some(0x1B)); // Esc
+    }
+
+    #[test]
+    fn keys_file_reads_past_one_chunk() {
+        // `read_plain` reads in 4 KiB chunks: a longer file is read whole.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.txt");
+        let bytes: Vec<u8> = (0..10_000u32).map(|i| b'a' + (i % 26) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(read_plain(&path).unwrap(), bytes);
+        assert!(read_plain(&dir.path().join("missing.txt")).is_err());
     }
 
     #[test]
