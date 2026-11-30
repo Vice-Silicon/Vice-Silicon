@@ -951,6 +951,15 @@ struct Resource {
     /// ([`Resource::host`]); buffers do not yet.
     #[cfg(windows)]
     host: std::sync::Mutex<HostTextureState>,
+    /// Changed (to a value never used before, [`HOST_GENS`]) under `host`'s
+    /// lock whenever the host texture is made or given up: a list's copy of
+    /// [`Resource::host`]'s answer stands while it is the same
+    /// (`crate::host::HostList::host_copy`).
+    #[cfg(windows)]
+    host_gen: std::sync::atomic::AtomicU64,
+    /// Whether it is in [`TEXTURES_AT`] (set under that lock).
+    #[cfg(windows)]
+    listed: std::sync::atomic::AtomicBool,
     /// The creation's initial state and clear value, for the host texture.
     #[cfg(windows)]
     made_with: (u32, Option<[u32; 5]>),
@@ -1374,6 +1383,27 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
         return None;
     }
     resource(this).host()
+}
+
+/// Host texture generations: each change of a resource's host texture
+/// takes the next, so no two resources (one freed, another made at its
+/// address) share a value but the initial 0, under which no host texture
+/// was ever handed out.
+#[cfg(windows)]
+static HOST_GENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The generation of `this`'s host texture: the same while [`host_copy`]
+/// gives the same answer (read before asking it, it may be older than the
+/// answer, never newer).
+/// No resource (a null view's): 0, as for one never given a host texture.
+#[cfg(windows)]
+pub(crate) fn host_gen(this: This) -> u64 {
+    if this.is_null() {
+        return 0;
+    }
+    resource(this)
+        .host_gen
+        .load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// `(width, height, format)` of a single-sample 2D title texture, for
@@ -1950,6 +1980,7 @@ impl Resource {
         match made {
             Ok(texture) => {
                 *host = HostTextureState::Ready(texture.clone());
+                self.host_changed();
                 Some(texture)
             }
             Err(HostTextureFailure::OutOfMemory) if owns_attempt => {
@@ -1962,6 +1993,14 @@ impl Resource {
             }
             Err(_) => None,
         }
+    }
+
+    /// Its host texture was made or given up: called under `host`'s lock.
+    #[cfg(windows)]
+    fn host_changed(&self) {
+        use std::sync::atomic::Ordering;
+        self.host_gen
+            .store(HOST_GENS.fetch_add(1, Ordering::Relaxed), Ordering::Release);
     }
 
     fn data(&self) -> *mut u8 {
@@ -2624,6 +2663,7 @@ fn give_up(gone: &[Owned], frame: u64) -> (u64, u64) {
             let mut h = resource(r as This).host.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(&*h, HostTextureState::Ready(x) if std::sync::Arc::ptr_eq(x, t)) {
                 *h = HostTextureState::Unmade;
+                resource(r as This).host_changed();
             }
         }
         if let Some(k) = t.key {
@@ -2672,6 +2712,10 @@ fn hand_out_resource(
         backing,
         #[cfg(windows)]
         host: std::sync::Mutex::new(HostTextureState::Unmade),
+        #[cfg(windows)]
+        host_gen: std::sync::atomic::AtomicU64::new(0),
+        #[cfg(windows)]
+        listed: std::sync::atomic::AtomicBool::new(false),
         // The clear value names the format too: format, then color or
         // depth and stencil (5 words), kept for when the texture is made.
         #[cfg(windows)]
@@ -2699,8 +2743,13 @@ fn hand_out_resource(
                     copy.bump_transition_gen();
                 }
             }
+            WRITTEN_AT[written_bucket(data_at as u64)]
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         siblings.push(at);
+        resource
+            .listed
+            .store(true, std::sync::atomic::Ordering::Release);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -2731,6 +2780,21 @@ pub(crate) fn hold(this: This) -> Option<Held> {
 #[cfg(windows)]
 static TEXTURES_AT: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// How many title textures the GPU writes (render target, depth or
+/// unordered access) [`TEXTURES_AT`] holds at the addresses of each bucket,
+/// changed under its lock: [`alias_source`] asks the lock only where one
+/// may be, as every texture read of every draw comes there.
+#[cfg(windows)]
+const WRITTEN_BUCKETS: usize = 1 << 16;
+#[cfg(windows)]
+static WRITTEN_AT: [std::sync::atomic::AtomicU32; WRITTEN_BUCKETS] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; WRITTEN_BUCKETS];
+
+#[cfg(windows)]
+fn written_bucket(address: u64) -> usize {
+    (address.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48) as usize
+}
 
 /// A live reference to a title resource, taken under the lookup table's lock
 /// so the title cannot free it while the caller uses it.
@@ -2772,6 +2836,19 @@ pub(crate) fn alias_source(placed: This) -> Option<Held> {
         return None;
     }
     let b = resource(placed);
+    // No texture the GPU writes at its memory but (maybe) itself: no
+    // sibling, as the lookup below would find, without its lock.
+    let written =
+        WRITTEN_AT[written_bucket(b.data() as u64)].load(std::sync::atomic::Ordering::Acquire);
+    if !crate::list_copies::on() {
+        // Without `VICTORY_LIST_FAST`: the lookup below every time.
+    } else if written == 0
+        || (written == 1
+            && b.desc.flags & WRITTEN != 0
+            && b.listed.load(std::sync::atomic::Ordering::Acquire))
+    {
+        return None;
+    }
     let map = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
     let bytes = |d: &ResourceDesc| {
         let (size, block) = element(d.format)?;
@@ -2836,7 +2913,12 @@ impl Drop for Resource {
             let mut map = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
             let at = self.data() as u64;
             if let Some(list) = map.get_mut(&at) {
+                let before = list.len();
                 list.retain(|&r| r != address);
+                if list.len() < before && self.desc.flags & 0x7 != 0 {
+                    WRITTEN_AT[written_bucket(at)]
+                        .fetch_sub(1, std::sync::atomic::Ordering::Release);
+                }
                 if list.is_empty() {
                     map.remove(&at);
                 }

@@ -3427,7 +3427,7 @@ fn readable_entry(list: &HostList, u: &UsedResource, view: &View, marked: bool, 
             let copied = crate::resource::alias_source(*resource as This)
                 .is_some_and(|a| crate::texture::alias_copy(list, a.get(), *resource as This));
             if !copied
-                && let Some(t) = crate::resource::host_copy(*resource as This)
+                && let Some(t) = list.host_copy(*resource as This)
                 && t.title_written()
             {
                 crate::texture::upload(list, *resource as This, &t.texture);

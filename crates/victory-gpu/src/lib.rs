@@ -83,6 +83,8 @@ pub mod list;
 #[cfg(all(windows, test))]
 mod list_bench;
 #[cfg(windows)]
+mod list_copies;
+#[cfg(windows)]
 mod mac_pressure;
 #[cfg(windows)]
 mod memory;
