@@ -1594,30 +1594,30 @@ impl State {
     fn bind_heaps(&mut self, list: &HostList, memory_heap: bool) {
         let want = Self::wanted(self.heaps, memory_heap);
         if self.host_heaps != want {
-            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = self
+            let mut heaps: Vec<ID3D12DescriptorHeap> = self
                 .heaps
                 .iter()
                 .filter(|&&h| h != 0 && h != SAMPLERS_OURS)
                 .filter_map(|&h| crate::descriptor::heap(h as This).host())
-                .map(|h| Some(h.heap.clone()))
+                .map(|h| h.heap.clone())
                 .collect();
             if memory_heap && let Some(h) = crate::memory::heap() {
-                heaps.insert(0, Some(h.heap.clone()));
+                heaps.insert(0, h.heap.clone());
             }
             if want[1] == SAMPLERS_OURS {
                 match crate::descriptor::fallback_samplers() {
                     Some(h) => {
                         tracing::debug!("the title binds no sampler heap: binding ours");
-                        heaps.push(Some(h.heap.clone()));
+                        heaps.push(h.heap.clone());
                     }
                     None => {
                         once!("no sampler heap of ours to bind");
                     }
                 }
             }
-            heaps.iter().flatten().for_each(|h| list.keep(h));
-            // SAFETY: an open list and shader-visible heaps.
-            unsafe { list.list.SetDescriptorHeaps(&heaps) };
+            heaps.iter().for_each(|h| list.keep(h));
+            let heap_refs: Vec<_> = heaps.iter().collect();
+            crate::backend::HostExecution::set_descriptor_heaps(list, &heap_refs);
             self.host_heaps = want;
             self.host_roots = [0; 2];
         }
@@ -3282,18 +3282,14 @@ impl State {
         {
             crate::census::indirect(&p.name, max);
         }
-        // SAFETY: an open list with everything set; the buffers are host
-        // copies the list keeps alive (refresh), the signature is cached.
-        unsafe {
-            list.list.ExecuteIndirect(
-                &signature,
-                max,
-                &clamped,
-                dst_offset,
-                counter.as_ref().map(|(s, _)| &s.buffer),
-                counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-            )
-        };
+        crate::backend::HostExecution::execute_indirect(
+            list,
+            &signature,
+            max,
+            &clamped,
+            dst_offset,
+            counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))),
+        );
         // A listed frame, or any frame for a traced shader: what the records
         // held (after the clamp).
         #[cfg(feature = "diagnostics")]

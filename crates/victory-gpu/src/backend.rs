@@ -31,10 +31,12 @@
 //!   bindings, draws, and mesh dispatches.
 //! - [`HostRenderTargets`]: binding render/depth targets and clearing
 //!   render-target, depth-stencil, and unordered-access views.
+//! - [`HostExecution`]: descriptor heap binding, indirect command execution,
+//!   and MSAA subresource resolves.
 //!
-//! Not yet: graphics root bindings, descriptor table bindings, indirect
-//! execution, descriptor heaps and views, graphics pipelines and archives,
-//! and GPU texture detiling.
+//! Not yet: graphics root bindings, compute/graphics descriptor table bindings,
+//! descriptor heaps and views, graphics pipelines and archives, and GPU texture
+//! detiling.
 //! `docs/backend.md` lists the order they are meant to follow in.
 
 /// Host GPU backend selected by `VICTORY_HOST` (`docs/backend.md`, step 6).
@@ -706,10 +708,51 @@ pub(crate) trait HostRenderTargets {
     );
 }
 
+/// Descriptor heap binding, indirect command execution, and subresource
+/// resolves recorded on a host command list (`docs/backend.md`, step 1).
+#[allow(dead_code)]
+pub(crate) trait HostExecution {
+    /// A host buffer (`ID3D12Resource` under D3D12).
+    type Buffer;
+    /// A host texture (`ID3D12Resource` under D3D12).
+    type Texture;
+    /// A shader-visible descriptor heap (`ID3D12DescriptorHeap` under D3D12).
+    type DescriptorHeap;
+    /// A host command signature (`ID3D12CommandSignature` under D3D12).
+    type CommandSignature;
+
+    /// Binds shader-visible descriptor heaps (`CBV_SRV_UAV` and/or `SAMPLER`).
+    fn set_descriptor_heaps(&self, heaps: &[&Self::DescriptorHeap]);
+
+    /// Executes up to `max_count` GPU-generated commands described by
+    /// `signature` starting at `args_offset` in `args` (optionally clamped by
+    /// a GPU count buffer).
+    fn execute_indirect(
+        &self,
+        signature: &Self::CommandSignature,
+        max_count: u32,
+        args: &Self::Buffer,
+        args_offset: u64,
+        count: Option<(&Self::Buffer, u64)>,
+    );
+
+    /// Resolves MSAA `src` subresource into `dst` subresource, clipping to
+    /// `clip_region` `(width, height)` when source and destination sizes differ.
+    fn resolve_subresource(
+        &self,
+        dst: &Self::Texture,
+        dst_subresource: u32,
+        src: &Self::Texture,
+        src_subresource: u32,
+        format: u32,
+        clip_region: Option<(u32, u32)>,
+    );
+}
+
 #[cfg(test)]
 mod command_tests {
     use super::{
-        BufferState, ClearRect, HostCommands, HostCompute, HostGraphics, HostRect,
+        BufferState, ClearRect, HostCommands, HostCompute, HostExecution, HostGraphics, HostRect,
         HostRenderTargets, HostTextures, IndexBufferView, TextureBox, TextureCopyLocation,
         TextureFootprint, TextureState, VertexBufferView, Viewport,
     };
@@ -783,6 +826,22 @@ mod command_tests {
         ClearDsv(usize, u32, f32, u8, Vec<ClearRect>),
         ClearUavFloat(u64, usize, u32, [f32; 4], Vec<ClearRect>),
         ClearUavUint(u64, usize, u32, [u32; 4], Vec<ClearRect>),
+        SetDescriptorHeaps(Vec<u32>),
+        ExecuteIndirect {
+            signature: u32,
+            max_count: u32,
+            args: u32,
+            args_offset: u64,
+            count: Option<(u32, u64)>,
+        },
+        ResolveSubresource {
+            dst: u32,
+            dst_subresource: u32,
+            src: u32,
+            src_subresource: u32,
+            format: u32,
+            clip_region: Option<(u32, u32)>,
+        },
         Close,
     }
 
@@ -1015,6 +1074,55 @@ mod command_tests {
         }
     }
 
+    impl HostExecution for RecordingList {
+        type Buffer = u32;
+        type Texture = u32;
+        type DescriptorHeap = u32;
+        type CommandSignature = u32;
+
+        fn set_descriptor_heaps(&self, heaps: &[&u32]) {
+            self.ops
+                .borrow_mut()
+                .push(Op::SetDescriptorHeaps(heaps.iter().map(|&&h| h).collect()));
+        }
+
+        fn execute_indirect(
+            &self,
+            signature: &u32,
+            max_count: u32,
+            args: &u32,
+            args_offset: u64,
+            count: Option<(&u32, u64)>,
+        ) {
+            self.ops.borrow_mut().push(Op::ExecuteIndirect {
+                signature: *signature,
+                max_count,
+                args: *args,
+                args_offset,
+                count: count.map(|(b, o)| (*b, o)),
+            });
+        }
+
+        fn resolve_subresource(
+            &self,
+            dst: &u32,
+            dst_subresource: u32,
+            src: &u32,
+            src_subresource: u32,
+            format: u32,
+            clip_region: Option<(u32, u32)>,
+        ) {
+            self.ops.borrow_mut().push(Op::ResolveSubresource {
+                dst: *dst,
+                dst_subresource,
+                src: *src,
+                src_subresource,
+                format,
+                clip_region,
+            });
+        }
+    }
+
     #[test]
     fn host_commands_records_copies_barriers_and_close() {
         let list = RecordingList::default();
@@ -1213,6 +1321,53 @@ mod command_tests {
                 Op::DrawInstanced(3, 1, 0, 0),
                 Op::DrawIndexedInstanced(6, 2, 0, -1, 0),
                 Op::DispatchMesh(4, 1, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn host_execution_records_heaps_indirect_and_resolve() {
+        let list = RecordingList::default();
+        list.set_descriptor_heaps(&[&10, &11]);
+        list.execute_indirect(&20, 64, &30, 128, Some((&31, 4)));
+        list.execute_indirect(&20, 8, &30, 0, None);
+        list.resolve_subresource(&40, 0, &41, 1, 28, None);
+        list.resolve_subresource(&42, 0, &43, 0, 28, Some((1280, 720)));
+
+        assert_eq!(
+            &*list.ops.borrow(),
+            &[
+                Op::SetDescriptorHeaps(vec![10, 11]),
+                Op::ExecuteIndirect {
+                    signature: 20,
+                    max_count: 64,
+                    args: 30,
+                    args_offset: 128,
+                    count: Some((31, 4)),
+                },
+                Op::ExecuteIndirect {
+                    signature: 20,
+                    max_count: 8,
+                    args: 30,
+                    args_offset: 0,
+                    count: None,
+                },
+                Op::ResolveSubresource {
+                    dst: 40,
+                    dst_subresource: 0,
+                    src: 41,
+                    src_subresource: 1,
+                    format: 28,
+                    clip_region: None,
+                },
+                Op::ResolveSubresource {
+                    dst: 42,
+                    dst_subresource: 0,
+                    src: 43,
+                    src_subresource: 0,
+                    format: 28,
+                    clip_region: Some((1280, 720)),
+                },
             ]
         );
     }
