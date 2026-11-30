@@ -776,13 +776,18 @@ fn create() -> windows::core::Result<Host> {
     let backend = match requested {
         BackendKind::D3D12 => BackendKind::D3D12,
         BackendKind::Metal => {
-            tracing::warn!(
-                env = BackendKind::ENV,
-                requested = requested.as_str(),
-                active = BackendKind::D3D12.as_str(),
-                "Metal backend is not wired yet; falling back to D3D12"
-            );
-            BackendKind::D3D12
+            if crate::metal::metal_host().is_some() {
+                tracing::info!(env = BackendKind::ENV, "Metal host backend initialized via winemetal");
+                BackendKind::Metal
+            } else {
+                tracing::warn!(
+                    env = BackendKind::ENV,
+                    requested = requested.as_str(),
+                    active = BackendKind::D3D12.as_str(),
+                    "winemetal is unavailable; falling back to D3D12"
+                );
+                BackendKind::D3D12
+            }
         }
     };
     tracing::info!(backend = backend.as_str(), "selected host GPU backend");
