@@ -2095,8 +2095,11 @@ const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
 
-const fn queue_table(newer: bool) -> [*const (); 36] {
-    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 36>());
+/// All 38 slots of the console's queue (0x00-0x128). The last two,
+/// `EnableLiveDebuggingX` 0x120 and `WaitX` 0x128, log and fail like any
+/// other slot we have not written, instead of reading past the table.
+const fn queue_table(newer: bool) -> [*const (); 38] {
+    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 38>());
     let mut i = 0;
     while i < METHODS.len() {
         let (slot, method) = METHODS[i];
@@ -2106,8 +2109,8 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
     f
 }
 
-static FUNCTIONS: Table<36> = Table(queue_table(false));
-static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
+static FUNCTIONS: Table<38> = Table(queue_table(false));
+static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 
 #[cfg(test)]
 mod tests {
@@ -2130,6 +2133,22 @@ mod tests {
     }
     use super::*;
     use crate::object::slot;
+
+    /// Both queue tables reach the console's last slot: `EnableLiveDebuggingX`
+    /// 0x120 and `WaitX` 0x128 fail as unwritten slots do instead of
+    /// jumping through what follows the table.
+    #[test]
+    fn queue_tables_cover_every_console_slot() {
+        for table in [&FUNCTIONS, &NEWER_FUNCTIONS] {
+            assert_eq!(table.0.len(), 38);
+            for offset in [0x120, 0x128] {
+                // SAFETY: an unwritten slot holds `object::missing`, which
+                // takes no arguments.
+                let f: extern "system" fn() -> HRESULT = unsafe { std::mem::transmute(table.0[offset / 8]) };
+                assert_eq!(f(), object::E_NOTIMPL, "{offset:#x}");
+            }
+        }
+    }
 
     /// A lock another thread holds is waited for, and the wait is counted
     /// in microseconds; a free lock adds next to nothing.
