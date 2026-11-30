@@ -196,9 +196,11 @@ pub(crate) fn take_cuts() -> (u64, u64) {
 /// `crate::hold`); bottom-of-pipe writes recorded before it land when the
 /// part before it has run.
 extern "system" fn wait32(this: This, address: u64, comparison: u32, reference: u32, mask: u32, _flags: u32) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     wait(this, crate::hold::ValueWait { address, bytes: 4, comparison, reference: u64::from(reference), mask: u64::from(mask) });
 }
 pub(crate) extern "system" fn wait64(this: This, address: u64, comparison: u32, reference: u64, _flags: u32) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     wait(this, crate::hold::ValueWait { address, bytes: 8, comparison, reference, mask: u64::MAX });
 }
 
@@ -542,6 +544,7 @@ pub(crate) extern "system" fn create_allocator(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     let allocator = Box::new(Allocator {
         object: Object::new(&ALLOCATOR_FUNCTIONS),
         kind,
@@ -559,6 +562,7 @@ pub(crate) extern "system" fn create_list(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     new_list(kind, allocator, pipeline, iid, out)
 }
 
@@ -581,6 +585,7 @@ pub(crate) extern "system" fn create_list_x(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -644,21 +649,26 @@ fn new_list(
 }
 
 extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     let found = object::is(iid, &ALLOCATOR_IIDS).then_some(this);
     object::answer(ALLOCATOR, iid, found, out)
 }
 extern "system" fn allocator_release(this: This) -> u32 {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     object::release_boxed::<Allocator>(this)
 }
 /// Nothing is recorded, so there is nothing to free.
 extern "system" fn allocator_reset(_: This) -> HRESULT {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     S_OK
 }
 
 extern "system" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     object::answer(LIST, iid, object::is(iid, &LIST_IIDS).then_some(this), out)
 }
 extern "system" fn list_release(this: This) -> u32 {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     // A queue may still hold some of its host lists; they are its own, and
     // the last of them takes what the list owned.
     #[cfg(windows)]
@@ -677,10 +687,12 @@ extern "system" fn list_release(this: This) -> u32 {
     object::release_boxed::<List>(this)
 }
 extern "system" fn list_type(this: This) -> u32 {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     // SAFETY: `this` is one of our lists.
     unsafe { (*this.cast::<List>()).kind }
 }
 extern "system" fn close(this: This) -> HRESULT {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
         with_state(this, |list, state| state.flush_hdr_probe(list));
@@ -689,6 +701,7 @@ extern "system" fn close(this: This) -> HRESULT {
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     if allocator.is_null() {
         return E_INVALIDARG;
     }
@@ -842,6 +855,7 @@ fn barrier_skip_enabled() -> bool {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -1002,6 +1016,7 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     #[cfg(windows)]
     if let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
@@ -1013,6 +1028,7 @@ extern "system" fn copy_buffer_region(
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     #[cfg(windows)]
     {
         let Some(list) = host_list(this) else {
@@ -1043,6 +1059,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
 }
 
 extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     copy_resource(this, dst, src);
 }
 
@@ -1068,6 +1085,7 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     #[cfg(windows)]
     {
         use crate::backend::{HostTextures, TextureBox};
@@ -1307,6 +1325,7 @@ extern "system" fn copy_texture_region_x(
     source_box: *const [u32; 6],
     _flags: u32,
 ) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
@@ -1318,6 +1337,7 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
@@ -1408,6 +1428,7 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     #[cfg(windows)]
     {
         let Some(list) = host_list(this) else {
@@ -1474,6 +1495,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     #[cfg(windows)]
     {
         let Some(list) = host_list(this) else {
@@ -1516,6 +1538,7 @@ extern "system" fn clear_dsv(
 /// an unmapped source page reads as zeros). Overlapping ranges move with
 /// `memmove` when both ranges are committed.
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     #[cfg(windows)]
     if dst != 0 && src != 0 {
         record_title_copy(this, dst as *mut u8, src as *const u8, len as usize, src.abs_diff(dst) < len);
@@ -1526,6 +1549,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
 
 /// `DriverHintX(feature, value)`: no hints for the host.
 extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     0
 }
 
@@ -1533,6 +1557,7 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 /// host follows one: the counts are threads, not groups (`draw`
 /// `THREAD_DIMENSIONS`; the ray-tracing structure builder dispatches this way).
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     #[cfg(windows)]
     state::dispatch_x(this, x, y, z, flags);
     #[cfg(not(windows))]
@@ -1562,6 +1587,7 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     const OCCLUSION: u32 = 0;
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
@@ -1605,6 +1631,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 };
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
     with_state(this, |_, state| state.set_pipeline(pipeline));
@@ -1621,6 +1648,7 @@ extern "system" fn sync(_: This, _flags: u32, _control: u32, _address: u64, _siz
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
 extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     reset(this, allocator, pipeline)
 }
 
@@ -1630,6 +1658,7 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 /// its instance descriptions there (and wrote through our old
 /// `E_NOTIMPL` as a pointer).
 extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     let align = usize::try_from(alignment).unwrap_or(0).max(16);
     let Ok(size) = usize::try_from(size) else {
         return std::ptr::null_mut();
@@ -1765,6 +1794,7 @@ pub(crate) static UPLOADS: [std::sync::atomic::AtomicU64; 2] =
 extern "system" fn ignored_state(_: This) {}
 
 extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     #[cfg(windows)]
     with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     #[cfg(not(windows))]
@@ -1790,6 +1820,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         with_state(this, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
@@ -1797,19 +1828,24 @@ mod state {
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         with_state(this, |list, s| s.viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         with_state(this, |list, s| s.scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         // SAFETY: the title passes four floats or null.
         with_state(this, |list, s| s.blend_factor(list, unsafe { factor.as_ref() }));
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         with_state(this, |list, s| s.stencil_ref(list, reference));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
     }
     /// `ClearUnorderedAccessViewUint(GPU handle, CPU handle, resource,
@@ -1823,6 +1859,7 @@ mod state {
         count: u32,
         rects: *const RECT,
     ) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         clear_unordered(this, cpu, values, false, items(rects, count));
     }
     /// `ClearUnorderedAccessViewFloat`, the same with four floats.
@@ -1835,6 +1872,7 @@ mod state {
         count: u32,
         rects: *const RECT,
     ) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         clear_unordered(this, cpu, values, true, items(rects, count));
     }
     fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, rects: &[RECT]) {
@@ -1847,12 +1885,15 @@ mod state {
         });
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         with_state(this, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         with_state(this, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
@@ -1861,6 +1902,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
@@ -1870,6 +1912,7 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         with_state(this, |_, s| {
             s.set_constants(true, slot, items(values, count), offset)
         });
@@ -1881,18 +1924,22 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         with_state(this, |_, s| {
             s.set_constants(false, slot, items(values, count), offset)
         });
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         with_state(this, |_, s| s.set_view(true, slot, address));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         with_state(this, |_, s| s.set_view(false, slot, address));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         // SAFETY: the title passes a view or null.
         with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
     }
@@ -1902,6 +1949,7 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         with_state(this, |_, s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
@@ -1919,6 +1967,7 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
             // SAFETY: the title passes the first handle.
             let first = unsafe { *handles };
@@ -1937,6 +1986,7 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         super::count_draw();
         super::cut_for_timing(this, false);
         with_state(this, |list, s| {
@@ -1944,6 +1994,7 @@ mod state {
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         super::count_dispatch();
         super::cut_for_timing(this, true);
         with_state(this, |list, s| s.dispatch(list, x, y, z));
@@ -1957,6 +2008,7 @@ mod state {
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         super::count_draw();
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1975,6 +2027,7 @@ mod state {
         indirect: u64,
         _payload: u64,
     ) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         super::count_draw();
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1992,6 +2045,7 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
+        let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
         super::count_draw();
         super::cut_for_timing(this, false);
         with_state(this, |list, s| {
@@ -2038,6 +2092,7 @@ fn count_draw() {
 /// shortcut: dropped until their shaders translate (decision 0007).
 #[cfg(not(windows))]
 extern "system" fn draw(_: This) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     count_draw();
 }
 
@@ -2086,6 +2141,7 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     count_draw();
     if max == 0 {
         return;
@@ -2164,6 +2220,7 @@ fn count_dispatch() {
 }
 #[cfg(not(windows))]
 extern "system" fn dispatch(_: This) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     count_dispatch();
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2263,6 +2320,7 @@ unsafe fn classify_barrier_groups(groups: &[[u32; 4]]) -> GroupAction {
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     #[cfg(windows)]
     if count > 0
         && let Some(list) = host_list(this)
@@ -2341,9 +2399,11 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     defer_write(this, address, Written::Value(u64::from(value)), 4);
 }
 pub(crate) extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {

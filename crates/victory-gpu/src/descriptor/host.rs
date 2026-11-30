@@ -2596,7 +2596,9 @@ impl HostHeap {
         {
             return Some(view);
         }
+        let waited = crate::title_split::wait(crate::title_split::Wait::Made);
         let mut slot = self.made.one(index);
+        drop(waited);
         // A second recorder may have replaced the slot while this thread waited.
         // SAFETY: the caller holds the heap alive until the update completes.
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
@@ -2656,7 +2658,9 @@ impl HostHeap {
             // binding and writing views wait on (run evict5).
             drop(slot);
             prepare(&view);
+            let waited = crate::title_split::wait(crate::title_split::Wait::Made);
             slot = self.made.one(index);
+            drop(waited);
             // The title may have written another record there meanwhile (and
             // another thread made it): that one is the slot's.
             // SAFETY: as above.
