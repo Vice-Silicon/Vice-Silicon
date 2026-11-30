@@ -4,6 +4,7 @@
 //! shortcut: every submission is waited for, so CPU and GPU never overlap;
 //! overlap them with per-submission fences once more than clears run.
 
+mod calls;
 mod flight;
 #[cfg(test)]
 mod present_probe;
@@ -3129,6 +3130,7 @@ impl Host {
         // A failed earlier call may leave the queue able to run the final mark.
         // Give each native call its own mark so failure recovery can see it.
         if mark.is_none() {
+            calls::splits_left_out(calls::LeftOut::NoMark, prep.native_boundaries.len());
             prep.native_boundaries.clear();
         }
         let mut split_pool = (!prep.native_boundaries.is_empty())
@@ -3147,6 +3149,7 @@ impl Host {
                 *pool = None;
             }
             if pool.is_none() {
+                calls::splits_left_out(calls::LeftOut::NoMarks, prep.native_boundaries.len());
                 prep.native_boundaries.clear();
             }
         }
@@ -3178,11 +3181,14 @@ impl Host {
                     marked.push(mark.list());
                     #[cfg(test)]
                     tests::native_call(marked.len());
+                    calls::call(calls::Path::Sync, marked.len());
                     queue.ExecuteCommandLists(&marked);
                     first = end;
                 }
                 #[cfg(test)]
                 tests::native_call(group.len() - first);
+                calls::call(calls::Path::Sync, group.len() - first);
+                calls::submission(calls::Path::Sync);
                 queue.ExecuteCommandLists(&group[first..]);
                 let waited = queue
                     .Signal(&self.fence, *submitted)
@@ -3503,17 +3509,29 @@ impl Host {
                 .unwrap_or(false);
             if needs_barrier && let Some(barrier) = barrier_lists.get(barrier_cursor) {
                 lists.push(barrier.list());
+                calls::lists(calls::Kind::Barrier, 1);
                 barrier_cursor += 1;
             }
             #[cfg(feature = "diagnostics")]
             let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::PreludeUs);
-            if let Some((prelude, uav_to_srv)) = list.prelude(split_preludes) {
-                if uav_to_srv && !lists.is_empty() {
+            // Detected for the counter too (`calls`), split only when asked.
+            if let Some((prelude, uav_to_srv)) = list.prelude(split_preludes || calls::on()) {
+                if uav_to_srv {
+                    calls::lists(calls::Kind::UavToSrv, 1);
+                }
+                if split_preludes && uav_to_srv && !lists.is_empty() {
                     native_boundaries.push(lists.len());
                 }
                 lists.push(Some(prelude));
+                calls::lists(calls::Kind::Prelude, 1);
             }
             lists.push(list.list.cast().ok());
+            let kind = if idx < uploads_offset {
+                calls::Kind::Upload
+            } else {
+                calls::Kind::Title
+            };
+            calls::lists(kind, 1);
             clock.lap(Phase::Preludes);
         }
         drop(barrier_pool);
@@ -3529,6 +3547,7 @@ impl Host {
             crate::copystat::C::FaultsPrep,
             crate::copystat::page_faults().saturating_sub(faults),
         );
+        calls::splits_asked(native_boundaries.len());
         if !native_boundaries.is_empty() {
             static FIRST_SPLIT: std::sync::Once = std::sync::Once::new();
             FIRST_SPLIT.call_once(|| {
@@ -4006,6 +4025,8 @@ impl Host {
         let queue = self.queue();
         // SAFETY: a closed list; the fence and event are ours.
         unsafe {
+            calls::call(calls::Path::Mark, 1);
+            calls::submission(calls::Path::Mark);
             queue.ExecuteCommandLists(&[mark.list()]);
             let waited = queue
                 .Signal(&self.fence, *submitted)
@@ -8602,6 +8623,9 @@ impl Meter {
                 making = crate::pipeline::making()
             );
             if let Some(line) = crate::watch::causes::report(report_frames) {
+                tracing::info!("{line}");
+            }
+            if let Some(line) = calls::report(report_frames) {
                 tracing::info!("{line}");
             }
             tracing::info!(
