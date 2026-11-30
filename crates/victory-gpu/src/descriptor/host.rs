@@ -759,9 +759,16 @@ impl HostHeap {
         // heap, and dynamic ones): shaders read the table as a root view,
         // which has no bounds, at indices clamped below `HEAP_VIEWS`.
         let strides = (!sampler)
-            .then(|| host.upload_buffer(u64::from(count.max(victory_shader::emit::HEAP_VIEWS)) * 4))
-            .flatten()
-            .map(|(buffer, data)| (buffer, data as usize));
+            .then(|| {
+                let bytes = u64::from(count.max(victory_shader::emit::HEAP_VIEWS)) * 4;
+                let (buffer, data) = host.upload_buffer(bytes)?;
+                // Every stride 0 until a view is made there: upload memory
+                // is not cleared, and a shader may index a slot never made.
+                // SAFETY: our mapped buffer of `bytes` bytes.
+                unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+                Some((buffer, data as usize))
+            })
+            .flatten();
         let marks = (!sampler)
             .then(|| {
                 let bytes = u64::from(count.max(victory_shader::emit::HEAP_VIEWS)) * 8;
