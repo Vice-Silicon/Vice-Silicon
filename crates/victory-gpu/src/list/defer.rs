@@ -207,8 +207,10 @@ pub(super) struct Deferred {
     /// Whether this recording defers (decided when the list is made or
     /// reset, so a recording is never half one way).
     deferring: AtomicBool,
-    /// The calls replay into the list now: they run at once.
-    replaying: AtomicBool,
+    /// The thread replaying the list's calls ([`me`], 0 for none): its calls
+    /// into the list run at once, and other threads that ask for the list's
+    /// host lists wait for the translation.
+    replaying: std::sync::atomic::AtomicUsize,
     recorder: UnsafeCell<Recorder>,
     /// The translation of the closed recording, kept once done for the
     /// memory it hands back.
@@ -219,7 +221,7 @@ impl Default for Deferred {
     fn default() -> Self {
         Deferred {
             deferring: AtomicBool::new(on()),
-            replaying: AtomicBool::new(false),
+            replaying: std::sync::atomic::AtomicUsize::new(0),
             recorder: UnsafeCell::default(),
             job: Mutex::new(None),
         }
@@ -239,7 +241,7 @@ pub(super) fn record(this: This, f: impl FnOnce(&mut Arena) -> Cmd) -> bool {
         return false;
     }
     let d = deferred(this);
-    if !d.deferring.load(Relaxed) || d.replaying.load(Relaxed) {
+    if !d.deferring.load(Relaxed) || d.replaying.load(Relaxed) != 0 {
         return false;
     }
     // SAFETY: only the thread recording into the list touches its recorder
@@ -253,7 +255,7 @@ pub(super) fn record(this: This, f: impl FnOnce(&mut Arena) -> Cmd) -> bool {
 /// Holds a reference on `pipeline` until the recording is translated.
 pub(super) fn pin(this: This, pipeline: This) {
     let d = deferred(this);
-    if pipeline.is_null() || !d.deferring.load(Relaxed) || d.replaying.load(Relaxed) {
+    if pipeline.is_null() || !d.deferring.load(Relaxed) || d.replaying.load(Relaxed) != 0 {
         return;
     }
     if crate::object::try_add_ref(pipeline) {
@@ -262,6 +264,15 @@ pub(super) fn pin(this: This, pipeline: This) {
             .pins
             .push(pipeline as usize);
     }
+}
+
+thread_local! {
+    static ME: u8 = const { 0 };
+}
+
+/// This thread, as the list's `replaying` names it (never 0).
+fn me() -> usize {
+    ME.with(|m| std::ptr::from_ref(m) as usize)
 }
 
 /// The record copy of a CPU descriptor handle's (0 stays 0).
@@ -613,12 +624,12 @@ impl Job {
 /// closes it, at the title's `Close`), then lets the pipelines go.
 fn translate(this: This, cmds: &[Cmd], pins: &mut Vec<usize>, close: bool) {
     let d = deferred(this);
-    d.replaying.store(true, Relaxed);
+    d.replaying.store(me(), Release);
     replay(this, cmds);
     if close {
         super::close_now(this);
     }
-    d.replaying.store(false, Relaxed);
+    d.replaying.store(0, Release);
     unpin(pins);
 }
 
@@ -635,7 +646,7 @@ pub(super) fn close(this: This) -> bool {
         return false;
     }
     let d = deferred(this);
-    if !d.deferring.load(Relaxed) || d.replaying.load(Relaxed) {
+    if !d.deferring.load(Relaxed) || d.replaying.load(Relaxed) == me() {
         return false;
     }
     // A recording closed before (twice without a reset) is translated first.
@@ -697,7 +708,9 @@ pub(crate) fn settle(this: This) {
         return;
     }
     let d = deferred(this);
-    if d.replaying.load(Relaxed) {
+    // Asked by the list's own replay: it is being translated, here. Any
+    // other thread waits for the translation below.
+    if d.replaying.load(Acquire) == me() {
         return;
     }
     wait_job(d);
