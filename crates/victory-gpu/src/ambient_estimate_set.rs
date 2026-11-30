@@ -820,6 +820,36 @@ pub(crate) mod reference {
         [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
     }
 
+    /// [`Scene::gather`] at the point `p`.
+    fn gather_at(p: V3, light: &[V3], places: &[V4]) -> [V4; 3] {
+        let r2 = 0.25 + 0.0025 * p[2] * p[2];
+        let mut whole = 0.0f32;
+        let (mut toward, mut all) = ([0.0f32; 3], [0.0f32; 3]);
+        let mut by = [[0.0f32; 3]; 3];
+        for (l, c) in light.iter().zip(places) {
+            let d = sub([c[0], c[1], c[2]], p);
+            let dd = dot(d, d);
+            let w = c[3] / (dd + r2);
+            let dir = d.map(|v| v / (dd + 0.25 * r2).sqrt());
+            whole += w;
+            for k in 0..3 {
+                toward[k] += w * dir[k];
+                all[k] += w * l[k];
+                for (colour, sum) in by.iter_mut().enumerate() {
+                    sum[k] += w * l[colour] * dir[k];
+                }
+            }
+        }
+        let whole = whole.max(1e-6);
+        let all = all.map(|v| v / whole);
+        let toward = toward.map(|v| v / whole);
+        let one = |colour: usize| {
+            let d: Vec<f32> = (0..3).map(|k| by[colour][k] / whole - all[colour] * toward[k]).collect();
+            [d[0], d[1], d[2], all[colour]]
+        };
+        [one(0), one(1), one(2)]
+    }
+
     /// A picture's depth (reversed: `near / distance`), its size, the near
     /// plane and the tangent of half the vertical field of view.
     pub(crate) struct Scene<'a> {
@@ -862,39 +892,26 @@ pub(crate) mod reference {
         /// The `GATHER` pass: at each point, per colour a direction and a
         /// mean of the cells' `light`, weighted by the share of the point's
         /// surroundings each cell covers.
+        ///
+        /// The points are gathered apart, so they are split over threads:
+        /// one gather is about 33 million cell visits, seconds in a debug
+        /// build (#631). Each point's arithmetic is unchanged, so the result
+        /// is the same to the bit.
         pub(crate) fn gather(&self, light: &[V3], places: &[V4]) -> Vec<[V4; 3]> {
-            (0..PX * PY)
-                .map(|i| {
-                    let p = self.seen(self.middle(i % PX, i / PX, PX, PY));
-                    let r2 = 0.25 + 0.0025 * p[2] * p[2];
-                    let mut whole = 0.0f32;
-                    let (mut toward, mut all) = ([0.0f32; 3], [0.0f32; 3]);
-                    let mut by = [[0.0f32; 3]; 3];
-                    for (l, c) in light.iter().zip(places) {
-                        let d = sub([c[0], c[1], c[2]], p);
-                        let dd = dot(d, d);
-                        let w = c[3] / (dd + r2);
-                        let dir = d.map(|v| v / (dd + 0.25 * r2).sqrt());
-                        whole += w;
-                        for k in 0..3 {
-                            toward[k] += w * dir[k];
-                            all[k] += w * l[k];
-                            for (colour, sum) in by.iter_mut().enumerate() {
-                                sum[k] += w * l[colour] * dir[k];
-                            }
+            let seen: Vec<V3> = (0..PX * PY).map(|i| self.seen(self.middle(i % PX, i / PX, PX, PY))).collect();
+            let mut points = vec![[[0.0f32; 4]; 3]; seen.len()];
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let part = seen.len().div_ceil(threads);
+            std::thread::scope(|s| {
+                for (out, at) in points.chunks_mut(part).zip(seen.chunks(part)) {
+                    s.spawn(move || {
+                        for (point, &p) in out.iter_mut().zip(at) {
+                            *point = gather_at(p, light, places);
                         }
-                    }
-                    let whole = whole.max(1e-6);
-                    let all = all.map(|v| v / whole);
-                    let toward = toward.map(|v| v / whole);
-                    let one = |colour: usize| {
-                        let d: Vec<f32> =
-                            (0..3).map(|k| by[colour][k] / whole - all[colour] * toward[k]).collect();
-                        [d[0], d[1], d[2], all[colour]]
-                    };
-                    [one(0), one(1), one(2)]
-                })
-                .collect()
+                    });
+                }
+            });
+            points
         }
 
         /// The normal at texel `p`, toward the eye, from the depth alone,
@@ -1279,13 +1296,13 @@ mod tests {
         let least = [0.25f32, 0.25, 0.3];
         // The apartment of the opening: nearly nothing on screen.
         let dark = vec![[0.002f32; 3]; CELLS as usize];
-        let points = scene.gather(&dark, &scene.place());
-        let got = scene.raise_over([320, 180], &points, [0.002, 0.002, 0.002, 1.0], &SET, [0.0; 3], least);
+        let dark_points = scene.gather(&dark, &scene.place());
+        let got = scene.raise_over([320, 180], &dark_points, [0.002, 0.002, 0.002, 1.0], &SET, [0.0; 3], least);
         assert_eq!(got, least);
-        assert!(scene.raise([320, 180], &points, [0.002, 0.002, 0.002, 1.0], &SET, [0.0; 3])[0] < 0.003);
+        assert!(scene.raise([320, 180], &dark_points, [0.002, 0.002, 0.002, 1.0], &SET, [0.0; 3])[0] < 0.003);
         // The same without depth.
         let flat = Pass { flat: true, ..SET };
-        assert_eq!(scene.raise_over([320, 180], &points, [0.002, 0.002, 0.002, 1.0], &flat, [0.0; 3], least), least);
+        assert_eq!(scene.raise_over([320, 180], &dark_points, [0.002, 0.002, 0.002, 1.0], &flat, [0.0; 3], least), least);
         // A lit room keeps its own light, each colour by itself.
         let lit = vec![[1.0f32, 0.5, 0.1]; CELLS as usize];
         let points = scene.gather(&lit, &scene.place());
@@ -1293,7 +1310,6 @@ mod tests {
         assert!(near(got[0], 1.0, 1e-3) && near(got[1], 0.5, 1e-3) && near(got[2], 0.3, 1e-6), "{got:?}");
         // What the resolve left counts against the floored light.
         let left = Pass { most: 4.0, ..SET };
-        let dark_points = scene.gather(&dark, &scene.place());
         let got = scene.raise_over([320, 180], &dark_points, [0.002, 0.002, 0.002, 1.0], &left, [9.0; 3], [0.25; 3]);
         assert!(near(got[0], 1.0, 1e-3), "{got:?}");
         // The floor is shaded in a crease as the estimate is.
