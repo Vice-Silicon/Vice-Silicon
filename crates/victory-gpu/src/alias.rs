@@ -587,6 +587,88 @@ pub(crate) fn log_unaliased() {
     tracing::info!("title memory committed without zero-copy aliasing, over the run: {}", parts.join(", "));
 }
 
+/// A second mapping of title pages (`mach_vm_remap` shares them), so they
+/// stay reachable after the title's own range is remapped elsewhere. Freed
+/// on drop, with the pages if nothing else maps them any more.
+struct KeptPages {
+    at: usize,
+}
+
+impl KeptPages {
+    fn new(base: usize, len: usize) -> Option<Self> {
+        // SAFETY: a fresh reservation, released on drop.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        if at == 0 {
+            return None;
+        }
+        let kept = KeptPages { at };
+        // SAFETY: `at` is our `len`-byte allocation; `base` is committed.
+        let r = unsafe {
+            mach::remap_shared(
+                at as u64,
+                base as u64,
+                len as u64,
+                mach::VM_FLAGS_FIXED | mach::VM_FLAGS_OVERWRITE,
+            )
+        };
+        (r.msg == 0 && r.kr == 0 && r.address == at as u64).then_some(kept)
+    }
+}
+
+impl Drop for KeptPages {
+    fn drop(&mut self) {
+        // SAFETY: our allocation; only this second mapping goes.
+        unsafe { VirtualFree(self.at as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+/// The bytes of `x` that are not zero, as a mask of whole bytes.
+fn nonzero_bytes(x: u64) -> u64 {
+    (0..8)
+        .filter(|b| (x >> (b * 8)) & 0xff != 0)
+        .fold(0, |m, b| m | 0xff << (b * 8))
+}
+
+/// After a remap: the bytes the title wrote to its old pages (`old`) after
+/// `snap` was taken from them go into `live`, the memory it now writes,
+/// unless `live` changed that byte since (a newer write). Word by word with
+/// a compare-and-swap, as the title keeps writing `live`. Returns the words
+/// changed.
+///
+/// # Safety
+/// `old` and `live` hold `snap.len()` bytes, a multiple of 8; `live` is
+/// 8-byte aligned.
+unsafe fn carry_over_lost_writes(old: *const u8, snap: &[u8], live: *mut u8) -> usize {
+    use std::sync::atomic::{AtomicU64, Ordering::{AcqRel, Acquire}};
+    let mut carried = 0;
+    for (i, s) in snap.as_chunks::<8>().0.iter().enumerate() {
+        let s = u64::from_ne_bytes(*s);
+        // SAFETY: word `i` of `old`.
+        let t = unsafe { old.cast::<u64>().add(i).read_unaligned() };
+        if t == s {
+            continue;
+        }
+        // SAFETY: word `i` of `live`, aligned; others write it only atomically
+        // or as plain stores, which the compare-and-swap sees.
+        let at = unsafe { &*live.cast::<AtomicU64>().add(i) };
+        let mut g = at.load(Acquire);
+        loop {
+            let take = nonzero_bytes(t ^ s) & !nonzero_bytes(g ^ s);
+            if take == 0 {
+                break;
+            }
+            match at.compare_exchange_weak(g, (g & !take) | (t & take), AcqRel, Acquire) {
+                Ok(_) => {
+                    carried += 1;
+                    break;
+                }
+                Err(now) => g = now,
+            }
+        }
+    }
+    carried
+}
+
 /// Creates a zero-copy title buffer by remapping `[base, base + len)` onto a
 /// D3DMetal write-back L0 buffer (`mach_vm_remap`). Refuses regions that
 /// already share physical pages with another view (`watch::aliased`) so
@@ -609,10 +691,19 @@ pub(crate) unsafe fn remap_title_buffer(
         return None;
     }
     let (buffer, gpu_mem, skip) = shared_aligned(h, len)?;
+    // Memory the title already uses (a loose window) is written by its other
+    // threads while it moves: a write between the copy and the remap would
+    // land in the old pages, which the remap drops. They stay mapped at
+    // `kept` until what they took after the snapshot went over.
+    let kept = if preserve_contents { Some(KeptPages::new(base, len)?) } else { None };
+    let snap = kept.as_ref().map(|_| {
+        // SAFETY: `base` is a committed `len`-byte mapping.
+        unsafe { std::slice::from_raw_parts(base as *const u8, len) }.to_vec()
+    });
     // SAFETY: `base` and `gpu_mem` are `len`-byte owned mappings.
     unsafe {
-        if preserve_contents {
-            std::ptr::copy_nonoverlapping(base as *const u8, gpu_mem, len);
+        if let Some(snap) = &snap {
+            std::ptr::copy_nonoverlapping(snap.as_ptr(), gpu_mem, len);
         } else if !zeroed {
             std::ptr::write_bytes(gpu_mem, 0, len);
         }
@@ -630,6 +721,17 @@ pub(crate) unsafe fn remap_title_buffer(
                 "mach_vm_remap failed; keeping plain memory"
             );
             return None;
+        }
+        if let (Some(kept), Some(snap)) = (&kept, &snap) {
+            let carried = carry_over_lost_writes(kept.at as *const u8, snap, gpu_mem);
+            if carried > 0 {
+                tracing::debug!(
+                    base = format_args!("{base:#x}"),
+                    len,
+                    carried,
+                    "title writes made while the memory moved carried over"
+                );
+            }
         }
     }
     // SAFETY: `buffer` is alive.
@@ -1108,6 +1210,79 @@ mod tests {
         gpu_write(&h.device, &shadow.buffer, at, &[0x99]);
         // SAFETY: as above.
         assert_eq!(unsafe { alloc.ptr.read_volatile() }, 0x99);
+    }
+
+    /// Bytes written at the old pages after the snapshot go over; bytes the
+    /// live memory changed since are newer and stay, also within one word.
+    #[test]
+    fn lost_writes_are_carried_over_and_newer_ones_kept() {
+        let snap: Vec<u8> = (0..32).collect();
+        let mut old = snap.clone();
+        let mut live = vec![0u64; 4];
+        // SAFETY: `live` has 32 bytes.
+        unsafe { std::ptr::copy_nonoverlapping(snap.as_ptr(), live.as_mut_ptr().cast::<u8>(), 32) };
+        let byte = |v: &[u64], i: usize| v[i / 8].to_ne_bytes()[i % 8];
+        let set = |v: &mut [u64], i: usize, b: u8| {
+            let mut w = v[i / 8].to_ne_bytes();
+            w[i % 8] = b;
+            v[i / 8] = u64::from_ne_bytes(w);
+        };
+        old[3] = 0xa3; // lost: only the old pages have it
+        old[9] = 0xa9; // written before the remap, then again after it
+        set(&mut live, 9, 0xb9);
+        old[17] = 0xb1; // two bytes of one word: one lost, one newer
+        set(&mut live, 18, 0xc2);
+        // SAFETY: three 32-byte buffers; `live` is 8-byte aligned.
+        let carried = unsafe { carry_over_lost_writes(old.as_ptr(), &snap, live.as_mut_ptr().cast::<u8>()) };
+        assert_eq!(byte(&live, 3), 0xa3);
+        assert_eq!(byte(&live, 9), 0xb9, "the write since the remap stays");
+        assert_eq!((byte(&live, 17), byte(&live, 18)), (0xb1, 0xc2));
+        assert_eq!(byte(&live, 25), 25, "untouched");
+        assert_eq!(carried, 2, "words 0 and 2 changed");
+    }
+
+    /// Live memory (a loose window) is aliased while another thread writes
+    /// it: a write that lands between the copy into the GPU buffer and the
+    /// remap must not be lost with the old pages.
+    #[test]
+    fn writes_racing_the_remap_survive_it() {
+        if !crate::watch::rosetta() || host().is_none() {
+            return;
+        }
+        let len = 16 << 20;
+        // SAFETY: a fresh allocation, released below.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(p, 0);
+        let words = len / 8;
+        let started = std::sync::Arc::new(AtomicBool::new(false));
+        let writer = {
+            let started = started.clone();
+            std::thread::spawn(move || {
+                for i in 0..words {
+                    // SAFETY: word `i` of the allocation, written by this thread only.
+                    unsafe { ((p as *mut u64).add(i)).write_volatile(i as u64 | 1 << 63) };
+                    if i == 1024 {
+                        started.store(true, Ordering::Release);
+                    }
+                    for _ in 0..40 {
+                        std::hint::spin_loop();
+                    }
+                }
+            })
+        };
+        while !started.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        assert!(alias_region(p, len, true), "alias_region failed");
+        writer.join().unwrap();
+        let lost = (0..words)
+            // SAFETY: word `i` of the allocation.
+            .filter(|&i| unsafe { ((p as *const u64).add(i)).read_volatile() } != i as u64 | 1 << 63)
+            .count();
+        unalias_region(p);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+        assert_eq!(lost, 0, "words written during the remap were lost");
     }
 
     #[test]
