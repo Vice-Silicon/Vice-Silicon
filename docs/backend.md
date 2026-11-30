@@ -21,7 +21,7 @@ The step 0 probe for that work, which needs no game files, is in issue #221.
 
 ## The Metal host's bridge
 
-VIctory runs on a Mac as a Windows program, so it reaches Metal through DXMT's `winemetal` (3Shain/dxmt): a Wine builtin DLL whose exports forward through a Wine unix call to a Mach-O library that drives Metal. `tools/macos/install-winemetal.sh`, run by `setup.sh`, installs `winemetal.dll` and `winemetal.so` from DXMT's v0.80 release (MIT, pinned by SHA-256) into the Wine that setup builds, and nothing else of DXMT. `crates/victory-metal` loads the DLL at run time and mirrors the v0.80 header's structs, so a build or a host without it is unaffected.
+VIctory runs on a Mac as a Windows program, so it reaches Metal through DXMT's `winemetal` (3Shain/dxmt): a Wine builtin DLL whose exports forward through a Wine unix call to a Mach-O library that drives Metal. `tools/macos/install-winemetal.sh`, run by `setup.sh` when `VICTORY_WINEMETAL=1` is set, installs `winemetal.dll` and `winemetal.so` from DXMT's v0.80 release (MIT, pinned by SHA-256) into the Wine that setup builds, and nothing else of DXMT. `crates/victory-metal` loads the DLL at run time and mirrors the v0.80 header's structs, so a build or a host without it is unaffected.
 
 `tools/macos/test-wine.sh -p victory-metal` checks the bridge without game files: Metal wraps 64 KiB of `VirtualAlloc` memory with no copy, a compute dispatch rewrites it, the CPU reads the result at the same address, and the GPU then reads what the CPU wrote, with no copy or flush either way.
 
