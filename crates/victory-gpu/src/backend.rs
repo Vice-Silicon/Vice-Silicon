@@ -17,8 +17,8 @@
 //!   in-place title buffers and residency.
 //! - [`HostCommands`]: buffer copies, buffer state barriers, global
 //!   shader-write barriers, and closing a list for submission.
-//! - [`HostPipelines`]: host root signature and compute pipeline creation
-//!   (`docs/backend.md`, step 4).
+//! - [`HostPipelines`]: host root signature, compute pipeline, and graphics/mesh
+//!   pipeline creation (`docs/backend.md`, step 4).
 //! - [`HostCompute`]: compute root signatures, pipelines, root arguments, and
 //!   dispatches.
 //! - [`HostTextures`]: texture copies (subresource, placed footprint, and
@@ -38,8 +38,8 @@
 //! - [`HostDescriptors`]: descriptor heap creation, descriptor copies, and
 //!   sampler / raw-buffer view creation (`docs/backend.md`, step 3).
 //!
-//! Not yet: typed/textured views, graphics pipelines and archives, and GPU
-//! texture detiling.
+//! Not yet: typed/textured views, binary pipeline archives, and GPU texture
+//! detiling.
 //! `docs/backend.md` lists the order they are meant to follow in.
 
 /// Host GPU backend selected by `VICTORY_HOST` (`docs/backend.md`, step 6).
@@ -382,6 +382,181 @@ pub(crate) trait HostCommands {
     fn close(&self);
 }
 
+/// Per-render-target blend state (`D3D12_RENDER_TARGET_BLEND_DESC`,
+/// `docs/backend.md`, step 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct RenderTargetBlendDesc {
+    /// Whether blending is enabled for this target.
+    pub(crate) blend_enable: bool,
+    /// Whether logic operations are enabled for this target.
+    pub(crate) logic_op_enable: bool,
+    /// Source color blend factor (`D3D12_BLEND`).
+    pub(crate) src_blend: i32,
+    /// Destination color blend factor (`D3D12_BLEND`).
+    pub(crate) dst_blend: i32,
+    /// Color blend operation (`D3D12_BLEND_OP`).
+    pub(crate) blend_op: i32,
+    /// Source alpha blend factor (`D3D12_BLEND`).
+    pub(crate) src_blend_alpha: i32,
+    /// Destination alpha blend factor (`D3D12_BLEND`).
+    pub(crate) dst_blend_alpha: i32,
+    /// Alpha blend operation (`D3D12_BLEND_OP`).
+    pub(crate) blend_op_alpha: i32,
+    /// Logic operation (`D3D12_LOGIC_OP`).
+    pub(crate) logic_op: i32,
+    /// Color channel write mask (`D3D12_COLOR_WRITE_ENABLE`).
+    pub(crate) write_mask: u8,
+}
+
+/// Output-merger blend state (`D3D12_BLEND_DESC`, `docs/backend.md`, step 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct BlendDesc {
+    /// Enables alpha-to-coverage multisampling.
+    pub(crate) alpha_to_coverage_enable: bool,
+    /// Uses distinct blend state per render target when true.
+    pub(crate) independent_blend_enable: bool,
+    /// Blend states for up to 8 bound render targets.
+    pub(crate) render_targets: [RenderTargetBlendDesc; 8],
+}
+
+/// Fixed-function rasterizer state (`D3D12_RASTERIZER_DESC`, `docs/backend.md`,
+/// step 4).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct RasterizerDesc {
+    /// Fill mode (`D3D12_FILL_MODE`).
+    pub(crate) fill_mode: i32,
+    /// Triangle culling mode (`D3D12_CULL_MODE`).
+    pub(crate) cull_mode: i32,
+    /// Front-facing winding order.
+    pub(crate) front_counter_clockwise: bool,
+    /// Constant depth bias.
+    pub(crate) depth_bias: i32,
+    /// Maximum depth bias clamp.
+    pub(crate) depth_bias_clamp: f32,
+    /// Depth bias factor scaled by polygon slope.
+    pub(crate) slope_scaled_depth_bias: f32,
+    /// Enables depth-buffer clipping.
+    pub(crate) depth_clip_enable: bool,
+    /// Enables multisample antialiasing rules.
+    pub(crate) multisample_enable: bool,
+    /// Enables antialiased line rasterization.
+    pub(crate) antialiased_line_enable: bool,
+    /// Forced sample count when UAV-only rasterizing.
+    pub(crate) forced_sample_count: u32,
+    /// Conservative rasterization mode (`D3D12_CONSERVATIVE_RASTERIZATION_MODE`).
+    pub(crate) conservative_raster: i32,
+}
+
+/// Stencil test reactions for front or back faces (`D3D12_DEPTH_STENCILOP_DESC`,
+/// `docs/backend.md`, step 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct StencilOpDesc {
+    /// Action when stencil test fails (`D3D12_STENCIL_OP`).
+    pub(crate) fail_op: i32,
+    /// Action when stencil passes and depth fails (`D3D12_STENCIL_OP`).
+    pub(crate) depth_fail_op: i32,
+    /// Action when both stencil and depth pass (`D3D12_STENCIL_OP`).
+    pub(crate) pass_op: i32,
+    /// Comparison function (`D3D12_COMPARISON_FUNC`).
+    pub(crate) func: i32,
+}
+
+/// Depth and stencil state (`D3D12_DEPTH_STENCIL_DESC1`, `docs/backend.md`,
+/// step 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct DepthStencilDesc {
+    /// Enables depth testing.
+    pub(crate) depth_enable: bool,
+    /// Depth write mask (`D3D12_DEPTH_WRITE_MASK`).
+    pub(crate) depth_write_mask: i32,
+    /// Depth comparison function (`D3D12_COMPARISON_FUNC`).
+    pub(crate) depth_func: i32,
+    /// Enables stencil testing.
+    pub(crate) stencil_enable: bool,
+    /// Mask applied when reading stencil bits.
+    pub(crate) stencil_read_mask: u8,
+    /// Mask applied when writing stencil bits.
+    pub(crate) stencil_write_mask: u8,
+    /// Front-facing stencil operations.
+    pub(crate) front_face: StencilOpDesc,
+    /// Back-facing stencil operations.
+    pub(crate) back_face: StencilOpDesc,
+    /// Enables hardware depth-bounds testing (`OMSetDepthBounds`).
+    pub(crate) depth_bounds_test_enable: bool,
+}
+
+/// One vertex-input layout element (`D3D12_INPUT_ELEMENT_DESC`,
+/// `docs/backend.md`, step 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InputElementDesc<'a> {
+    /// HLSL semantic name (null-terminated for zero-copy D3D12 translation).
+    pub(crate) semantic_name: &'a std::ffi::CStr,
+    /// HLSL semantic index.
+    pub(crate) semantic_index: u32,
+    /// Element `DXGI_FORMAT` value.
+    pub(crate) format: u32,
+    /// Input assembler vertex buffer slot.
+    pub(crate) input_slot: u32,
+    /// Byte offset from the start of a vertex, or `u32::MAX` (`D3D12_APPEND_ALIGNED_ELEMENT`).
+    pub(crate) aligned_byte_offset: u32,
+    /// True for per-instance stepping; false for per-vertex stepping.
+    pub(crate) per_instance: bool,
+    /// Instances to draw before stepping per-instance data.
+    pub(crate) instance_data_step_rate: u32,
+}
+
+/// Pre-rasterization shader stages of a graphics pipeline (`docs/backend.md`,
+/// step 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GraphicsPipelineStages<'a> {
+    /// Classic vertex (+ optional geometry) shader stages and input layout.
+    Vertex {
+        /// Vertex shader DXIL/DXBC bytecode.
+        vs: &'a [u8],
+        /// Optional geometry shader bytecode (empty when unused).
+        gs: &'a [u8],
+        /// Vertex input element descriptions.
+        inputs: &'a [InputElementDesc<'a>],
+        /// Primitive restart strip-cut value (`D3D12_INDEX_BUFFER_STRIP_CUT_VALUE`).
+        strip_cut: i32,
+    },
+    /// Mesh-shader pipeline stage (`DXIL` mesh shader).
+    Mesh {
+        /// Mesh shader bytecode.
+        ms: &'a [u8],
+    },
+}
+
+/// Complete host-independent description for compiling a graphics or mesh
+/// pipeline state (`docs/backend.md`, step 4).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct GraphicsPipelineDesc<'a> {
+    /// Pre-rasterization stage configuration (vertex+geometry or mesh).
+    pub(crate) stages: GraphicsPipelineStages<'a>,
+    /// Pixel shader bytecode (empty when depth-only / UAV-only).
+    pub(crate) ps: &'a [u8],
+    /// Output-merger blend state.
+    pub(crate) blend: BlendDesc,
+    /// Multisample coverage mask.
+    pub(crate) sample_mask: u32,
+    /// Fixed-function rasterizer state.
+    pub(crate) rasterizer: RasterizerDesc,
+    /// Depth, stencil, and depth-bounds state.
+    pub(crate) depth_stencil: DepthStencilDesc,
+    /// Primitive topology class (`D3D12_PRIMITIVE_TOPOLOGY_TYPE`).
+    pub(crate) topology_type: i32,
+    /// Number of active render-target formats in `rtv_formats`.
+    pub(crate) num_render_targets: u32,
+    /// Render-target `DXGI_FORMAT` values.
+    pub(crate) rtv_formats: [u32; 8],
+    /// Depth-stencil `DXGI_FORMAT` value.
+    pub(crate) dsv_format: u32,
+    /// MSAA sample count.
+    pub(crate) sample_count: u32,
+    /// MSAA sample quality level.
+    pub(crate) sample_quality: u32,
+}
+
 /// Root signature and compiled pipeline creation (`docs/backend.md`, step 4).
 #[allow(dead_code)]
 pub(crate) trait HostPipelines: Send + Sync {
@@ -405,6 +580,14 @@ pub(crate) trait HostPipelines: Send + Sync {
         &self,
         root: &Self::RootSignature,
         bytecode: &[u8],
+    ) -> Result<Self::PipelineState, Self::PipelineError>;
+
+    /// Compiles/creates a graphics or mesh pipeline state from `root` and
+    /// `desc`.
+    fn create_graphics_pipeline(
+        &self,
+        root: &Self::RootSignature,
+        desc: &GraphicsPipelineDesc<'_>,
     ) -> Result<Self::PipelineState, Self::PipelineError>;
 }
 
@@ -1685,13 +1868,25 @@ mod command_tests {
 
 #[cfg(test)]
 mod pipeline_tests {
-    use super::HostPipelines;
+    use super::{
+        BlendDesc, DepthStencilDesc, GraphicsPipelineDesc, GraphicsPipelineStages, HostPipelines,
+        InputElementDesc, RasterizerDesc,
+    };
     use std::sync::Mutex;
 
     #[derive(Debug, PartialEq, Eq)]
     enum Op {
-        CreateRootSignature(Vec<u8>),
-        CreateComputePipeline { root: usize, bytecode: Vec<u8> },
+        RootSignature(Vec<u8>),
+        ComputePipeline { root: usize, bytecode: Vec<u8> },
+        GraphicsPipeline {
+            root: usize,
+            mesh: bool,
+            stage_len: usize,
+            ps_len: usize,
+            depth_bounds: bool,
+            inputs: usize,
+            rtv_count: u32,
+        },
     }
 
     #[derive(Default)]
@@ -1708,16 +1903,37 @@ mod pipeline_tests {
             self.ops
                 .lock()
                 .unwrap()
-                .push(Op::CreateRootSignature(blob.to_vec()));
+                .push(Op::RootSignature(blob.to_vec()));
             Ok(blob.len())
         }
 
         fn create_compute_pipeline(&self, root: &usize, bytecode: &[u8]) -> Result<usize, ()> {
-            self.ops.lock().unwrap().push(Op::CreateComputePipeline {
+            self.ops.lock().unwrap().push(Op::ComputePipeline {
                 root: *root,
                 bytecode: bytecode.to_vec(),
             });
             Ok(*root + bytecode.len())
+        }
+
+        fn create_graphics_pipeline(
+            &self,
+            root: &usize,
+            desc: &GraphicsPipelineDesc<'_>,
+        ) -> Result<usize, ()> {
+            let (mesh, stage_len, inputs) = match desc.stages {
+                GraphicsPipelineStages::Vertex { vs, inputs, .. } => (false, vs.len(), inputs.len()),
+                GraphicsPipelineStages::Mesh { ms } => (true, ms.len(), 0),
+            };
+            self.ops.lock().unwrap().push(Op::GraphicsPipeline {
+                root: *root,
+                mesh,
+                stage_len,
+                ps_len: desc.ps.len(),
+                depth_bounds: desc.depth_stencil.depth_bounds_test_enable,
+                inputs,
+                rtv_count: desc.num_render_targets,
+            });
+            Ok(*root + stage_len + desc.ps.len())
         }
     }
 
@@ -1727,15 +1943,91 @@ mod pipeline_tests {
         let root = host.create_root_signature(&[1, 2, 3, 4]).unwrap();
         let pso = host.create_compute_pipeline(&root, &[9, 8, 7]).unwrap();
 
+        let inputs = [InputElementDesc {
+            semantic_name: c"POSITION",
+            semantic_index: 0,
+            format: 6,
+            input_slot: 0,
+            aligned_byte_offset: 0,
+            per_instance: false,
+            instance_data_step_rate: 0,
+        }];
+        let gfx_pso = host
+            .create_graphics_pipeline(
+                &root,
+                &GraphicsPipelineDesc {
+                    stages: GraphicsPipelineStages::Vertex {
+                        vs: &[10, 11],
+                        gs: &[],
+                        inputs: &inputs,
+                        strip_cut: 0,
+                    },
+                    ps: &[12, 13, 14],
+                    blend: BlendDesc::default(),
+                    sample_mask: u32::MAX,
+                    rasterizer: RasterizerDesc::default(),
+                    depth_stencil: DepthStencilDesc::default(),
+                    topology_type: 3,
+                    num_render_targets: 1,
+                    rtv_formats: [28, 0, 0, 0, 0, 0, 0, 0],
+                    dsv_format: 0,
+                    sample_count: 1,
+                    sample_quality: 0,
+                },
+            )
+            .unwrap();
+        let mesh_pso = host
+            .create_graphics_pipeline(
+                &root,
+                &GraphicsPipelineDesc {
+                    stages: GraphicsPipelineStages::Mesh { ms: &[20, 21, 22, 23] },
+                    ps: &[24],
+                    blend: BlendDesc::default(),
+                    sample_mask: u32::MAX,
+                    rasterizer: RasterizerDesc::default(),
+                    depth_stencil: DepthStencilDesc {
+                        depth_bounds_test_enable: true,
+                        ..Default::default()
+                    },
+                    topology_type: 3,
+                    num_render_targets: 2,
+                    rtv_formats: [28, 28, 0, 0, 0, 0, 0, 0],
+                    dsv_format: 40,
+                    sample_count: 1,
+                    sample_quality: 0,
+                },
+            )
+            .unwrap();
+
         assert_eq!(root, 4);
         assert_eq!(pso, 7);
+        assert_eq!(gfx_pso, 9);
+        assert_eq!(mesh_pso, 9);
         assert_eq!(
             &*host.ops.lock().unwrap(),
             &[
-                Op::CreateRootSignature(vec![1, 2, 3, 4]),
-                Op::CreateComputePipeline {
+                Op::RootSignature(vec![1, 2, 3, 4]),
+                Op::ComputePipeline {
                     root: 4,
                     bytecode: vec![9, 8, 7],
+                },
+                Op::GraphicsPipeline {
+                    root: 4,
+                    mesh: false,
+                    stage_len: 2,
+                    ps_len: 3,
+                    depth_bounds: false,
+                    inputs: 1,
+                    rtv_count: 1,
+                },
+                Op::GraphicsPipeline {
+                    root: 4,
+                    mesh: true,
+                    stage_len: 4,
+                    ps_len: 1,
+                    depth_bounds: true,
+                    inputs: 0,
+                    rtv_count: 2,
                 },
             ]
         );

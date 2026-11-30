@@ -7,6 +7,7 @@
 mod calls;
 mod descriptors;
 mod flight;
+mod pipelines;
 #[cfg(test)]
 mod present_probe;
 pub(crate) mod same_copy;
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use crate::backend::{
     BackendKind, BufferState, ClearRect, HostBackend, HostCommands, HostCompute, HostExecution,
-    HostGpu, HostGraphics, HostGraphicsBindings, HostMemory, HostPipelines, HostPresent, HostRect,
+    HostGpu, HostGraphics, HostGraphicsBindings, HostMemory, HostPresent, HostRect,
     HostRenderTargets, HostTextures, IndexBufferView, TextureBox, TextureCopyLocation,
     TextureState, TitleBuffer, VertexBufferView, Viewport,
 };
@@ -7719,35 +7720,6 @@ impl HostMemory for Host {
         }
         // SAFETY: caller upholds `[address, address + len)` alignment and ownership.
         unsafe { crate::alias::remap_title_buffer(self, address, len, preserve_contents) }
-    }
-}
-
-impl HostPipelines for Host {
-    type RootSignature = ID3D12RootSignature;
-    type PipelineState = ID3D12PipelineState;
-    type PipelineError = windows::core::Error;
-
-    fn create_root_signature(&self, blob: &[u8]) -> windows::core::Result<ID3D12RootSignature> {
-        // SAFETY: `blob` contains serialized root signature bytes or embedded container bytes.
-        unsafe { self.device.CreateRootSignature(0, blob) }
-    }
-
-    fn create_compute_pipeline(
-        &self,
-        root: &ID3D12RootSignature,
-        bytecode: &[u8],
-    ) -> windows::core::Result<ID3D12PipelineState> {
-        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            // SAFETY: a borrowed pointer the description never releases.
-            pRootSignature: unsafe { std::mem::transmute_copy(root) },
-            CS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: bytecode.as_ptr().cast(),
-                BytecodeLength: bytecode.len(),
-            },
-            ..Default::default()
-        };
-        // SAFETY: `desc` points to `root` and `bytecode` for the duration of the call.
-        unsafe { self.device.CreateComputePipelineState(&desc) }
     }
 }
 

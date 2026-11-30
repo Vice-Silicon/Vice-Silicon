@@ -17,7 +17,10 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, PCSTR};
 
 use super::{Shader, Translated};
-use crate::backend::{HostGpu, HostPipelines};
+use crate::backend::{
+    BlendDesc, DepthStencilDesc, GraphicsPipelineDesc, GraphicsPipelineStages, HostGpu,
+    HostPipelines, InputElementDesc, RasterizerDesc, RenderTargetBlendDesc, StencilOpDesc,
+};
 use crate::host::host;
 
 /// A stream's graphics state, owned (the title's stream lives only for the
@@ -845,23 +848,36 @@ impl HostPipeline {
             return refuse("non-provoking vertex values in a mesh pipeline");
         }
         if mesh.is_some() {
-            let name = super::library::name(
-                "mesh",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
-                &state,
+            let ms_bytes = code_bytes(&code(0));
+            let ps_bytes = code_bytes(&code(1));
+            let name = super::library::name("mesh", &root_blob, &[&ms_bytes, &ps_bytes], &state);
+            let backend_desc = backend_graphics_desc(
+                GraphicsPipelineStages::Mesh { ms: &ms_bytes },
+                &ps_bytes,
+                g,
+                depth_with_bounds.is_some(),
             );
             let ms = Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, code(0));
             let made = match depth_with_bounds {
                 Some(depth) => stream_pipeline(
-                    &host.device, &root, ms, code(1), g,
+                    host,
+                    &root,
+                    ms,
+                    code(1),
+                    g,
                     Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, depth),
                     &name,
+                    &backend_desc,
                 ),
                 None => stream_pipeline(
-                    &host.device, &root, ms, code(1), g,
+                    host,
+                    &root,
+                    ms,
+                    code(1),
+                    g,
                     Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth),
                     &name,
+                    &backend_desc,
                 ),
             };
             let pso = match made {
@@ -946,11 +962,20 @@ impl HostPipeline {
             SampleDesc: g.samples,
             ..Default::default()
         };
-        let name = super::library::name(
-            "graphics",
-            &root_blob,
-            &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs],
-            &state,
+        let vs_bytes = code_bytes(&code(0));
+        let ps_bytes = code_bytes(&code(1));
+        let name = super::library::name("graphics", &root_blob, &[&vs_bytes, &ps_bytes, &gs], &state);
+        let backend_inputs = backend_input_elements(g);
+        let backend_desc = backend_graphics_desc(
+            GraphicsPipelineStages::Vertex {
+                vs: &vs_bytes,
+                gs: &gs,
+                inputs: &backend_inputs,
+                strip_cut: desc.IBStripCutValue.0,
+            },
+            &ps_bytes,
+            g,
+            depth_with_bounds.is_some(),
         );
         let started = std::time::Instant::now();
         let made = if let Some(depth) = depth_with_bounds {
@@ -964,17 +989,21 @@ impl HostPipeline {
                 ),
             };
             stream_pipeline(
-                &host.device, &root, vertex, desc.PS, g,
+                host,
+                &root,
+                vertex,
+                desc.PS,
+                g,
                 Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, depth),
                 &name,
+                &backend_desc,
             )
         } else {
             super::library::pipeline(
                 &name,
                 // SAFETY: the description points at live data.
                 |library, name| unsafe { library.LoadGraphicsPipeline(name, &desc) },
-                // SAFETY: as above.
-                || unsafe { host.device.CreateGraphicsPipelineState(&desc) },
+                || host.create_graphics_pipeline(&root, &backend_desc),
             )
         };
         let pso = match made {
@@ -1042,14 +1071,16 @@ struct VertexStream {
 }
 
 /// The stream form used by mesh pipelines and vertex pipelines with depth bounds.
+#[allow(clippy::too_many_arguments)]
 fn stream_pipeline<S, D>(
-    device: &ID3D12Device,
+    host: &crate::host::Host,
     root: &ID3D12RootSignature,
     stages: S,
     ps: D3D12_SHADER_BYTECODE,
     g: &GraphicsState,
     depth: Sub<D>,
     name: &str,
+    backend_desc: &GraphicsPipelineDesc<'_>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     #[repr(C)]
     struct Stream<S, D> {
@@ -1086,14 +1117,102 @@ fn stream_pipeline<S, D>(
         SizeInBytes: size_of_val(&stream),
         pPipelineStateSubobjectStream: (&raw mut stream).cast(),
     };
-    let device = device.cast::<ID3D12Device2>()?;
     super::library::pipeline(
         name,
         // SAFETY: the stream holds whole subobjects pointing at live data.
         |library, name| unsafe { library.LoadPipeline(name, &desc) },
-        // SAFETY: as above.
-        || unsafe { device.CreatePipelineState(&desc) },
+        || host.create_graphics_pipeline(root, backend_desc),
     )
+}
+
+fn backend_input_elements(g: &GraphicsState) -> Vec<InputElementDesc<'_>> {
+    g.inputs
+        .iter()
+        .zip(&g.names)
+        .map(|(e, name)| InputElementDesc {
+            semantic_name: name.as_c_str(),
+            semantic_index: e.SemanticIndex,
+            format: e.Format.0 as u32,
+            input_slot: e.InputSlot,
+            aligned_byte_offset: e.AlignedByteOffset,
+            per_instance: e.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
+            instance_data_step_rate: e.InstanceDataStepRate,
+        })
+        .collect()
+}
+
+fn backend_graphics_desc<'a>(
+    stages: GraphicsPipelineStages<'a>,
+    ps: &'a [u8],
+    g: &GraphicsState,
+    depth_bounds_test_enable: bool,
+) -> GraphicsPipelineDesc<'a> {
+    let blend = host_blend(&g.blend, &g.targets);
+    let mut render_targets = [RenderTargetBlendDesc::default(); 8];
+    for (dst, src) in render_targets.iter_mut().zip(&blend.RenderTarget) {
+        *dst = RenderTargetBlendDesc {
+            blend_enable: src.BlendEnable.as_bool(),
+            logic_op_enable: src.LogicOpEnable.as_bool(),
+            src_blend: src.SrcBlend.0,
+            dst_blend: src.DestBlend.0,
+            blend_op: src.BlendOp.0,
+            src_blend_alpha: src.SrcBlendAlpha.0,
+            dst_blend_alpha: src.DestBlendAlpha.0,
+            blend_op_alpha: src.BlendOpAlpha.0,
+            logic_op: src.LogicOp.0,
+            write_mask: src.RenderTargetWriteMask,
+        };
+    }
+    let stencil = |op: &D3D12_DEPTH_STENCILOP_DESC| StencilOpDesc {
+        fail_op: op.StencilFailOp.0,
+        depth_fail_op: op.StencilDepthFailOp.0,
+        pass_op: op.StencilPassOp.0,
+        func: op.StencilFunc.0,
+    };
+    let mut rtv_formats = [0u32; 8];
+    for (dst, src) in rtv_formats.iter_mut().zip(&g.targets.RTFormats) {
+        *dst = src.0 as u32;
+    }
+    GraphicsPipelineDesc {
+        stages,
+        ps,
+        blend: BlendDesc {
+            alpha_to_coverage_enable: blend.AlphaToCoverageEnable.as_bool(),
+            independent_blend_enable: blend.IndependentBlendEnable.as_bool(),
+            render_targets,
+        },
+        sample_mask: g.sample_mask,
+        rasterizer: RasterizerDesc {
+            fill_mode: g.rasterizer.FillMode.0,
+            cull_mode: g.rasterizer.CullMode.0,
+            front_counter_clockwise: g.rasterizer.FrontCounterClockwise.as_bool(),
+            depth_bias: g.rasterizer.DepthBias,
+            depth_bias_clamp: g.rasterizer.DepthBiasClamp,
+            slope_scaled_depth_bias: g.rasterizer.SlopeScaledDepthBias,
+            depth_clip_enable: g.rasterizer.DepthClipEnable.as_bool(),
+            multisample_enable: g.rasterizer.MultisampleEnable.as_bool(),
+            antialiased_line_enable: g.rasterizer.AntialiasedLineEnable.as_bool(),
+            forced_sample_count: g.rasterizer.ForcedSampleCount,
+            conservative_raster: g.rasterizer.ConservativeRaster.0,
+        },
+        depth_stencil: DepthStencilDesc {
+            depth_enable: g.depth.DepthEnable.as_bool(),
+            depth_write_mask: g.depth.DepthWriteMask.0,
+            depth_func: g.depth.DepthFunc.0,
+            stencil_enable: g.depth.StencilEnable.as_bool(),
+            stencil_read_mask: g.depth.StencilReadMask,
+            stencil_write_mask: g.depth.StencilWriteMask,
+            front_face: stencil(&g.depth.FrontFace),
+            back_face: stencil(&g.depth.BackFace),
+            depth_bounds_test_enable,
+        },
+        topology_type: host_topology(g).0,
+        num_render_targets: g.targets.NumRenderTargets,
+        rtv_formats,
+        dsv_format: g.depth_format.0 as u32,
+        sample_count: g.samples.Count,
+        sample_quality: g.samples.Quality,
+    }
 }
 
 /// The bytes of shader code (none for an absent stage).
