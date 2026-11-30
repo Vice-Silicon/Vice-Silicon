@@ -3673,23 +3673,34 @@ mod slot_index_tests {
     fn moves_stay_cheap_when_one_resource_fills_thousands_of_slots() {
         const N: u32 = 10_000;
         let (a, b, c, d) = (0xa, 0xb, 0xc, 0xd);
-        let mut by = SlotIndex::default();
-        let started = std::time::Instant::now();
-        for i in 0..N {
-            by.moved(i, None, Some(a));
-        }
-        for i in 0..N {
-            by.moved(i, Some(a), Some(b));
-        }
-        for i in (0..N).rev() {
-            by.moved(i, Some(b), Some(a));
-        }
-        let took = started.elapsed();
+        // Every slot onto `a`, over to `b` and back: the time of `3 n` moves.
+        let moves = |n: u32| {
+            let mut by = SlotIndex::default();
+            let started = std::time::Instant::now();
+            for i in 0..n {
+                by.moved(i, None, Some(a));
+            }
+            for i in 0..n {
+                by.moved(i, Some(a), Some(b));
+            }
+            for i in (0..n).rev() {
+                by.moved(i, Some(b), Some(a));
+            }
+            (by, started.elapsed())
+        };
+        // Eight times the slots must take about eight times as long, not
+        // 64 as a scan of each resource's slots would. A ratio, not a time,
+        // so a busy machine (the suite in parallel) does not fail it; the
+        // best of three runs of each size takes out one-off stalls.
+        let best = |n: u32| (0..3).map(|_| moves(n).1).min().unwrap();
+        let (small, large) = (best(4_000), best(32_000));
+        let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-6);
+        assert!(ratio < 32.0, "8x the slots took {ratio:.1}x as long ({small:?} then {large:?})");
+        let (mut by, _) = moves(N);
         let mut held = by.slots(a).to_vec();
         held.sort_unstable();
         assert_eq!(held, (0..N).collect::<Vec<_>>(), "every slot is back on a, once");
         assert!(by.slots(b).is_empty() && !by.0.contains_key(&b), "b is forgotten");
-        assert!(took < std::time::Duration::from_millis(250), "30,000 moves took {took:?}");
 
         by.moved(5, Some(a), Some(a));
         assert_eq!(by.slots(a).len(), N as usize, "the same again is kept once");
