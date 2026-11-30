@@ -893,13 +893,27 @@ struct Resource {
     heap_flags: u32,
     backing: Backing,
     /// Textures also live on the host GPU (decision 0007), made on first use
-    /// ([`Resource::host`]); buffers do not yet. `None`: not made (yet, or
-    /// given up by [`evict`]); `Some(None)`: the host refused it.
+    /// ([`Resource::host`]); buffers do not yet.
     #[cfg(windows)]
-    host: std::sync::Mutex<Option<Option<std::sync::Arc<HostTexture>>>>,
+    host: std::sync::Mutex<HostTextureState>,
     /// The creation's initial state and clear value, for the host texture.
     #[cfg(windows)]
     made_with: (u32, Option<[u32; 5]>),
+}
+
+#[cfg(windows)]
+enum HostTextureState {
+    Unmade,
+    RetryAt(u64),
+    Retrying,
+    Unavailable,
+    Ready(std::sync::Arc<HostTexture>),
+}
+
+#[cfg(windows)]
+enum HostTextureFailure {
+    OutOfMemory,
+    Unavailable,
 }
 
 /// A title texture's host copy and the state it is in. The title's barriers
@@ -1295,7 +1309,7 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
         return None;
     }
-    resource(this).host.lock().unwrap_or_else(|e| e.into_inner()).clone().flatten()
+    made(resource(this))
 }
 
 /// A title texture's host copy, shared, for a list to hold.
@@ -1512,8 +1526,8 @@ fn shared_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
-) -> Option<std::sync::Arc<HostTexture>> {
-    let d = host_desc(desc)?;
+) -> Result<std::sync::Arc<HostTexture>, HostTextureFailure> {
+    let d = host_desc(desc).ok_or(HostTextureFailure::Unavailable)?;
     let title_format = pc_format(desc.format);
     let key = memory_key(address, desc);
     let mut map = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
@@ -1531,7 +1545,7 @@ fn shared_texture(
             let info = unsafe { host.device.GetResourceAllocationInfo(0, &[t.texture.GetDesc()]) };
             SAVED.fetch_add(info.SizeInBytes, std::sync::atomic::Ordering::Relaxed);
         }
-        return live;
+        return Ok(t.clone());
     }
     // Host textures are made on first use, in any order: the new one takes
     // the uses of every title texture of the memory, so none replaces it.
@@ -1577,7 +1591,7 @@ fn shared_texture(
         }
         map.insert(k, std::sync::Arc::downgrade(&t));
     }
-    Some(t)
+    Ok(t)
 }
 
 /// Whether host texture `t` takes a title texture of host description
@@ -1604,8 +1618,7 @@ fn takes(t: &HostTexture, d: &ResourceDesc, title_format: u32) -> bool {
 #[cfg(windows)]
 fn current(this: This) -> bool {
     let r = resource(this);
-    let made = r.host.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let (Some(Some(h)), Some(k)) = (made, memory_key(r.data() as u64, &r.desc)) else {
+    let (Some(h), Some(k)) = (made(r), memory_key(r.data() as u64, &r.desc)) else {
         return true;
     };
     let map = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
@@ -1614,15 +1627,33 @@ fn current(this: This) -> bool {
         .is_none_or(|live| std::sync::Arc::ptr_eq(&live, &h))
 }
 
+#[cfg(all(windows, test))]
+thread_local! {
+    static TEST_HOST_TEXTURE_ERROR: std::cell::Cell<Option<HRESULT>> = const { std::cell::Cell::new(None) };
+    static TEST_HOST_TEXTURE_ATTEMPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static TEST_HOST_TEXTURE_CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static TEST_HOST_TEXTURE_DURING_CREATE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// A host texture of host description `d` in GPU memory, castable to
 /// [`castable`]'s formats (colour textures, through the enhanced-barrier
 /// creation; it starts in the common state) where the host takes that.
 #[cfg(windows)]
-fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<HostTexture> {
+fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Result<HostTexture, HostTextureFailure> {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     use windows::core::Interface;
-    let host = crate::host::host()?;
+    let host = crate::host::host().ok_or(HostTextureFailure::Unavailable)?;
+    #[cfg(test)]
+    let forced_error = {
+        TEST_HOST_TEXTURE_ATTEMPTS.set(TEST_HOST_TEXTURE_ATTEMPTS.get() + 1);
+        if let Some(check) = TEST_HOST_TEXTURE_DURING_CREATE.take() {
+            check();
+        }
+        TEST_HOST_TEXTURE_ERROR.take()
+    };
+    #[cfg(not(test))]
+    let forced_error: Option<HRESULT> = None;
     // The clear value names the format too: format, then color or depth
     // and stencil (5 words).
     let clear_value = (!clear.is_null()).then(|| {
@@ -1653,7 +1684,8 @@ fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<Ho
     // SAFETY: the description has the host layout (checked size).
     let plain = unsafe { std::ptr::from_ref(d).cast::<D3D12_RESOURCE_DESC>().read_unaligned() };
     let mut placement = None;
-    if clear_value.is_none()
+    if forced_error.is_none()
+        && clear_value.is_none()
         && crate::placement::fits(&host.device, &plain)
         && let Some((heap, p)) = crate::placement::place(&host.device, &plain)
     {
@@ -1692,7 +1724,8 @@ fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<Ho
             }
         }
     }
-    if texture.is_none()
+    if forced_error.is_none()
+        && texture.is_none()
         && !castable_formats.is_empty()
         && let Ok(device) = host.device.cast::<ID3D12Device10>()
     {
@@ -1727,21 +1760,31 @@ fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<Ho
         castable_formats.clear();
         // SAFETY: the description has the host layout (checked size, same
         // fields); the out pointer is ours.
-        let made = unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                std::ptr::from_ref(d).cast(),
-                D3D12_RESOURCE_STATES(initial as i32),
-                clear_value,
-                &mut texture,
-            )
+        let made = if let Some(hr) = forced_error {
+            Err(windows::core::Error::from_hresult(windows::core::HRESULT(hr)))
+        } else {
+            // SAFETY: as above.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    std::ptr::from_ref(d).cast(),
+                    D3D12_RESOURCE_STATES(initial as i32),
+                    clear_value,
+                    &mut texture,
+                )
+            }
         };
         if let Err(e) = made {
             tracing::warn!(error = %e, desc = ?d, "no host texture");
+            return Err(if e.code().0 == E_OUTOFMEMORY {
+                HostTextureFailure::OutOfMemory
+            } else {
+                HostTextureFailure::Unavailable
+            });
         }
     }
-    let texture = texture?;
+    let texture = texture.ok_or(HostTextureFailure::Unavailable)?;
     crate::host::name(&texture, || {
         // Its address, for the lifetime notes (`life`) of a freed one.
         format!("texture {}x{} f{} flags {:#x} @{:#x}", d.width, d.height, d.format, d.flags, texture.as_raw() as usize)
@@ -1749,7 +1792,7 @@ fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<Ho
     let initial = crate::host::legal_state(&texture, initial);
     let mut t = HostTexture::new(texture, initial, castable_formats);
     t.placement = placement;
-    Some(t)
+    Ok(t)
 }
 
 /// A plain description plus the sampler feedback region (none).
@@ -1810,16 +1853,53 @@ impl Resource {
     /// textures made on first use").
     #[cfg(windows)]
     fn host(&self) -> Option<std::sync::Arc<HostTexture>> {
-        if let Some(made) = self.host.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-            return made;
-        }
+        let retry = {
+            let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
+            match &*host {
+                HostTextureState::Ready(texture) => return Some(texture.clone()),
+                HostTextureState::Unavailable | HostTextureState::Retrying => return None,
+                HostTextureState::RetryAt(at) => {
+                    if host_texture_clock() < *at {
+                        return None;
+                    }
+                    *host = HostTextureState::Retrying;
+                    true
+                }
+                HostTextureState::Unmade => false,
+            }
+        };
         // Made without the lock held (`shared_texture` takes the memory
         // maps, which `evict` holds while it takes this lock).
         let (state, clear) = self.made_with;
         let clear = clear.as_ref().map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast());
         let made = shared_texture(self.data() as u64, &self.desc, state, clear);
         // A texture made meanwhile by another thread is the memory's too.
-        self.host.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(made).clone()
+        let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        if let HostTextureState::Ready(texture) = &*host {
+            return Some(texture.clone());
+        }
+        // An older first attempt may finish while a retry is claiming the
+        // same resource. Let its success stand, but keep the retry's claim
+        // if the older attempt failed.
+        let owns_attempt = matches!(
+            (&*host, retry),
+            (HostTextureState::Unmade, false) | (HostTextureState::Retrying, true)
+        );
+        match made {
+            Ok(texture) => {
+                *host = HostTextureState::Ready(texture.clone());
+                Some(texture)
+            }
+            Err(HostTextureFailure::OutOfMemory) if owns_attempt => {
+                *host = HostTextureState::RetryAt(host_texture_clock().saturating_add(HOST_TEXTURE_RETRY_MS));
+                None
+            }
+            Err(HostTextureFailure::Unavailable) if owns_attempt => {
+                *host = HostTextureState::Unavailable;
+                None
+            }
+            Err(_) => None,
+        }
     }
 
     fn data(&self) -> *mut u8 {
@@ -1856,7 +1936,23 @@ fn resource<'a>(this: This) -> &'a Resource {
 /// A title texture's host texture if it is made.
 #[cfg(windows)]
 fn made(r: &Resource) -> Option<std::sync::Arc<HostTexture>> {
-    r.host.lock().unwrap_or_else(|e| e.into_inner()).clone().flatten()
+    match &*r.host.lock().unwrap_or_else(|e| e.into_inner()) {
+        HostTextureState::Ready(texture) => Some(texture.clone()),
+        _ => None,
+    }
+}
+
+/// Allow time for other host resources to retire without requiring a new present.
+#[cfg(windows)]
+const HOST_TEXTURE_RETRY_MS: u64 = 250;
+
+#[cfg(windows)]
+fn host_texture_clock() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = TEST_HOST_TEXTURE_CLOCK.get() {
+        return now;
+    }
+    now_ms()
 }
 
 /// Milliseconds since the first call: host textures' and host copies' use
@@ -2463,8 +2559,8 @@ fn give_up(gone: &[Owned], frame: u64) -> (u64, u64) {
     for (t, owners) in gone {
         for &r in owners.iter().filter(|r| live.contains(r)) {
             let mut h = resource(r as This).host.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(&*h, Some(Some(x)) if std::sync::Arc::ptr_eq(x, t)) {
-                *h = None;
+            if matches!(&*h, HostTextureState::Ready(x) if std::sync::Arc::ptr_eq(x, t)) {
+                *h = HostTextureState::Unmade;
             }
         }
         if let Some(k) = t.key {
@@ -2512,7 +2608,7 @@ fn hand_out_resource(
         heap_flags,
         backing,
         #[cfg(windows)]
-        host: std::sync::Mutex::new(None),
+        host: std::sync::Mutex::new(HostTextureState::Unmade),
         // The clear value names the format too: format, then color or
         // depth and stencil (5 words), kept for when the texture is made.
         #[cfg(windows)]
@@ -3308,6 +3404,9 @@ pub(crate) fn test_texture_2d(width: u32, height: u32, format: u32, flags: u32) 
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    mod placed_oom;
+
     use super::*;
     #[cfg(windows)]
     use crate::backend::HostGpu;
