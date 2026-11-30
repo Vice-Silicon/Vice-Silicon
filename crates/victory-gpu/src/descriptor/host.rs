@@ -2668,12 +2668,22 @@ impl HostHeap {
         // ran the host out of memory (run b2).
         let at_once = placed_at_once();
         let later = !for_draw && defer_placed(&view, at_once);
+        // `VICTORY_LIST_FAST`: the host view is made before the slot lock
+        // is taken again, in a descriptor of this thread's, and copied into
+        // the slot under it. Making it (the texture's host copy asked, its
+        // description read, the view written) is most of what a draw did
+        // under the heap's one slot lock, which every title thread making
+        // slots waits for.
+        let mut premade = None;
         if !later {
             // What the view needs (the texture it views, the copy of the
             // memory) is made without the slot lock, which title threads
             // binding and writing views wait on (run evict5).
             drop(slot);
             prepare(&view);
+            if !self.sampler && crate::list_copies::on() {
+                premade = scratch_view().map(|at| (make_marked(&view, at), at));
+            }
             let waited = crate::title_split::wait(crate::title_split::Wait::Made);
             slot = self.made.one(index);
             drop(waited);
@@ -2710,6 +2720,22 @@ impl HostHeap {
             self.set_made_nonzero(index, true);
             let (kept, mark) = if later {
                 (None, None)
+            } else if let Some(((kept, mark), at)) = premade {
+                if kept.is_some()
+                    && let Some(host) = host()
+                {
+                    // SAFETY: a slot of our heap and a descriptor of this
+                    // thread's, both of views.
+                    unsafe {
+                        host.device.CopyDescriptorsSimple(
+                            1,
+                            self.cpu(index),
+                            at,
+                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        )
+                    };
+                }
+                (kept, mark)
             } else {
                 make_marked(&view, self.cpu(index))
             };
@@ -4057,6 +4083,35 @@ thread_local! {
     /// The view-mark entry of the unordered buffer view [`make`] last made
     /// on this thread ([`make_marked`]).
     static MARK: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// [`scratch_view`]'s heap.
+    static SCRATCH: std::cell::OnceCell<Option<(ID3D12DescriptorHeap, D3D12_CPU_DESCRIPTOR_HANDLE)>> =
+        const { std::cell::OnceCell::new() };
+}
+
+/// A view descriptor of this thread's, outside any shader-visible heap: a
+/// view is made there without a lock, then copied into its slot under it.
+fn scratch_view() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    SCRATCH.with(|s| {
+        s.get_or_init(|| {
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            };
+            // SAFETY: plain creation and a query of the heap made.
+            let heap: ID3D12DescriptorHeap =
+                unsafe { host()?.device.CreateDescriptorHeap(&desc) }.ok()?;
+            // SAFETY: a live heap.
+            let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+            Some((heap, at))
+        })
+        .as_ref()
+        .map(|(_, at)| *at)
+    })
 }
 
 /// [`make`], and the view-mark entry of the view if it is an unordered
