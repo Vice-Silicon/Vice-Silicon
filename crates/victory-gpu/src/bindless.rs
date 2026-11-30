@@ -577,7 +577,9 @@ impl ActiveWord {
 }
 
 struct Inner {
-    slots: HashMap<u32, Seen, Hashing>,
+    /// What each slot views, by slot index (pages of neighbouring slots: a
+    /// sync updates them side by side, see [`crate::slot_table`]).
+    slots: crate::slot_table::SlotTable<Seen>,
     ranges: RangesMap<Range, (u32, Arc<Shadow>)>,
     /// Per title texture, the slots viewing it: an entry names its slots, so
     /// releasing the texture ([`Inner::forget`]) does not search the heap.
@@ -760,7 +762,7 @@ impl Default for Inner {
 impl Inner {
     fn new(fast: bool, quick_maps: bool, disjoint_spans: bool) -> Self {
         Inner {
-            slots: HashMap::with_hasher(Hashing::new(quick_maps)),
+            slots: crate::slot_table::SlotTable::new(quick_maps),
             ranges: RangesMap::new(quick_maps),
             textures: BTreeMap::new(),
             hulls: Vec::new(),
