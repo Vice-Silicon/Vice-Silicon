@@ -2601,6 +2601,17 @@ impl HostHeap {
         {
             return Some(view);
         }
+        // No view there (never written, another kind of record, or the view
+        // of a resource the title released) over a slot already made empty:
+        // the lock below would find nothing to read and nothing to change.
+        // Tables reach such slots at every draw, and that lock is the
+        // heap's one (`VICTORY_LIST_FAST`).
+        if crate::list_copies::on()
+            && self.made.get(index) == Some(0)
+            && (tag != VIEW_TAG || view_at(i, generation).is_none())
+        {
+            return None;
+        }
         let waited = crate::title_split::wait(crate::title_split::Wait::Made);
         let mut slot = self.made.one(index);
         drop(waited);
