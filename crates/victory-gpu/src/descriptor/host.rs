@@ -3429,32 +3429,83 @@ impl std::ops::Deref for Holds {
 }
 
 /// The slots holding each resource (raw pointer): most are held by one or a
-/// few.
+/// few, but in a world scene one resource can fill thousands (a shadow arena
+/// buffer under every buffer view), so a resource's slots also keep their
+/// positions once there are more than [`Slots::FEW`]: a move is then O(1)
+/// instead of a scan. With scans, about 11,000 moves a frame took 170-380 ms
+/// of a 16 GB M1 Pro's frame.
 #[derive(Default)]
-struct SlotIndex(std::collections::HashMap<usize, Vec<u32>>);
+struct SlotIndex(std::collections::HashMap<usize, Slots>);
+
+/// One resource's slots, unsorted, with their positions in `list` once it
+/// grows past [`Slots::FEW`].
+#[derive(Default)]
+struct Slots {
+    list: Vec<u32>,
+    at: Option<std::collections::HashMap<u32, u32>>,
+}
+
+impl Slots {
+    /// Up to this many, a scan of `list` is cheaper than a map.
+    const FEW: usize = 32;
+
+    fn position(&self, index: u32) -> Option<usize> {
+        match &self.at {
+            Some(at) => at.get(&index).map(|&p| p as usize),
+            None => self.list.iter().position(|&i| i == index),
+        }
+    }
+
+    fn insert(&mut self, index: u32) {
+        if self.position(index).is_some() {
+            return;
+        }
+        self.list.push(index);
+        match &mut self.at {
+            Some(at) => {
+                at.insert(index, (self.list.len() - 1) as u32);
+            }
+            None if self.list.len() > Self::FEW => {
+                self.at = Some(self.list.iter().enumerate().map(|(p, &i)| (i, p as u32)).collect());
+            }
+            None => {}
+        }
+    }
+
+    fn remove(&mut self, index: u32) {
+        let Some(p) = self.position(index) else {
+            return;
+        };
+        self.list.swap_remove(p);
+        if let Some(at) = &mut self.at {
+            at.remove(&index);
+            if let Some(&moved) = self.list.get(p) {
+                at.insert(moved, p as u32);
+            }
+            if self.list.len() <= Self::FEW / 2 {
+                self.at = None;
+            }
+        }
+    }
+}
 
 impl SlotIndex {
     fn moved(&mut self, index: u32, old: Option<usize>, new: Option<usize>) {
         if let Some(old) = old
             && let std::collections::hash_map::Entry::Occupied(mut e) = self.0.entry(old)
         {
-            if let Some(at) = e.get().iter().position(|&i| i == index) {
-                e.get_mut().swap_remove(at);
-            }
-            if e.get().is_empty() {
+            e.get_mut().remove(index);
+            if e.get().list.is_empty() {
                 e.remove();
             }
         }
         if let Some(new) = new {
-            let slots = self.0.entry(new).or_default();
-            if !slots.contains(&index) {
-                slots.push(index);
-            }
+            self.0.entry(new).or_default().insert(index);
         }
     }
 
     fn slots(&self, resource: usize) -> &[u32] {
-        self.0.get(&resource).map_or(&[], Vec::as_slice)
+        self.0.get(&resource).map_or(&[], |s| s.list.as_slice())
     }
 }
 
@@ -3482,6 +3533,45 @@ mod slot_index_tests {
         assert!(!by.0.contains_key(&0xa), "and it is forgotten");
         by.moved(7, Some(0xb), Some(0xb));
         assert_eq!(sorted(&by, 0xb), [3, 7], "the same again is kept once");
+    }
+
+    /// A resource held by thousands of slots (a shadow arena buffer viewed
+    /// by every buffer view in a world scene) must not make each move cost
+    /// a scan of its slots: with `Vec::position` and `Vec::contains`, about
+    /// 11,000 moves a frame took 170-380 ms of a 16 GB M1 Pro's frame.
+    #[test]
+    fn moves_stay_cheap_when_one_resource_fills_thousands_of_slots() {
+        const N: u32 = 10_000;
+        let (a, b, c, d) = (0xa, 0xb, 0xc, 0xd);
+        let mut by = SlotIndex::default();
+        let started = std::time::Instant::now();
+        for i in 0..N {
+            by.moved(i, None, Some(a));
+        }
+        for i in 0..N {
+            by.moved(i, Some(a), Some(b));
+        }
+        for i in (0..N).rev() {
+            by.moved(i, Some(b), Some(a));
+        }
+        let took = started.elapsed();
+        let mut held = by.slots(a).to_vec();
+        held.sort_unstable();
+        assert_eq!(held, (0..N).collect::<Vec<_>>(), "every slot is back on a, once");
+        assert!(by.slots(b).is_empty() && !by.0.contains_key(&b), "b is forgotten");
+        assert!(took < std::time::Duration::from_millis(250), "30,000 moves took {took:?}");
+
+        by.moved(5, Some(a), Some(a));
+        assert_eq!(by.slots(a).len(), N as usize, "the same again is kept once");
+
+        by.moved(N, None, Some(c));
+        by.moved(N, Some(c), None);
+        assert!(!by.0.contains_key(&c), "the last slot leaving c forgets c");
+
+        by.moved(N + 1, None, Some(d));
+        by.moved(7, Some(d), None); // d never held slot 7
+        assert_eq!(by.slots(d), [N + 1], "d keeps its own slot");
+        assert_eq!(by.slots(a).len(), N as usize, "and a still holds 7");
     }
 }
 
