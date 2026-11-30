@@ -41,6 +41,7 @@ mod round_mode;
 mod mesh;
 mod predicate;
 mod retry;
+mod root_views;
 mod thread_limits;
 #[cfg(test)]
 use barriers::split_wave_barriers;
@@ -1362,6 +1363,8 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let d = data.as_ref().ok_or("global store data")?;
         let vals = self.vgprs(inst, d, n)?;
+        // `VICTORY_BVH_BOUNDS`: whether a root view's offset is near it.
+        let mut bounded = None;
         let (memory, root) = if a.param == MEMORY {
             (Some(self.global_address(inst)?), None)
         } else {
@@ -1378,9 +1381,12 @@ impl<'a> Lower<'a> {
             match self.root_address(&src) {
                 Some((lo, hi)) => {
                     // As `raw_view`, looked up inside the guard below.
+                    let near = self.root_near(off);
                     let (lo, hi) = self.add64(lo, hi, off, false);
                     let mask = self.s.m.i32(0xFFFF);
-                    (Some((lo, self.s.m.bin(self.cur, Bin::And, hi, mask))), None)
+                    let hi = self.s.m.bin(self.cur, Bin::And, hi, mask);
+                    bounded = near;
+                    (Some((lo, hi)), None)
                 }
                 None => {
                     let h = self.handle((b, i), &src, false, (11 | 0x1000, 0))?;
@@ -1397,7 +1403,10 @@ impl<'a> Lower<'a> {
         // the lanes that write.
         let at = self.begin_guarded(guard);
         let (h, off) = match (memory, root) {
-            (Some((lo, hi)), _) => self.memory(lo, hi, 4 * u32::from(n), true, None),
+            (Some((lo, hi)), _) => {
+                let (hi, active) = self.root_bounded(bounded, hi, None);
+                self.memory(lo, hi, 4 * u32::from(n), true, active)
+            }
             (_, Some(r)) => r,
             _ => unreachable!(),
         };
@@ -2364,62 +2373,6 @@ impl<'a> Lower<'a> {
             &[h, row],
         );
         self.s.m.extract(entry, r, index % 4)
-    }
-
-    /// In a program that uses title memory, the address of the root SRV or
-    /// UAV a descriptor `src` is built around: `(lo, hi)`, `hi` cut to bits
-    /// 32-47. None for other descriptors and programs.
-    fn root_address(&mut self, src: &Source) -> Option<(V, V)> {
-        let Source::Built { address, .. } = src else {
-            return None;
-        };
-        let rp = self.x.native.layout.get(address.param)?;
-        let cbv = self.used_kind(src).is_some_and(|u| u.kind == ResourceType::Cbv);
-        if !self.root_memory || rp.root != RootType::Descriptor || cbv {
-            return None;
-        }
-        let lo = self.user_dword(address.param, 0);
-        let hi = self.user_dword(address.param, 1);
-        let mask = self.s.m.i32(0xFFFF);
-        Some((lo, self.s.m.bin(self.s.entry, Bin::And, hi, mask)))
-    }
-
-    /// A raw view `src` at byte offset `off` (`props` as [`Self::handle`]
-    /// takes them): its handle and the offset in it. A root view of a
-    /// program that uses title memory is title memory at the root address
-    /// plus the offset ([`Self::memory`]: `bytes` accessed, `write`, the
-    /// `active` lanes), so the access is bounds-checked (host root views
-    /// have no bounds) and sees the copies the program's other accesses see.
-    #[allow(clippy::too_many_arguments)]
-    fn raw_view(
-        &mut self,
-        site: Site,
-        src: &Source,
-        off: V,
-        bytes: u32,
-        props: (u32, u32),
-        write: bool,
-        active: Option<V>,
-    ) -> Result<(V, V), Why> {
-        let Some((lo, hi)) = self.root_address(src) else {
-            let read_end = (!write && bytes >= 4)
-                .then(|| self.s.m.int_value(off))
-                .flatten()
-                .and_then(|off| u32::try_from(off).ok())
-                .filter(|off| off.is_multiple_of(4))
-                .and_then(|off| off.checked_add(bytes));
-            let h = self.handle_access(site, src, false, props, read_end)?;
-            let off = match self.root_view_offset(src) {
-                Some(at) => self.s.m.bin(self.cur, Bin::Add, off, at),
-                None => off,
-            };
-            return Ok((h, off));
-        };
-        // The hardware adds the 32-bit offset to the 48-bit base.
-        let (lo, hi) = self.add64(lo, hi, off, false);
-        let mask = self.s.m.i32(0xFFFF);
-        let hi = self.s.m.bin(self.cur, Bin::And, hi, mask);
-        Ok(self.memory(lo, hi, bytes, write, active))
     }
 
     /// A dword of a lane mask as a number: the ballot of the lanes' bits,
@@ -4930,6 +4883,14 @@ impl<'a> Lower<'a> {
         let kind = self.used_kind(src);
         let c = self.cur;
         let (base, extra) = self.built_offset(src)?;
+        // `VICTORY_BVH_BOUNDS`: a header's size ([`Self::header_size`]).
+        let header_size = super::root_bounds()
+            && count == 1
+            && *offset == 4
+            && base == 0
+            && extra.is_none()
+            && matches!(soffset, Operand::Scalar { code: NULL, .. })
+            && matches!(kind, Some(u) if u.kind == ResourceType::Srv);
         let offset = &((*offset as u32).wrapping_add(base) as i32);
         let mut addr = self.s.m.i32(*offset as u32);
         if let Some(x) = extra {
@@ -4966,8 +4927,12 @@ impl<'a> Lower<'a> {
             && matches!(src, Source::Built { address, .. }
                 if self.x.native.layout.get(address.param).is_some_and(|p| p.root == RootType::Descriptor));
         if srv || root_uav {
+            let root = header_size && self.root_address(src).is_some();
             let (h, addr) = self.raw_view(site, src, addr, 4 * count, (11, 0), false, None)?;
-            for (k, x) in self.raw_run(h, addr, count).into_iter().enumerate() {
+            for (k, mut x) in self.raw_run(h, addr, count).into_iter().enumerate() {
+                if root {
+                    x = self.header_size(x);
+                }
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());

@@ -315,6 +315,7 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     // Only where programs run in halves does the rendezvous change them.
     let apart = options.host_wave32 && !options.halves_rendezvous;
     let cap_barriers = victory_shader::emit::cap_barriers_refused();
+    let root_bounds = victory_shader::emit::root_bounds();
     let limits = options.thread_limits;
     let first_meet = options.host_wave32 && options.halves_rendezvous && options.halves_first_meet;
     if !locks
@@ -324,12 +325,13 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         && !uav_level0
         && !apart
         && !cap_barriers
+        && !root_bounds
         && !limits
         && !first_meet
     {
         return build();
     }
-    static BUILDS: [OnceLock<[u8; 32]>; 4096] = [const { OnceLock::new() }; 4096];
+    static BUILDS: [OnceLock<[u8; 32]>; 8192] = [const { OnceLock::new() }; 8192];
     let n = usize::from(locks)
         | usize::from(bias) << 1
         | usize::from(narrow) << 2
@@ -341,7 +343,8 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         | usize::from(cap_barriers) << 8
         | usize::from(limits) << 9
         | usize::from(racy) << 10
-        | usize::from(first_meet) << 11;
+        | usize::from(first_meet) << 11
+        | usize::from(root_bounds) << 12;
     BUILDS[n].get_or_init(|| {
         let mut h = blake3::Hasher::new();
         h.update(build());
@@ -380,6 +383,9 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         }
         if limits {
             h.update(b"thread limits");
+        }
+        if root_bounds {
+            h.update(b"root view bounds");
         }
         *h.finalize().as_bytes()
     })

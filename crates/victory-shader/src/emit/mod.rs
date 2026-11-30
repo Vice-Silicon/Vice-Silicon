@@ -531,6 +531,51 @@ pub fn cap_barriers_refused() -> bool {
 #[cfg(test)]
 thread_local! {
     static CAP_BARRIERS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static ROOT_BOUNDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether accesses through the root views of a program that uses title
+/// memory stay near them, and a structure's size read from its header that
+/// cannot be one counts as none (`VICTORY_BVH_BOUNDS=1`, off by default).
+///
+/// The BVH builder (`XboxBvhBuilder.dll`'s programs) copies and refits
+/// structures through root views and offsets it reads from their headers.
+/// A structure that was written over (the title reads a new structure's
+/// compacted size a frame or two after asking, and our submissions land
+/// late) says it holds gigabytes, and the copy (`CopyForBVHUpdate`) then
+/// runs through every other structure's memory and, past 2 GiB, before it:
+/// on main some 600 to 900 missed pages and 30 to 70 missed 256 MiB regions
+/// a frame in the prologue cell, all over the address space. A miss makes
+/// every list using title memory withhold its writes for two frames
+/// (`victory-gpu`'s `memory::withholding`), so the structures built are
+/// thrown away. On, an access more than 16 MiB before or 64 MiB after its
+/// root view's address reads 0 and stores nothing, without counting as a
+/// miss (no structure is near 64 MiB: the largest seen holds 14), and a
+/// structure's size (its header's second dword, in 64-byte nodes) of 2^20
+/// or more reads 0. The idea and the numbers are Ahmet Dedeler's
+/// (Ahmet-Dedeler/VIctory adf57069, 2,500 missed pages a frame to 90 in
+/// his runs); the code is this line's own. Part of the translation: the
+/// shader cache keys on it. Tests run with it off unless they turn it on
+/// ([`with_root_bounds`]).
+pub fn root_bounds() -> bool {
+    #[cfg(test)]
+    {
+        ROOT_BOUNDS.get()
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_BVH_BOUNDS").is_ok_and(|v| v.trim() == "1"))
+    }
+}
+
+/// Runs `f` with [`root_bounds`] answering `on` on this thread.
+#[cfg(test)]
+pub(crate) fn with_root_bounds<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = ROOT_BOUNDS.replace(on);
+    let r = f();
+    ROOT_BOUNDS.set(was);
+    r
 }
 
 /// Runs `f` with [`cap_barriers_refused`] answering `on` on this thread.
