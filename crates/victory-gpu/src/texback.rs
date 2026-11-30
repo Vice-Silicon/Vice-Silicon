@@ -369,13 +369,73 @@ pub(crate) fn trim_idle() {
     crate::host::retire_all(evicted);
 }
 
+/// Immutable D3D layout of a host texture. A pending readback can keep this
+/// metadata after the texture has been released, without retaining its COM resource.
+#[cfg(windows)]
+pub(crate) struct Footprints {
+    layouts: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
+    rows: Vec<u32>,
+    mips: u32,
+    bytes: u64,
+}
+
+#[cfg(windows)]
+impl Footprints {
+    fn for_texture(
+        host: &crate::host::Host,
+        copy: &crate::resource::HostTexture,
+    ) -> Option<Arc<Self>> {
+        // An unrepresentable pitched range also depends only on the immutable description.
+        copy.readback_footprints
+            .get_or_init(|| Self::query(host, &copy.texture).map(Arc::new))
+            .clone()
+    }
+
+    fn query(host: &crate::host::Host, texture: &ID3D12Resource) -> Option<Self> {
+        // SAFETY: the caller holds a live host texture.
+        let desc = unsafe { texture.GetDesc() };
+        let mips = u32::from(desc.MipLevels.max(1));
+        let subresources = mips * u32::from(desc.DepthOrArraySize.max(1));
+        let n = subresources as usize;
+        let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
+        let mut rows = vec![0u32; n];
+        let mut total = 0u64;
+        // SAFETY: `footprints` and `rows` have `n == subresources` elements.
+        unsafe {
+            host.device.GetCopyableFootprints(
+                &desc,
+                0,
+                subresources,
+                0,
+                Some(footprints.as_mut_ptr()),
+                Some(rows.as_mut_ptr()),
+                None,
+                Some(&mut total),
+            );
+        }
+        // Ensure the readback buffer includes full row-end padding for the final
+        // subresource so `Layout::tile` can read pitched slices safely.
+        for (footprint, &row_count) in footprints.iter().zip(&rows) {
+            let f = footprint.Footprint;
+            let pitched = u64::from(f.RowPitch)
+                .checked_mul(u64::from(row_count))?
+                .checked_mul(u64::from(f.Depth))?;
+            total = total.max(footprint.Offset.checked_add(pitched)?);
+        }
+        Some(Self {
+            layouts: footprints,
+            rows,
+            mips,
+            bytes: total,
+        })
+    }
+}
+
 /// Recorded host readback buffer and console layout metadata for one texture.
 #[cfg(windows)]
 pub(crate) struct Back {
     buffer: Readback,
-    footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
-    rows: Vec<u32>,
-    mips: u32,
+    plan: Arc<Footprints>,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
 }
@@ -417,38 +477,9 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     }
     let host = crate::host::host()?;
     let texture = &target.copy.texture;
-    // SAFETY: `target.copy` holds a live `ID3D12Resource`.
-    let desc = unsafe { texture.GetDesc() };
-    let mips = u32::from(desc.MipLevels.max(1));
-    let subresources = mips * u32::from(desc.DepthOrArraySize.max(1));
-    let n = subresources as usize;
-    let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
-    let mut rows = vec![0u32; n];
-    let mut total = 0u64;
-    // SAFETY: `footprints` and `rows` have `n == subresources` elements.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            &desc,
-            0,
-            subresources,
-            0,
-            Some(footprints.as_mut_ptr()),
-            Some(rows.as_mut_ptr()),
-            None,
-            Some(&mut total),
-        );
-    }
-    // Ensure the readback buffer includes full row-end padding for the final
-    // subresource so `Layout::tile` can read pitched slices safely.
-    for (footprint, &row_count) in footprints.iter().zip(&rows) {
-        let f = footprint.Footprint;
-        let pitched = u64::from(f.RowPitch)
-            .checked_mul(u64::from(row_count))?
-            .checked_mul(u64::from(f.Depth))?;
-        total = total.max(footprint.Offset.checked_add(pitched)?);
-    }
-    let buffer = Readback::acquire(host, total)?;
-    for (i, footprint) in footprints.iter().enumerate() {
+    let plan = Footprints::for_texture(host, &target.copy)?;
+    let buffer = Readback::acquire(host, plan.bytes)?;
+    for (i, footprint) in plan.layouts.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: borrowed COM pointer; `buffer` outlives the call.
             pResource: unsafe { std::mem::transmute_copy(buffer.resource()) },
@@ -471,9 +502,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     }
     Some(Back {
         buffer,
-        footprints,
-        rows,
-        mips,
+        plan,
         layout: target.layout,
         ticket: target.ticket,
     })
@@ -513,8 +542,8 @@ pub(crate) fn land(back: &Back) {
             return;
         }
     }
-    for (i, (footprint, &row_count)) in back.footprints.iter().zip(&back.rows).enumerate() {
-        let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
+    for (i, (footprint, &row_count)) in back.plan.layouts.iter().zip(&back.plan.rows).enumerate() {
+        let (mip, slice) = (i as u32 % back.plan.mips, i as u32 / back.plan.mips);
         let f = footprint.Footprint;
         let pitch = f.RowPitch as usize;
         let len = pitch * row_count as usize * f.Depth as usize;
@@ -568,6 +597,156 @@ mod tests {
     impl Drop for KindGuard {
         fn drop(&mut self) {
             *TEST_KINDS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    #[cfg(windows)]
+    fn footprint_texture(
+        host: &crate::host::Host,
+        width: u64,
+        height: u32,
+        mips: u16,
+        slices: u16,
+    ) -> crate::resource::HostTexture {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC};
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: slices,
+            MipLevels: mips,
+            Format: DXGI_FORMAT_R32_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let mut texture = None;
+        // SAFETY: valid texture array, private output pointer.
+        unsafe {
+            host.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut texture,
+            )
+        }
+        .expect("create texture array");
+        crate::resource::HostTexture::new(
+            texture.unwrap(),
+            D3D12_RESOURCE_STATE_COMMON.0 as u32,
+            Vec::new(),
+        )
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn readback_footprints_match_the_driver_and_follow_the_host_resource() {
+        let host = crate::host::host().expect("D3D12 device");
+        let first = footprint_texture(host, 67, 17, 3, 2);
+        let plan = Footprints::for_texture(host, &first).unwrap();
+        assert!(Arc::ptr_eq(
+            &plan,
+            &Footprints::for_texture(host, &first).unwrap()
+        ));
+        // Compare every mip and array slice against an independent device query.
+        let mut layouts = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 6];
+        let mut rows = [0; 6];
+        let mut total = 0;
+        // SAFETY: live resource and space for all six subresources.
+        unsafe {
+            host.device.GetCopyableFootprints(
+                &first.texture.GetDesc(),
+                0,
+                6,
+                0,
+                Some(layouts.as_mut_ptr()),
+                Some(rows.as_mut_ptr()),
+                None,
+                Some(&mut total),
+            );
+        }
+        assert_eq!(plan.layouts.as_slice(), &layouts);
+        assert_eq!(plan.rows.as_slice(), &rows);
+        assert_eq!(plan.mips, 3);
+        let last = layouts.last().unwrap();
+        let pitched_end = last.Offset + u64::from(last.Footprint.RowPitch) * u64::from(rows[5]);
+        assert!(last.Footprint.RowPitch > last.Footprint.Width * 4);
+        assert_eq!(plan.bytes, total.max(pitched_end));
+
+        drop(first);
+        let replacement = footprint_texture(host, 99, 17, 3, 2);
+        let next = Footprints::for_texture(host, &replacement).unwrap();
+        assert!(!Arc::ptr_eq(&plan, &next));
+        assert_eq!(next.layouts[0].Footprint.Width, 99);
+        assert_eq!(plan.layouts[0].Footprint.Width, 67);
+        let observed = Arc::downgrade(&plan);
+        drop(plan);
+        assert!(observed.upgrade().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "D3D12 component benchmark; run with --nocapture"]
+    fn compare_fresh_and_cached_readback_footprints() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let host = crate::host::host().expect("D3D12 device");
+        let textures = [
+            footprint_texture(host, 256, 256, 1, 1),
+            footprint_texture(host, 64, 64, 1, 1),
+            footprint_texture(host, 67, 17, 3, 2),
+            footprint_texture(host, 129, 95, 5, 3),
+        ];
+        for texture in &textures {
+            Footprints::for_texture(host, texture).unwrap();
+        }
+        // Touch both arrays and the padded allocation size. Neither arm records
+        // a GPU copy; this measures only the CPU time to obtain these inputs.
+        let consume = |plan: &Footprints| {
+            let last = plan.layouts.len() - 1;
+            black_box(plan.bytes + plan.layouts[last].Offset + u64::from(plan.rows[last]))
+        };
+        const REPEATS: usize = 2048;
+        let measure = |cached| {
+            let start = Instant::now();
+            let mut checksum: u64 = 0;
+            for _ in 0..REPEATS {
+                for texture in black_box(&textures) {
+                    let value = if cached {
+                        consume(&Footprints::for_texture(host, texture).unwrap())
+                    } else {
+                        consume(&Footprints::query(host, &texture.texture).unwrap())
+                    };
+                    checksum = checksum.wrapping_add(value);
+                }
+            }
+            (start.elapsed(), black_box(checksum))
+        };
+        assert_eq!(measure(false).1, measure(true).1);
+        let queries = REPEATS * textures.len();
+        for pair in 0..8 {
+            let stock_first = pair % 2 == 0;
+            let (first, second) = (measure(!stock_first), measure(stock_first));
+            assert_eq!(first.1, second.1);
+            let (stock, warm) = if stock_first {
+                (first.0, second.0)
+            } else {
+                (second.0, first.0)
+            };
+            println!(
+                "footprints pair={pair} stock_first={stock_first} requests_per_arm={queries} fresh_driver_queries={queries} warm_driver_queries=0 fresh_ns={} warm_ns={}",
+                stock.as_nanos(),
+                warm.as_nanos(),
+            );
         }
     }
 
