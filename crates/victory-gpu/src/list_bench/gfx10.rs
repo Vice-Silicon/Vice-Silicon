@@ -569,6 +569,35 @@ pub(super) fn compute_container() -> Vec<u8> {
     container(5, &p, &[])
 }
 
+/// Reads one table UAV and writes the same four dwords to another.
+pub(crate) fn write_scan_compute() -> Vec<u8> {
+    let mut a = Asm::default();
+    a.table(4, 0);
+    a.smem(2, 8, 4, 0);
+    a.smem(2, 12, 4, 32);
+    a.wait_scalar();
+    a.vop1(1, v(0), ZERO);
+    a.0.extend([0xE038_1000, 0x8002_0100]); // buffer_load_dwordx4 v[1:4], v0, s[8:11], 0 offen
+    a.wait_vector();
+    a.store4(1, 0, 12);
+    a.end();
+    let mut stage_data = vec![0; 0x40];
+    put(&mut stage_data, 0x24, &2u32.to_le_bytes());
+    for i in 0..3 {
+        put(&mut stage_data, 0x28 + 4 * i, &1u32.to_le_bytes());
+    }
+    let p = Program {
+        stage: CS,
+        code: a.0,
+        vgprs: 8,
+        sgprs: 24,
+        layout: vec![(0, 0)],
+        used: vec![(3, 0, 0, 0, 0, 4), (3, 0, 0, 8, 1, 4)],
+        stage_data,
+    };
+    container(5, &p, &[])
+}
+
 /// A program ID for matching the pack's record with this container.
 fn pack_id(id: u32) -> Vec<u32> {
     vec![0xD580_0000, 0x03FF_0000, id, 0xD580_0000, 0x03FF_0000, !id]
@@ -655,6 +684,30 @@ pub(crate) fn prewarm_pixel() -> Vec<u8> {
     for (dst, src) in [F1, ZERO, HALF, F1].into_iter().enumerate() {
         a.vop1(1, v(dst as u32), src);
     }
+    solid_pixel(a)
+}
+
+pub(crate) fn write_scan_pixel(id: u32, rounds: u32) -> Vec<u8> {
+    let mut a = Asm(pack_id(id));
+    a.vop1(1, v(0), LITERAL);
+    a.0.push(id);
+    for round in 0..rounds {
+        a.vop2(0x25, v(0), LITERAL, 0);
+        a.0.push(mix_constant(id, round));
+        a.vop2(0x16, v(4), 13 + ZERO, 0);
+        a.vop2(0x1d, v(0), v(4), 0);
+    }
+    a.vop2(0x1b, v(0), LITERAL, 0);
+    a.0.push(0x007F_FFFF);
+    a.vop2(0x1c, v(0), LITERAL, 0);
+    a.0.push(1.0f32.to_bits());
+    for (dst, src) in [(1, ZERO), (2, HALF), (3, F1)] {
+        a.vop1(1, v(dst), src);
+    }
+    solid_pixel(a)
+}
+
+fn solid_pixel(mut a: Asm) -> Vec<u8> {
     a.export(0, 15, true, true, [0, 1, 2, 3]);
     a.end();
     let mut stage_data = vec![0; 0x14c + 8 * (4 + 400)];

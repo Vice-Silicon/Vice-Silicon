@@ -221,7 +221,7 @@ pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
     pub(crate) used: Vec<victory_shader::UsedResource>,
     /// Per [`Translated::used`] entry: a buffer store or atomic names that
-    /// table UAV descriptor. Empty when the shader's code is not known.
+    /// table UAV descriptor. Empty when analysis is unnecessary or unavailable.
     pub(crate) used_written: Vec<bool>,
     /// Whether any buffer store or atomic could not be matched to a known
     /// descriptor in [`Translated::used`], so all table UAVs keep writeback.
@@ -366,16 +366,17 @@ fn thread_cpu_since(then: (u64, u64)) -> (u64, u64) {
 #[cfg(windows)]
 fn translate(container: &[u8]) -> (Result<Translated, String>, bool) {
     let (host, cached) = crate::shader_cache::host_shader(container);
-    (host.and_then(|host| with_resources(container, host)), cached)
+    (host.and_then(|host| with_resources(container, host, cached)), cached)
 }
 
 #[cfg(windows)]
 fn with_resources(
     container: &[u8],
     host: victory_shader::emit::HostShader,
+    cached: bool,
 ) -> Result<Translated, String> {
     use victory_shader::native::StageIo;
-    use victory_shader::{Container, FourCC, HwStage};
+    use victory_shader::{Container, FourCC, HwStage, ResourceType, RootType};
     let c = Container::parse(container).map_err(|e| e.to_string())?;
     let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
@@ -392,9 +393,17 @@ fn with_resources(
         _ => None,
     });
     let used = chosen.map(|p| p.used.clone()).unwrap_or_default();
+    // A disk hit need not trace the native program again when there is
+    // no table UAV writeback. Keep the cold path with cache publication.
     let (used_written, mut write_unknown) = chosen
+        .filter(|_| {
+            !cached
+                || used
+                    .iter()
+                    .any(|u| u.root == RootType::Table && u.kind == ResourceType::Uav)
+        })
         .map(|p| written_used(p, &used))
-        .unwrap_or((Vec::new(), !programs.is_empty()));
+        .unwrap_or((Vec::new(), chosen.is_none() && !programs.is_empty()));
     if programs.len() > 1 {
         // Another stage in the container could store through a shared table.
         write_unknown = true;
@@ -419,6 +428,8 @@ fn written_used(
     program: &victory_shader::NativeProgram,
     used: &[victory_shader::UsedResource],
 ) -> (Vec<bool>, bool) {
+    #[cfg(all(test, feature = "diagnostics"))]
+    prewarm_cache_test::write_analysis::record_scan();
     use std::collections::HashMap;
     use victory_shader::gfx10::Encoding;
     use victory_shader::resource::{Role, Source};
