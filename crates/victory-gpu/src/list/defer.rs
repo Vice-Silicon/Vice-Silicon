@@ -687,7 +687,11 @@ thread_local! {
 
 /// `VICTORY_DEFER_ORDER`: `thread` (the default) translates the lists one
 /// thread closed in the order it closed them, as they were recorded before;
-/// `any` lets them go in any order, all at once.
+/// `any` lets them go in any order, all at once. What a list's translation
+/// decides may follow from an earlier one's on the same thread (whether a
+/// buffer goes in place, the textures the GPU writes at an address); the
+/// tests find no difference (copy_order's footprint test, which failed in
+/// any order, failed for the race d5dd7208 fixed), a title may.
 fn order_by_thread() -> bool {
     static THREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *THREAD.get_or_init(|| std::env::var("VICTORY_DEFER_ORDER").map_or(true, |v| v != "any"))
