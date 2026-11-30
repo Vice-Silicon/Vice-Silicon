@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_shader::{ResourceType, RootType, UsedResource};
 
-use crate::backend::{HostGraphics, HostRect, IndexBufferView, VertexBufferView, Viewport};
+use crate::backend::{
+    HostGraphics, HostGraphicsBindings, HostRect, IndexBufferView, VertexBufferView, Viewport,
+};
 use crate::descriptor::View;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -1086,7 +1088,6 @@ impl State {
             };
             list.set_index_buffer(Some(&view));
         }
-        let l = &list.list;
         const RENDER_TARGET: u32 = 0x4;
         const DEPTH_WRITE: u32 = 0x10;
         for &t in &self.targets {
@@ -1098,8 +1099,7 @@ impl State {
         }
         // A depth copy of ours (`crate::twin`) ran a compute pipeline.
         if list.take_rebind() {
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            list.set_pipeline_state(&p.pso);
             (self.host_pipeline, self.host_roots[1]) = (p.pso.as_raw() as usize, 0);
         }
         true
@@ -1116,7 +1116,6 @@ impl State {
         // What its shaders write is withheld only if the program uses title
         // memory and a list using it misses (`crate::memory::withholding`).
         let _writer = list.writer_uses_memory(p.stages.iter().any(|s| s.memory.is_some()));
-        let l = &list.list;
         // A depth copy of ours (`crate::twin`) since the last one ran a
         // compute pipeline.
         if list.take_rebind() {
@@ -1133,8 +1132,7 @@ impl State {
             if compute {
                 list.set_compute_root_signature(&p.root);
             } else {
-                // SAFETY: an open list and a live root signature.
-                unsafe { l.SetGraphicsRootSignature(&p.root) };
+                list.set_graphics_root_signature(&p.root);
             }
             self.host_roots[usize::from(compute)] = root;
         }
@@ -1176,11 +1174,8 @@ impl State {
                 list.set_compute_srv(table_param, table);
                 list.set_compute_uav(bitmap_param, bitmap);
             } else {
-                // SAFETY: an open list; both addresses lie in live buffers.
-                unsafe {
-                    l.SetGraphicsRootShaderResourceView(table_param, table);
-                    l.SetGraphicsRootUnorderedAccessView(bitmap_param, bitmap);
-                }
+                list.set_graphics_srv(table_param, table);
+                list.set_graphics_uav(bitmap_param, bitmap);
             }
             Some((table_param, table, bitmap_param, bitmap))
         } else {
@@ -1267,8 +1262,8 @@ impl State {
             // Root views a shader reads as title memory: the copies holding
             // their addresses go into the page table.
             let mut roots = Vec::new();
-            if let Some((param, dwords)) = stage.user_data {
-                let count = dwords as usize;
+            if let Some((param, _dwords)) = stage.user_data {
+                let count = _dwords as usize;
                 let mut stack = [0u32; 64];
                 let mut overflow = Vec::new();
                 let values: &mut [u32] = if count <= stack.len() {
@@ -1331,10 +1326,7 @@ impl State {
                 if compute {
                     list.set_compute_constants(param, values, 0);
                 } else {
-                    // SAFETY: an open list; `values` covers the parameter.
-                    unsafe {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    }
+                    list.set_graphics_constants(param, values, 0);
                 }
             }
             for (views, kind) in [(&stage.root_cbvs, 0), (&stage.root_srvs, 1), (&stage.root_uavs, 2)] {
@@ -1356,8 +1348,7 @@ impl State {
                         if compute {
                             list.set_compute_srv(param, gpu);
                         } else {
-                            // SAFETY: an open list and live buffer address.
-                            unsafe { l.SetGraphicsRootShaderResourceView(param, gpu) };
+                            list.set_graphics_srv(param, gpu);
                         }
                         continue;
                     }
@@ -1397,13 +1388,10 @@ impl State {
                             _ => list.set_compute_uav(param, gpu),
                         }
                     } else {
-                        // SAFETY: an open list; `gpu` lies in a live host buffer.
-                        unsafe {
-                            match kind {
-                                0 => l.SetGraphicsRootConstantBufferView(param, gpu),
-                                1 => l.SetGraphicsRootShaderResourceView(param, gpu),
-                                _ => l.SetGraphicsRootUnorderedAccessView(param, gpu),
-                            }
+                        match kind {
+                            0 => list.set_graphics_cbv(param, gpu),
+                            1 => list.set_graphics_srv(param, gpu),
+                            _ => list.set_graphics_uav(param, gpu),
                         }
                     }
                 }
@@ -1422,8 +1410,7 @@ impl State {
                 if compute {
                     list.set_compute_srv(param, gpu);
                 } else {
-                    // SAFETY: an open list; the list retains the metadata buffer.
-                    unsafe { l.SetGraphicsRootShaderResourceView(param, gpu) };
+                    list.set_graphics_srv(param, gpu);
                 }
             }
             if let Some(param) = stage.memory {
@@ -1450,13 +1437,10 @@ impl State {
                         list.set_compute_uav(param, dirty);
                     }
                 } else {
-                    // SAFETY: an open list; list memory alive until it is reset.
-                    unsafe {
-                        l.SetGraphicsRootShaderResourceView(param, table);
-                        if let Some(param) = stage.memory_dirty {
-                            list.note_unknown_gpu_write();
-                            l.SetGraphicsRootUnorderedAccessView(param, dirty);
-                        }
+                    list.set_graphics_srv(param, table);
+                    if let Some(param) = stage.memory_dirty {
+                        list.note_unknown_gpu_write();
+                        list.set_graphics_uav(param, dirty);
                     }
                 }
             }

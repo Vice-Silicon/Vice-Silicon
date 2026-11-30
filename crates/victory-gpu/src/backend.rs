@@ -33,10 +33,11 @@
 //!   render-target, depth-stencil, and unordered-access views.
 //! - [`HostExecution`]: descriptor heap binding, indirect command execution,
 //!   and MSAA subresource resolves.
+//! - [`HostGraphicsBindings`]: graphics root arguments (signatures, 32-bit
+//!   constants, root CBVs/SRVs/UAVs) and graphics/compute descriptor tables.
 //!
-//! Not yet: graphics root bindings, compute/graphics descriptor table bindings,
-//! descriptor heaps and views, graphics pipelines and archives, and GPU texture
-//! detiling.
+//! Not yet: descriptor heaps and views, graphics pipelines and archives, and GPU
+//! texture detiling.
 //! `docs/backend.md` lists the order they are meant to follow in.
 
 /// Host GPU backend selected by `VICTORY_HOST` (`docs/backend.md`, step 6).
@@ -749,10 +750,49 @@ pub(crate) trait HostExecution {
     );
 }
 
+/// Graphics root arguments and compute/graphics descriptor table bindings
+/// recorded on a host command list (`docs/backend.md`, step 1).
+#[allow(dead_code)]
+pub(crate) trait HostGraphicsBindings {
+    /// A compiled root signature (`ID3D12RootSignature` under D3D12).
+    type RootSignature;
+    /// A shader-visible descriptor handle (`D3D12_GPU_DESCRIPTOR_HANDLE` under D3D12).
+    type GpuView;
+
+    /// Binds the graphics root signature for subsequent draws.
+    fn set_graphics_root_signature(&self, root: &Self::RootSignature);
+
+    /// Writes `words` (32-bit dwords) into root parameter `slot` starting at
+    /// dword `offset` for the graphics pipeline.
+    fn set_graphics_constants(&self, slot: u32, words: &[u32], offset: u32);
+
+    /// Writes one 32-bit `value` into graphics root parameter `slot` at dword
+    /// `offset`.
+    fn set_graphics_constant(&self, slot: u32, value: u32, offset: u32) {
+        self.set_graphics_constants(slot, &[value], offset);
+    }
+
+    /// Binds a GPU virtual address as a graphics root constant buffer view.
+    fn set_graphics_cbv(&self, slot: u32, gpu_address: u64);
+
+    /// Binds a GPU virtual address as a graphics root shader resource view.
+    fn set_graphics_srv(&self, slot: u32, gpu_address: u64);
+
+    /// Binds a GPU virtual address as a graphics root unordered access view.
+    fn set_graphics_uav(&self, slot: u32, gpu_address: u64);
+
+    /// Binds a descriptor table base handle on the graphics pipeline.
+    fn set_graphics_descriptor_table(&self, slot: u32, base: &Self::GpuView);
+
+    /// Binds a descriptor table base handle on the compute pipeline.
+    fn set_compute_descriptor_table(&self, slot: u32, base: &Self::GpuView);
+}
+
 #[cfg(test)]
 mod command_tests {
     use super::{
-        BufferState, ClearRect, HostCommands, HostCompute, HostExecution, HostGraphics, HostRect,
+        BufferState, ClearRect, HostCommands, HostCompute, HostExecution, HostGraphics,
+        HostGraphicsBindings, HostRect,
         HostRenderTargets, HostTextures, IndexBufferView, TextureBox, TextureCopyLocation,
         TextureFootprint, TextureState, VertexBufferView, Viewport,
     };
@@ -1465,6 +1505,109 @@ mod command_tests {
                 ComputeOp::Srv { slot: 2, gpu: 0x2000 },
                 ComputeOp::Uav { slot: 3, gpu: 0x3000 },
                 ComputeOp::Dispatch(4, 2, 1),
+            ]
+        );
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum BindingOp {
+        GfxRootSig(u32),
+        GfxConstants { slot: u32, words: Vec<u32>, offset: u32 },
+        GfxCbv { slot: u32, gpu: u64 },
+        GfxSrv { slot: u32, gpu: u64 },
+        GfxUav { slot: u32, gpu: u64 },
+        GfxTable { slot: u32, base: u64 },
+        ComputeTable { slot: u32, base: u64 },
+    }
+
+    #[derive(Default)]
+    struct RecordingGraphicsBindings {
+        ops: RefCell<Vec<BindingOp>>,
+    }
+
+    impl HostGraphicsBindings for RecordingGraphicsBindings {
+        type RootSignature = u32;
+        type GpuView = u64;
+
+        fn set_graphics_root_signature(&self, root: &u32) {
+            self.ops.borrow_mut().push(BindingOp::GfxRootSig(*root));
+        }
+
+        fn set_graphics_constants(&self, slot: u32, words: &[u32], offset: u32) {
+            self.ops.borrow_mut().push(BindingOp::GfxConstants {
+                slot,
+                words: words.to_vec(),
+                offset,
+            });
+        }
+
+        fn set_graphics_cbv(&self, slot: u32, gpu_address: u64) {
+            self.ops.borrow_mut().push(BindingOp::GfxCbv {
+                slot,
+                gpu: gpu_address,
+            });
+        }
+
+        fn set_graphics_srv(&self, slot: u32, gpu_address: u64) {
+            self.ops.borrow_mut().push(BindingOp::GfxSrv {
+                slot,
+                gpu: gpu_address,
+            });
+        }
+
+        fn set_graphics_uav(&self, slot: u32, gpu_address: u64) {
+            self.ops.borrow_mut().push(BindingOp::GfxUav {
+                slot,
+                gpu: gpu_address,
+            });
+        }
+
+        fn set_graphics_descriptor_table(&self, slot: u32, base: &u64) {
+            self.ops.borrow_mut().push(BindingOp::GfxTable {
+                slot,
+                base: *base,
+            });
+        }
+
+        fn set_compute_descriptor_table(&self, slot: u32, base: &u64) {
+            self.ops.borrow_mut().push(BindingOp::ComputeTable {
+                slot,
+                base: *base,
+            });
+        }
+    }
+
+    #[test]
+    fn host_graphics_bindings_record_roots_and_tables() {
+        let list = RecordingGraphicsBindings::default();
+        list.set_graphics_root_signature(&9);
+        list.set_graphics_constants(0, &[10, 20], 1);
+        list.set_graphics_constant(0, 30, 3);
+        list.set_graphics_cbv(1, 0x4000);
+        list.set_graphics_srv(2, 0x5000);
+        list.set_graphics_uav(3, 0x6000);
+        list.set_graphics_descriptor_table(4, &0x7000);
+        list.set_compute_descriptor_table(5, &0x8000);
+
+        assert_eq!(
+            &*list.ops.borrow(),
+            &[
+                BindingOp::GfxRootSig(9),
+                BindingOp::GfxConstants {
+                    slot: 0,
+                    words: vec![10, 20],
+                    offset: 1,
+                },
+                BindingOp::GfxConstants {
+                    slot: 0,
+                    words: vec![30],
+                    offset: 3,
+                },
+                BindingOp::GfxCbv { slot: 1, gpu: 0x4000 },
+                BindingOp::GfxSrv { slot: 2, gpu: 0x5000 },
+                BindingOp::GfxUav { slot: 3, gpu: 0x6000 },
+                BindingOp::GfxTable { slot: 4, base: 0x7000 },
+                BindingOp::ComputeTable { slot: 5, base: 0x8000 },
             ]
         );
     }
