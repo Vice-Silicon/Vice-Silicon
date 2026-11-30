@@ -1379,6 +1379,28 @@ pub(crate) struct Rect {
     bottom: i32,
 }
 
+/// A clear the host never did, counted by why: 0 colour clear with no host
+/// list, 1 no view recorded at its handle, 2 no host texture, 3 to 5 the same
+/// for depth clears. The first of each kind is logged with its handle, then
+/// every 4096th.
+#[cfg(windows)]
+fn clear_lost(why: usize, handle: u64, resource: This) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LOST: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    const WHY: [&str; 3] = ["no host list", "no view at the handle", "no host texture"];
+    let n = LOST[why].fetch_add(1, Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(4096) {
+        tracing::warn!(
+            depth = why >= 3,
+            why = WHY[why % 3],
+            lost = n,
+            handle = format_args!("{handle:#x}"),
+            resource = ?resource,
+            "a clear the host never did"
+        );
+    }
+}
+
 extern "system" fn clear_rtv(
     this: This,
     handle: u64,
@@ -1388,15 +1410,17 @@ extern "system" fn clear_rtv(
 ) {
     #[cfg(windows)]
     {
-        let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
-        else {
-            return;
+        let Some(list) = host_list(this) else {
+            return clear_lost(0, handle, std::ptr::null());
+        };
+        let Some(record) = crate::descriptor::rtv_record(handle) else {
+            return clear_lost(1, handle, std::ptr::null());
         };
         let (Some(texture), Some(host)) = (
             crate::resource::host_resource(record.resource),
             crate::host::host(),
         ) else {
-            return;
+            return clear_lost(2, handle, record.resource);
         };
         // SAFETY: the title passes four floats (null is tolerated).
         let Some(color) = (unsafe { color.as_ref() }) else {
@@ -1439,15 +1463,17 @@ extern "system" fn clear_dsv(
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
-        let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
-        else {
-            return;
+        let Some(list) = host_list(this) else {
+            return clear_lost(3, handle, std::ptr::null());
+        };
+        let Some(record) = crate::descriptor::dsv_record(handle) else {
+            return clear_lost(4, handle, std::ptr::null());
         };
         let (Some(texture), Some(host)) = (
             crate::resource::host_resource(record.resource),
             crate::host::host(),
         ) else {
-            return;
+            return clear_lost(5, handle, record.resource);
         };
         let rects = (count > 0 && !rects.is_null()).then(|| {
             // SAFETY: the title passes `count` rectangles, laid out as the host's.
