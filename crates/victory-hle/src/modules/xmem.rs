@@ -86,14 +86,22 @@ const TITLE_TOP_BITS: u32 = 37;
 /// Auto VI's BVH builder refuses one above; the title asks for its GPU heap
 /// with no field). Decision 0001.
 fn address_range(flags: u64) -> (usize, usize) {
+    let (lowest, highest) = full_address_range(flags);
+    // Below the by-address directory's reach: the title's pools fit there
+    // many times over, and shaders read nothing above it.
+    (lowest, highest.min((1 << TITLE_TOP_BITS) - 1))
+}
+
+/// [`address_range`] without the by-address directory's limit: where the
+/// console would put the memory, for a request that found no room below
+/// the limit.
+fn full_address_range(flags: u64) -> (usize, usize) {
     let bits = match (flags & ADDRESS_32BIT, flags >> 12 & 7) {
         (0, 0) => 40,
         (0, field) => 47 - field,
         _ => return (0, u32::MAX as usize),
     };
-    // Below the by-address directory's reach: the title's pools fit there
-    // many times over, and shaders read nothing above it.
-    (1 << 32, (1 << bits.min(TITLE_TOP_BITS as u64)) - 1)
+    (1 << 32, (1 << bits) - 1)
 }
 
 pub extern "system" fn XMemVirtualAlloc(
@@ -172,6 +180,27 @@ pub extern "system" fn XMemVirtualAlloc(
     // make way for it.
     if at.is_null() && constrained && highest < FOUR_GIB {
         at = low_guards::retry(size, || allocate(&mut parameter));
+    }
+    // No room below the by-address directory's reach (#218): rather than
+    // fail the title (it asserts), anywhere the console would allow. Under
+    // D3DMetal on a 24 GB Mac a 1.3 GB pool found no room there, where
+    // D3DMetal's own reservations share the range.
+    let (_, full) = full_address_range(flags);
+    if at.is_null() && constrained && full > highest {
+        requirements.HighestEndingAddress = full as *mut c_void;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        at = allocate(&mut parameter);
+        if !at.is_null() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    size,
+                    at = format_args!("{at:p}"),
+                    "title memory above the by-address directory's reach (128 GiB): \
+                     shaders that reach it by address read zeros there (#218)"
+                );
+            });
+        }
     }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
@@ -1938,6 +1967,17 @@ mod tests {
         let process = unsafe { GetCurrentProcess() };
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    /// The range a request falls back to when none is left below the
+    /// directory's reach: the console's own, wider for 64-bit requests, the
+    /// same low 4 GiB for 32-bit ones.
+    #[test]
+    fn the_fallback_range_is_the_consoles() {
+        assert_eq!(full_address_range(0), (1 << 32, (1 << 40) - 1));
+        assert_eq!(full_address_range(1 << 12), (1 << 32, (1 << 46) - 1));
+        assert!(full_address_range(0).1 > address_range(0).1);
+        assert_eq!(full_address_range(ADDRESS_32BIT), address_range(ADDRESS_32BIT));
     }
 
     #[test]
