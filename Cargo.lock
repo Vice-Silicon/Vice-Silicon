@@ -792,6 +792,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "victory-d3d12"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+ "victory-metal",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "victory-formats"
 version = "0.1.0"
 

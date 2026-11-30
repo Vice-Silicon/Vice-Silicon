@@ -1,0 +1,591 @@
+//! D3D12 on Metal for VIctory under Wine (#221, `docs/backend.md`): the slice
+//! of D3D12 VIctory uses, as its own `d3d12.dll`, through DXMT's `winemetal`
+//! (`victory-metal`) and Apple's Metal Shader Converter (`victorymsc`).
+//! VIctory's code stays as it is; `VICTORY_HOST=metal` loads this DLL in
+//! place of D3DMetal's.
+//!
+//! How D3D12 maps onto Metal here:
+//!
+//! - Memory is unified, so every buffer is a shared `MTLBuffer`; its GPU
+//!   virtual address is the buffer's `gpuAddress`, which is what the
+//!   converter's shaders read through root views and descriptors.
+//! - A shader-visible descriptor heap is a shared `MTLBuffer` of the
+//!   converter's 24-byte entries (`victory_metal::DescriptorEntry`): a CPU
+//!   handle is an entry's CPU address, a GPU handle its GPU address, so a
+//!   descriptor table is a pointer into that buffer. Views are written as
+//!   entries; nothing is created per view.
+//! - A root signature is kept as its D3D12 description (serialised in a
+//!   format of our own: only our `CreateRootSignature` reads it); a pipeline
+//!   is the converter's Metal library made with that description, and the
+//!   reflection's offsets say where each root argument goes in the top-level
+//!   argument buffer.
+//! - A command list records its commands; a queue encodes them into few
+//!   Metal command buffers and commits them without waiting; fences are
+//!   reached as they finish (`submit`).
+//!
+//! Only what VIctory and its tests call is implemented; every other method
+//! of every interface logs once and fails (`stub`).
+
+#![cfg(windows)]
+#![allow(non_snake_case)]
+// COM methods take raw pointers by D3D12's contract, and a trait's methods
+// cannot be marked `unsafe`: every such pointer is the caller's, as D3D12 says.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock};
+
+use victory_metal::{Handle, Msc, Winemetal};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows_core::{GUID, HRESULT, IUnknownImpl, Interface, implement};
+
+mod stubs;
+
+use root::slice;
+
+/// Reports a method nobody implemented yet, once per method.
+fn stub(name: &'static str) {
+    static SEEN: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.get_or_insert_with(HashSet::new).insert(name) {
+        tracing::warn!(method = name, "victory-d3d12: not implemented");
+        eprintln!("victory-d3d12: {name} is not implemented");
+    }
+}
+
+/// The Metal side shared by every object: winemetal, its device and a queue,
+/// and the converter.
+pub(crate) struct Gpu {
+    pub wm: &'static Winemetal,
+    pub device: Handle,
+    pub queue: Handle,
+    pub msc: Option<&'static Msc>,
+}
+
+// SAFETY: Metal devices and queues are safe to use from any thread; the
+// rest are function tables.
+unsafe impl Send for Gpu {}
+// SAFETY: as above.
+unsafe impl Sync for Gpu {}
+
+pub(crate) fn gpu() -> Option<&'static Gpu> {
+    static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
+    GPU.get_or_init(|| {
+        let wm = Winemetal::get()?;
+        let device = wm.default_device()?;
+        // SAFETY: a winemetal call on our device.
+        let queue = unsafe { (wm.MTLDevice_newCommandQueue)(device, 64) };
+        (queue != 0).then_some(Gpu {
+            wm,
+            device,
+            queue,
+            msc: Msc::get(),
+        })
+    })
+    .as_ref()
+}
+
+/// Every live buffer by GPU address: (length, Metal buffer), for the
+/// resources a dispatch reaches through root views.
+pub(crate) static BUFFERS: Mutex<BTreeMap<u64, (u64, Handle)>> = Mutex::new(BTreeMap::new());
+
+/// Whether `VICTORY_D3D12_TRACE` asks for each replayed command, view and
+/// descriptor copy on stderr (for looking into a test).
+pub(crate) fn trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_D3D12_TRACE").is_some())
+}
+
+/// The descriptor at GPU descriptor handle `va` of a shader-visible heap.
+pub(crate) fn descriptor_at(va: u64) -> Option<victory_metal::DescriptorEntry> {
+    let heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let s = heaps
+        .iter()
+        .find(|s| s.gpu != 0 && va >= s.gpu && va < s.gpu + (s.count * ENTRY) as u64)?;
+    let at = s.cpu + (va - s.gpu) as usize;
+    // SAFETY: an entry inside the heap's memory.
+    Some(unsafe { (at as *const victory_metal::DescriptorEntry).read_unaligned() })
+}
+
+/// Each live buffer's CPU address, by GPU address, for the replay trace.
+pub(crate) static BUFFER_CPU: Mutex<BTreeMap<u64, usize>> = Mutex::new(BTreeMap::new());
+
+/// The CPU address of GPU address `va`, if a CPU-visible buffer holds it.
+pub(crate) fn cpu_at(va: u64) -> Option<*const u8> {
+    let start = BUFFERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .range(..=va)
+        .next_back()
+        .filter(|(s, (len, _))| va < *s + (*len).max(1))
+        .map(|(s, _)| *s)?;
+    let cpu = *BUFFER_CPU
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&start)?;
+    (cpu != 0).then(|| (cpu + (va - start) as usize) as *const u8)
+}
+
+/// The Metal buffer that holds GPU address `va`, if any.
+pub(crate) fn buffer_at(va: u64) -> Option<Handle> {
+    buffer_span(va).map(|(b, _)| b)
+}
+
+/// The Metal buffer that holds GPU address `va` and `va`'s offset in it.
+pub(crate) fn buffer_span(va: u64) -> Option<(Handle, u64)> {
+    let buffers = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+    let (&start, &(len, handle)) = buffers.range(..=va).next_back()?;
+    (va < start + len.max(1)).then_some((handle, va - start))
+}
+
+/// A descriptor heap's CPU entries, by CPU address of its first entry:
+/// (entries, the Metal resource each slot names).
+pub(crate) struct Slots {
+    pub cpu: usize,
+    /// The heap's GPU address (0 for CPU-only heaps).
+    pub gpu: u64,
+    pub count: usize,
+    pub resources: Mutex<Vec<Handle>>,
+    /// A shader-visible heap written in GPU order (`patches`): `cpu` is
+    /// then the CPU's memory of its entries, not its Metal buffer's.
+    pub patched: Option<patches::Patched>,
+}
+
+pub(crate) static HEAPS: Mutex<Vec<&'static Slots>> = Mutex::new(Vec::new());
+
+/// The heap and slot of the CPU descriptor handle `ptr`.
+pub(crate) fn slot_of(ptr: usize) -> Option<(&'static Slots, usize)> {
+    let heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    heaps
+        .iter()
+        .find(|s| ptr >= s.cpu && ptr < s.cpu + s.count * ENTRY)
+        .map(|s| (*s, (ptr - s.cpu) / ENTRY))
+}
+
+/// Bytes of one descriptor: the converter's entry.
+pub(crate) const ENTRY: usize = size_of::<victory_metal::DescriptorEntry>();
+
+#[implement(ID3D12Device3)]
+pub struct Device {
+    pub(crate) gpu: &'static Gpu,
+}
+
+impl Device_Impl {
+    /// This device as the interface the objects it makes keep.
+    pub(crate) fn device2(&self) -> ID3D12Device2 {
+        let d: ID3D12Device3 = self.to_object().to_interface();
+        (*d).clone()
+    }
+}
+
+#[implement(ID3D12CommandQueue)]
+pub struct Queue {
+    pub(crate) device: ID3D12Device2,
+    pub(crate) desc: D3D12_COMMAND_QUEUE_DESC,
+}
+
+#[implement(ID3D12CommandAllocator)]
+pub struct Allocator {
+    pub(crate) device: ID3D12Device2,
+}
+
+/// One recorded command.
+#[derive(Clone)]
+pub(crate) enum Cmd {
+    Heaps(Vec<(D3D12_DESCRIPTOR_HEAP_TYPE, Handle, &'static Slots)>),
+    Pipeline(ID3D12PipelineState),
+    /// Root arguments: of the graphics root signature where `graphics`,
+    /// else of the compute one (D3D12 keeps the two apart).
+    Constants {
+        graphics: bool,
+        param: u32,
+        offset: u32,
+        values: Vec<u32>,
+    },
+    Table {
+        graphics: bool,
+        param: u32,
+        gpu: u64,
+    },
+    RootView {
+        graphics: bool,
+        param: u32,
+        va: u64,
+    },
+    Dispatch([u32; 3]),
+    /// Render targets and depth-stencil target, read from their descriptors
+    /// when they were set (as D3D12 reads them).
+    Targets {
+        colors: Vec<views::Target>,
+        depth: Option<views::Target>,
+    },
+    ClearColor {
+        target: views::Target,
+        color: [f32; 4],
+    },
+    ClearDepth {
+        target: views::Target,
+        depth: Option<f32>,
+        stencil: Option<u8>,
+    },
+    Topology(D3D_PRIMITIVE_TOPOLOGY),
+    Viewports(Vec<D3D12_VIEWPORT>),
+    Scissors(Vec<RECT>),
+    VertexBuffers {
+        start: u32,
+        views: Vec<D3D12_VERTEX_BUFFER_VIEW>,
+    },
+    IndexBuffer(Option<D3D12_INDEX_BUFFER_VIEW>),
+    BlendFactor([f32; 4]),
+    StencilRef(u32),
+    Draw {
+        vertices: u32,
+        instances: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    },
+    DrawIndexed {
+        indices: u32,
+        instances: u32,
+        first_index: u32,
+        base_vertex: i32,
+        first_instance: u32,
+    },
+    DispatchMesh([u32; 3]),
+    /// `ExecuteIndirect`: its records are read when the list replays.
+    Indirect {
+        signature: ID3D12CommandSignature,
+        max: u32,
+        args: ID3D12Resource,
+        offset: u64,
+        count: Option<ID3D12Resource>,
+        count_offset: u64,
+    },
+    /// A UAV clear: the resource, the view's buffer range (GPU address and
+    /// bytes; 0 for a texture), and the values as bits (float bits where
+    /// `float`).
+    ClearUav {
+        resource: ID3D12Resource,
+        va: u64,
+        len: u64,
+        words: [u32; 4],
+        float: bool,
+    },
+    CopyBuffer {
+        dst: Handle,
+        dst_offset: u64,
+        src: Handle,
+        src_offset: u64,
+        len: u64,
+    },
+    BufferToTexture {
+        src: Handle,
+        offset: u64,
+        row: u32,
+        image: u32,
+        size: [u32; 3],
+        dst: Handle,
+        level: u32,
+        slice: u32,
+        origin: [u32; 3],
+    },
+    TextureToBuffer {
+        src: Handle,
+        level: u32,
+        slice: u32,
+        origin: [u32; 3],
+        size: [u32; 3],
+        dst: Handle,
+        offset: u64,
+        row: u32,
+        image: u32,
+    },
+    /// `size` is the source's texels. Between formats of one element size
+    /// whose blocks differ (`via`, the element's bytes, is not 0: plain
+    /// texels into compressed blocks or back, as D3D12 copies them), the
+    /// copy goes through a buffer (`textures::blocks_copy`), and
+    /// `dst_size` is the destination's texels.
+    TextureToTexture {
+        src: Handle,
+        src_level: u32,
+        src_slice: u32,
+        src_origin: [u32; 3],
+        size: [u32; 3],
+        dst: Handle,
+        dst_level: u32,
+        dst_slice: u32,
+        dst_origin: [u32; 3],
+        via: u32,
+        src_block: u32,
+        dst_size: [u32; 3],
+    },
+    /// Resource barriers; `aliasing` where one of them is an aliasing
+    /// barrier (two resources in the same memory).
+    Barrier {
+        aliasing: bool,
+    },
+    /// A title's heap translated into a heap of ours on the GPU
+    /// (`heaps::VictoryTranslateHeap`).
+    Translate(Box<heaps::Translate>),
+    /// Host work on Metal (`VictoryMetalRecord`), on a command buffer of
+    /// its own.
+    Metal(std::sync::Arc<external::Recorded>),
+}
+
+#[implement(ID3D12GraphicsCommandList6)]
+pub struct List {
+    pub(crate) device: ID3D12Device2,
+    pub(crate) kind: D3D12_COMMAND_LIST_TYPE,
+    /// Shared with the `ExecuteCommandLists` encoding them, where
+    /// `submit::lean` (copied for it otherwise); recording again after
+    /// that copies them only if that is still going on.
+    pub(crate) cmds: Mutex<std::sync::Arc<Vec<Cmd>>>,
+}
+
+impl Drop for List {
+    fn drop(&mut self) {
+        private::drop_all(std::ptr::from_ref(self) as usize);
+    }
+}
+
+#[implement(ID3D12Fence)]
+pub struct Fence {
+    pub(crate) device: ID3D12Device2,
+    pub(crate) value: Mutex<(u64, Vec<(u64, HANDLE)>)>,
+    /// The highest value a queue or the CPU asked it to reach, for the
+    /// stall report (`submit::watch`).
+    pub(crate) asked: std::sync::atomic::AtomicU64,
+}
+
+#[implement(ID3D12DescriptorHeap)]
+pub struct Heap {
+    pub(crate) device: ID3D12Device2,
+    pub(crate) desc: D3D12_DESCRIPTOR_HEAP_DESC,
+    /// The Metal buffer of a shader-visible heap (0 for CPU-only ones).
+    pub(crate) buffer: Handle,
+    pub(crate) gpu: u64,
+    pub(crate) slots: &'static Slots,
+}
+
+impl Drop for Heap {
+    fn drop(&mut self) {
+        private::drop_all(std::ptr::from_ref(self) as usize);
+    }
+}
+
+#[implement(ID3D12Resource)]
+pub struct Resource {
+    pub(crate) device: ID3D12Device2,
+    pub(crate) desc: D3D12_RESOURCE_DESC,
+    pub(crate) buffer: Handle,
+    pub(crate) gpu: u64,
+    pub(crate) cpu: *mut u8,
+    /// A texture's Metal texture and resource ID, mip levels, array slices
+    /// and Metal pixel format (0 for buffers).
+    pub(crate) texture: Handle,
+    pub(crate) texture_id: u64,
+    pub(crate) mips: u32,
+    pub(crate) slices: u32,
+    pub(crate) format: u32,
+    /// A buffer placed in existing memory: its wrapped range's key
+    /// (`memheap`), which owns the Metal buffer; 0 otherwise.
+    pub(crate) wrapped: usize,
+    /// Where the resource starts in its Metal buffer (nonzero for a buffer
+    /// placed inside a range already wrapped): every offset into the
+    /// resource is this much further into `buffer`.
+    pub(crate) base: u64,
+}
+
+#[implement(ID3D12RootSignature)]
+pub struct RootSignature {
+    pub(crate) device: ID3D12Device2,
+    pub(crate) parsed: root::Parsed,
+}
+
+#[implement(ID3D12PipelineState)]
+pub struct Pipeline {
+    pub(crate) device: ID3D12Device2,
+    pub(crate) pso: Handle,
+    pub(crate) threads: [u64; 3],
+    /// The top-level argument buffer's entries, one per root parameter in
+    /// order: (byte offset, size).
+    pub(crate) args: Vec<(u64, u64)>,
+    pub(crate) args_len: u64,
+    /// The table of the root signature's static samplers and where the
+    /// argument buffer points to it: (byte offset, GPU address, buffer).
+    pub(crate) static_samplers: Option<(u64, u64, Handle)>,
+    /// Its stages by DXIL digest (`cs 0123…`, `vs … ps …`), for the log.
+    pub(crate) name: String,
+    /// A graphics pipeline's drawing state (`None` for compute).
+    pub(crate) graphics: Option<Box<graphics::Graphics>>,
+}
+
+/// A blob: what `D3D12SerializeVersionedRootSignature` hands out.
+#[implement(ID3DBlob)]
+pub struct Blob(pub Vec<u8>);
+
+impl ID3DBlob_Impl for Blob_Impl {
+    fn GetBufferPointer(&self) -> *mut c_void {
+        self.0.as_ptr().cast_mut().cast()
+    }
+    fn GetBufferSize(&self) -> usize {
+        self.0.len()
+    }
+}
+
+mod cache;
+mod cmds;
+mod debug;
+mod draw;
+pub mod dxgi;
+mod exec;
+mod external;
+mod features;
+mod formats;
+pub mod gpu_views;
+mod graphics;
+pub mod heaps;
+mod indirect;
+mod memheap;
+mod order;
+pub mod patches;
+mod pipeline;
+mod private;
+mod prof;
+mod repeat;
+mod residency;
+mod resource;
+pub mod root;
+mod submit;
+pub mod swapchain;
+mod textures;
+pub mod timeline;
+mod views;
+
+/// Hands `object` out as the interface `riid` names into `out`.
+pub(crate) fn hand_out<I: Interface>(
+    object: I,
+    riid: *const GUID,
+    out: *mut *mut c_void,
+) -> windows_core::Result<()> {
+    if out.is_null() {
+        return Err(E_POINTER.into());
+    }
+    // SAFETY: a valid interface and the caller's out-pointer.
+    unsafe { object.query(riid, out) }.ok()
+}
+
+/// `D3D12CreateDevice`: a device on the Mac's GPU, whatever adapter is named.
+///
+/// # Safety
+/// `out` is null or valid for writing an interface pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn D3D12CreateDevice(
+    _adapter: *mut c_void,
+    _level: D3D_FEATURE_LEVEL,
+    riid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let Some(gpu) = gpu() else {
+        return E_FAIL;
+    };
+    if out.is_null() {
+        // Asked only whether a device can be made.
+        return S_FALSE;
+    }
+    let device: ID3D12Device3 = Device { gpu }.into();
+    match hand_out(device, riid, out) {
+        Ok(()) => S_OK,
+        Err(e) => e.code(),
+    }
+}
+
+/// `D3D12SerializeVersionedRootSignature`: the description in our own format
+/// ([`root`]).
+///
+/// # Safety
+/// `desc` is a valid description; `blob` and `error` are null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn D3D12SerializeVersionedRootSignature(
+    desc: *const D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
+    blob: *mut Option<ID3DBlob>,
+    error: *mut Option<ID3DBlob>,
+) -> HRESULT {
+    if !error.is_null() {
+        // SAFETY: by the caller.
+        unsafe { error.write(None) };
+    }
+    if desc.is_null() || blob.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: by the caller.
+    match unsafe { root::serialize(&*desc) } {
+        Some(bytes) => {
+            // SAFETY: by the caller.
+            unsafe { blob.write(Some(Blob(bytes).into())) };
+            S_OK
+        }
+        None => E_INVALIDARG,
+    }
+}
+
+/// `D3D12SerializeRootSignature` (version 1.0).
+///
+/// # Safety
+/// As [`D3D12SerializeVersionedRootSignature`].
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn D3D12SerializeRootSignature(
+    desc: *const D3D12_ROOT_SIGNATURE_DESC,
+    _version: D3D_ROOT_SIGNATURE_VERSION,
+    blob: *mut Option<ID3DBlob>,
+    error: *mut Option<ID3DBlob>,
+) -> HRESULT {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let versioned = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_0,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            // SAFETY: by the caller.
+            Desc_1_0: unsafe { *desc },
+        },
+    };
+    // SAFETY: a valid description; the caller's out-pointers.
+    unsafe { D3D12SerializeVersionedRootSignature(&versioned, blob, error) }
+}
+
+/// `D3D12GetDebugInterface`: no debug layer.
+///
+/// # Safety
+/// `out` is null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn D3D12GetDebugInterface(
+    _riid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: by the caller.
+        unsafe { out.write(std::ptr::null_mut()) };
+    }
+    E_NOINTERFACE
+}
+
+/// The LUID of DXGI's first adapter: the Mac's GPU as Wine's DXGI names it,
+/// so that callers can find the adapter of this device by its LUID.
+pub(crate) fn adapter_luid() -> LUID {
+    static LUID_OF: OnceLock<LUID> = OnceLock::new();
+    *LUID_OF.get_or_init(|| {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+        // SAFETY: plain DXGI queries.
+        unsafe {
+            CreateDXGIFactory1::<IDXGIFactory1>()
+                .and_then(|f| f.EnumAdapters1(0))
+                .and_then(|a| a.GetDesc1())
+                .map(|d| d.AdapterLuid)
+                .unwrap_or_default()
+        }
+    })
+}
