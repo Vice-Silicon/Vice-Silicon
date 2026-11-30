@@ -208,6 +208,52 @@ pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> 
     Ok(())
 }
 
+/// Writes, one line each, the descriptor slots that name resource `id` at
+/// the frame's start and those the frame's submissions write: the heap,
+/// the first slot and how many in a row, the kind, and the description's
+/// words (a view's format, dimension and component mapping first).
+pub fn views_of(folder: &Path, id: u32, line: &mut dyn FnMut(&str)) -> Result<()> {
+    let frame = Frame::read(&find(folder)?.join("frame.bin"))?;
+    let words = |s: &wire::Slot| -> String {
+        let n = s
+            .desc
+            .iter()
+            .rposition(|&b| b != 0)
+            .map_or(0, |i| i / 4 + 1);
+        s.desc[..n * 4]
+            .chunks(4)
+            .map(|c| format!("{:#x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    for h in &frame.descriptor_heaps {
+        for (first, count, s) in &h.runs {
+            if s.res == id || (s.counter == id && id != NONE) {
+                line(&format!(
+                    "heap {} slots {first}+{count}: kind {} described {}: {}",
+                    h.id,
+                    s.kind,
+                    s.described,
+                    words(s)
+                ));
+            }
+        }
+    }
+    for (i, sub) in frame.submits.iter().enumerate() {
+        for (heap, slot, s) in &sub.views {
+            if s.res == id || (s.counter == id && id != NONE) {
+                line(&format!(
+                    "submission {i}: heap {heap} slot {slot}: kind {} described {}: {}",
+                    s.kind,
+                    s.described,
+                    words(s)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// What a pipeline does in the frame.
 #[derive(Default)]
 struct Use {

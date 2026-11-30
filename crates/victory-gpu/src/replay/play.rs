@@ -8,7 +8,7 @@
 //! waits (or as one submission), copies on the GPU stand for what the CPU
 //! wrote and each submission that replaces views binds heaps of its own.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::os::windows::fs::FileExt;
@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, D3D_PRIMITIVE_TOPOLOGY};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN};
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
@@ -146,6 +146,18 @@ pub struct Options {
     /// Every dispatch one thread group: what dispatches cost whatever
     /// they compute.
     pub one_group: bool,
+    /// The frame cut after a command: `(list, command)`, the list by its
+    /// place in the frame (as `--listing` numbers them), the whole list
+    /// where `command` is `None`. What comes after it is left out, and the
+    /// textures are taken to the states the whole frame leaves them in.
+    pub until: Option<(u32, Option<u32>)>,
+    /// After the run, the textures written from `dump_from` (default: the
+    /// frame's start) to the cut are written to this folder, every
+    /// subresource as the host lays it out for a copy, with `index.tsv`.
+    pub dump: Option<PathBuf>,
+    pub dump_from: Option<(u32, Option<u32>)>,
+    /// More resources to write to `dump`, by id (buffers too).
+    pub dump_ids: Vec<u32>,
 }
 
 impl Default for Options {
@@ -175,6 +187,10 @@ impl Default for Options {
             one_texel: false,
             binds_only: false,
             one_group: false,
+            until: None,
+            dump: None,
+            dump_from: None,
+            dump_ids: Vec::new(),
         }
     }
 }
@@ -192,6 +208,7 @@ impl Options {
             || self.one_texel
             || self.binds_only
             || self.one_group
+            || self.until.is_some()
     }
 
     /// The same without the experiments.
@@ -209,6 +226,8 @@ impl Options {
             one_texel: false,
             binds_only: false,
             one_group: false,
+            until: None,
+            dump: None,
             ..self.clone()
         }
     }
@@ -2914,10 +2933,26 @@ impl Player {
             .collect();
         let mut copies = 0;
         let mut out = Vec::new();
+        // The list (by its place in the frame) the frame is cut in.
+        let mut place = 0u32;
+        let mut cut = false;
         for s in &self.frame.submits {
+            if cut {
+                break;
+            }
             let mut lists = Vec::new();
             for &l in s.lists.iter().filter(|&&l| l != MISSING) {
+                let here = place;
+                place += 1;
                 let mut cmds = self.commands[l as usize].clone();
+                if let Some((list, last)) = o.until
+                    && here == list
+                {
+                    if let Some(last) = last {
+                        cmds.truncate(last as usize + 1);
+                    }
+                    cut = true;
+                }
                 if !skip.is_empty() {
                     let n;
                     (cmds, n) = edit::skip_pipelines(cmds, &skip);
@@ -2966,8 +3001,25 @@ impl Player {
                     cmds = edit::one_group(cmds);
                 }
                 lists.push(cmds);
+                if cut {
+                    break;
+                }
             }
             out.push(lists);
+        }
+        if let Some((list, last)) = o.until {
+            let closing = self.closing(&out);
+            let n = closing.len();
+            if let Some(cmds) = out.last_mut().and_then(|lists| lists.last_mut())
+                && !closing.is_empty()
+            {
+                cmds.push(Cmd::Barriers { all: closing });
+            }
+            report.notes.push(format!(
+                "the frame is cut after {} of list {list} (--until): {} submissions, the last of them cut; {n} textures were taken to the states the whole frame leaves them in",
+                last.map_or("the last command".to_owned(), |c| format!("command {c}")),
+                out.len(),
+            ));
         }
         if !skip.is_empty() {
             report
@@ -3022,6 +3074,222 @@ impl Player {
         }
         report.skipped = skipped;
         out
+    }
+
+    /// Barriers to follow the commands of `submits` (a frame cut short),
+    /// which take every texture from the state they leave it in to the one
+    /// the whole frame leaves it in, as restoring and reading back expect
+    /// ([`Player::make_masters`] works those out the same way).
+    fn closing(&self, submits: &[Vec<Vec<Cmd>>]) -> Vec<Barrier> {
+        let mut states = States::default();
+        let mut decaying = HashSet::new();
+        for r in &self.frame.resources {
+            if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
+                continue;
+            }
+            let subs = gpu::subresources(&r.desc);
+            let decays = r.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0 != 0;
+            if decays {
+                decaying.insert(r.id);
+            }
+            states.add(r.id, subs, r.state[0], decays);
+            if r.state.len() > 1 {
+                for (i, s) in r.state.iter().enumerate() {
+                    states.change(&states::Change {
+                        res: r.id,
+                        sub: i as u32,
+                        after: *s,
+                        promoted: false,
+                        alias: false,
+                    });
+                }
+            }
+        }
+        for (i, lists) in submits.iter().enumerate() {
+            for c in lists.iter().flatten() {
+                let mut changes = Vec::new();
+                states::changes(c, &mut changes);
+                for ch in &changes {
+                    states.change(ch);
+                }
+            }
+            // The last decays after the barriers made here.
+            if i + 1 < submits.len() {
+                states.decay();
+            }
+        }
+        let mut ids: Vec<u32> = self.end.keys().copied().collect();
+        ids.sort_unstable();
+        let mut out = Vec::new();
+        for id in ids {
+            let Some(o) = self.objects.get(&id) else {
+                continue;
+            };
+            if decaying.contains(&id) || self.frame.resources[o.index].idle {
+                continue;
+            }
+            let end = &self.end[&id];
+            let now = states.get(id).unwrap_or(vec![COMMON]);
+            let at = |v: &[u32], k: usize| {
+                if v.len() == 1 {
+                    v[0]
+                } else {
+                    v.get(k).copied().unwrap_or(v[0])
+                }
+            };
+            if now.len() == 1 && end.len() == 1 {
+                if now[0] != end[0] {
+                    out.push(Barrier::Transition {
+                        flags: 0,
+                        res: id,
+                        sub: ALL,
+                        before: now[0] as i32,
+                        after: end[0] as i32,
+                    });
+                }
+                continue;
+            }
+            for k in 0..o.subs as usize {
+                let (a, b) = (at(&now, k), at(end, k));
+                if a != b {
+                    out.push(Barrier::Transition {
+                        flags: 0,
+                        res: id,
+                        sub: k as u32,
+                        before: a as i32,
+                        after: b as i32,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// The textures the commands from `from` to `until` (both included; to
+    /// the frame's end without it) write, as their targets, clears, copies
+    /// and barriers out of or into a state they are written in say.
+    fn written_between(
+        &self,
+        from: (u32, Option<u32>),
+        until: Option<(u32, Option<u32>)>,
+    ) -> BTreeSet<u32> {
+        const WRITE: u32 = RENDER_TARGET | UNORDERED_ACCESS | DEPTH_WRITE | RESOLVE_DEST;
+        let mut out = BTreeSet::new();
+        let mut place = 0u32;
+        for s in &self.frame.submits {
+            for &l in s.lists.iter().filter(|&&l| l != MISSING) {
+                let here = place;
+                place += 1;
+                if here < from.0 || until.is_some_and(|(u, _)| here > u) {
+                    continue;
+                }
+                let cmds = &self.commands[l as usize];
+                let first = if here == from.0 {
+                    from.1.unwrap_or(0) as usize
+                } else {
+                    0
+                };
+                let last = match until {
+                    Some((u, Some(c))) if u == here => {
+                        (c as usize).min(cmds.len().saturating_sub(1))
+                    }
+                    _ => cmds.len().saturating_sub(1),
+                };
+                for c in cmds.iter().take(last + 1).skip(first) {
+                    match c {
+                        Cmd::Targets { colors, depth } => {
+                            out.extend(colors.iter().chain(depth).map(|s| s.res));
+                        }
+                        Cmd::ClearTarget { view, .. } | Cmd::ClearDepth { view, .. } => {
+                            _ = out.insert(view.res)
+                        }
+                        Cmd::CopyTexture {
+                            dst: Loc::Sub { res, .. },
+                            ..
+                        } => _ = out.insert(*res),
+                        Cmd::CopyResource { dst, .. }
+                        | Cmd::Resolve { dst, .. }
+                        | Cmd::ResolveRegion { dst, .. } => _ = out.insert(*dst),
+                        Cmd::Barriers { all } => {
+                            for b in all {
+                                match b {
+                                    Barrier::Transition {
+                                        res, before, after, ..
+                                    } if (*before | *after) as u32 & WRITE != 0 => {
+                                        _ = out.insert(*res)
+                                    }
+                                    Barrier::Uav { res, .. } => _ = out.insert(*res),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        out.retain(|&id| id != NONE && self.objects.contains_key(&id) && !self.is_buffer(id));
+        out
+    }
+
+    /// Writes the resources `--dump` asks for to its folder, each
+    /// subresource as the host lays it out for a copy (`<id>-<sub>.bin`),
+    /// with `index.tsv`: id, subresource, format, width, height, depth, row
+    /// pitch, rows, bytes, name. Returns how many subresources it wrote.
+    fn dump(&mut self, o: &Options, dir: &Path) -> Result<usize> {
+        crate::bench::ensure_outside_repo(dir).map_err(anyhow::Error::msg)?;
+        std::fs::create_dir_all(dir)?;
+        let mut ids = self.written_between(o.dump_from.unwrap_or((0, None)), o.until);
+        ids.extend(o.dump_ids.iter().copied());
+        let mut index = String::new();
+        let mut written = 0;
+        for id in ids {
+            let Some(ob) = self.objects.get(&id) else {
+                continue;
+            };
+            let r = &self.frame.resources[ob.index];
+            let (desc, name, subs) = (gpu::to_desc(&r.desc), r.name.clone(), ob.subs);
+            let is_buffer = r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
+            for sub in 0..if is_buffer { 1 } else { subs.min(64) } {
+                let Some(bytes) = self.contents_of(id, sub)? else {
+                    continue;
+                };
+                let f = if is_buffer {
+                    D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_UNKNOWN,
+                            Width: desc.Width as u32,
+                            Height: 1,
+                            Depth: 1,
+                            RowPitch: desc.Width as u32,
+                        },
+                    }
+                } else {
+                    gpu::footprints(&self.device, &desc, sub, 1).0[0]
+                };
+                let file = format!("{id}-{sub}.bin");
+                // In pieces: one write of more than 2 GB fails under Wine.
+                let mut out = File::create(dir.join(&file))?;
+                for piece in bytes.chunks(256 << 20) {
+                    std::io::Write::write_all(&mut out, piece)?;
+                }
+                let fp = f.Footprint;
+                index.push_str(&format!(
+                    "{id}\t{sub}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{name}\n",
+                    fp.Format.0,
+                    fp.Width,
+                    fp.Height,
+                    fp.Depth,
+                    fp.RowPitch,
+                    bytes.len() / fp.RowPitch.max(1) as usize,
+                    bytes.len(),
+                ));
+                written += 1;
+            }
+        }
+        std::fs::write(dir.join("index.tsv"), index)?;
+        Ok(written)
     }
 
     /// The pipelines of the host layer's argument clamp, and their root
@@ -3919,6 +4187,13 @@ impl Player {
         let mut made = self.prepare(o)?;
         for _ in 0..o.loops.max(1) {
             self.once(o, &mut made)?;
+        }
+        if let Some(dir) = &o.dump {
+            let n = self.dump(o, dir)?;
+            made.report.notes.push(format!(
+                "{n} subresources written to {} (--dump)",
+                dir.display()
+            ));
         }
         let mut report = self.finish(o, made)?;
         if o.leave_out > 0 {

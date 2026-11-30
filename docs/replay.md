@@ -171,6 +171,9 @@ the BLAKE3 of their DXIL.
 | `--no-restore` | leaves what a loop changed, and makes no copies to restore from |
 | `--listing 3..7` | only writes the frame's resources and those lists' commands (no GPU needed, any host) |
 | `--image <file>` | where the picture goes |
+| `--until <list>[:<command>]` | cuts the frame after that list (by its place, as `--listing` numbers them) or that command of it; what follows is left out, and the textures are then taken to the states the whole frame leaves them in, so restoring and reading back work as after a whole frame |
+| `--dump <folder>` | after the run, writes the textures the frame wrote (by its targets, clears, copies and the barriers around writes), from `--dump-from <list>[:<command>]` (default: the start) to the cut, each subresource as the host lays it out for a copy (`<id>-<sub>.bin`), with `index.tsv` (id, subresource, format, width, height, depth, row pitch, rows, bytes, name); `--dump-id <id>` adds a resource. With `--also`, one process dumps one cut after the other: two hosts that run the same cuts tell the first pass whose output differs |
+| `--views-of <id>` | only writes the descriptor slots that name a resource, at the frame's start and as its submissions write them: format, dimension, component mapping and the rest of the description, in words (no GPU needed) |
 
 To measure a change of the translator: record once with the build in use
 (its containers are kept), then, with the changed build and its switches,

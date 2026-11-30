@@ -147,6 +147,39 @@ pub(crate) struct Replay {
     /// Use the D3D12 debug layer, where there is one (slow).
     #[arg(long)]
     debug_layer: bool,
+    /// Cut the frame after this list (by its place, as --listing numbers
+    /// them) or this command of it: `<list>` or `<list>:<command>`. The
+    /// textures are then taken to the states the whole frame leaves them in.
+    #[arg(long, value_parser = at)]
+    until: Option<(u32, Option<u32>)>,
+    /// After the run, write the textures the frame wrote (from --dump-from
+    /// on, to the cut) to this folder, each subresource as the host lays it
+    /// out for a copy, with index.tsv.
+    #[arg(long)]
+    dump: Option<PathBuf>,
+    /// With --dump: only what is written from this list (or command of it)
+    /// on: `<list>` or `<list>:<command>`.
+    #[arg(long, value_parser = at)]
+    dump_from: Option<(u32, Option<u32>)>,
+    /// With --dump: these resources too, by id (may be given several times).
+    #[arg(long)]
+    dump_id: Vec<u32>,
+    /// Only write the descriptor slots that name this resource (by id), at
+    /// the frame's start and as its submissions write them. Needs no GPU.
+    #[arg(long)]
+    views_of: Option<u32>,
+}
+
+/// `<list>` or `<list>:<command>`.
+fn at(text: &str) -> std::result::Result<(u32, Option<u32>), String> {
+    let bad = || format!("{text}: <list> or <list>:<command>");
+    match text.split_once(':') {
+        Some((l, c)) => Ok((
+            l.trim().parse().map_err(|_| bad())?,
+            Some(c.trim().parse().map_err(|_| bad())?),
+        )),
+        None => Ok((text.trim().parse().map_err(|_| bad())?, None)),
+    }
 }
 
 /// `3..7` (both included) or `5`.
@@ -162,6 +195,9 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         let lists = range(text).with_context(|| format!("--listing {text}"))?;
         return look::listing(&r.folder, lists, &mut |line| println!("{line}"));
     }
+    if let Some(id) = r.views_of {
+        return look::views_of(&r.folder, id, &mut |line| println!("{line}"));
+    }
     if r.summary {
         let names = look::Names::read(r.names.as_deref())?;
         return look::summary(&r.folder, &names, r.top, &mut |line| println!("{line}"));
@@ -176,7 +212,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
 fn replay(r: Replay) -> Result<()> {
     crate::far_layers::reject_offline("replay")?;
     // What a replay writes is made of the title's data, as the capture is.
-    for out in r.retranslate.iter().chain(&r.image) {
+    for out in r.retranslate.iter().chain(&r.image).chain(&r.dump) {
         victory_core::ensure_outside_repo(out)?;
     }
     if let Some(into) = &r.retranslate {
@@ -321,6 +357,10 @@ fn options(r: Replay) -> Options {
         shaders_b: r.shaders_b,
         compare: r.compare,
         debug: r.debug_layer,
+        until: r.until,
+        dump: r.dump,
+        dump_from: r.dump_from,
+        dump_ids: r.dump_id,
     }
 }
 
@@ -337,5 +377,8 @@ mod tests {
             ["--pace", "5", "--skip-shader", "victory: clamp", "--compare"]
         );
         assert!(super::words("  ").is_empty());
+        assert_eq!(super::at("12"), Ok((12, None)));
+        assert_eq!(super::at("12:340"), Ok((12, Some(340))));
+        assert!(super::at("12:x").is_err());
     }
 }
