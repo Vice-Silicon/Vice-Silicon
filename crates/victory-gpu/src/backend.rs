@@ -983,7 +983,218 @@ pub(crate) enum DescriptorHeapKind {
     Sampler,
 }
 
-/// Host descriptor heaps, descriptor copies, and raw/null descriptor writes
+/// Host-independent sampler descriptor (`D3D12_SAMPLER_DESC`,
+/// `docs/backend.md`, step 3).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct SamplerDesc {
+    /// Sampling filter (`D3D12_FILTER`).
+    pub(crate) filter: i32,
+    /// U-coordinate addressing mode (`D3D12_TEXTURE_ADDRESS_MODE`).
+    pub(crate) address_u: i32,
+    /// V-coordinate addressing mode (`D3D12_TEXTURE_ADDRESS_MODE`).
+    pub(crate) address_v: i32,
+    /// W-coordinate addressing mode (`D3D12_TEXTURE_ADDRESS_MODE`).
+    pub(crate) address_w: i32,
+    /// Mipmap LOD bias.
+    pub(crate) mip_lod_bias: f32,
+    /// Maximum anisotropy clamp.
+    pub(crate) max_anisotropy: u32,
+    /// Depth comparison function (`D3D12_COMPARISON_FUNC`).
+    pub(crate) comparison_func: i32,
+    /// Border color RGBA.
+    pub(crate) border_color: [f32; 4],
+    /// Minimum LOD clamp.
+    pub(crate) min_lod: f32,
+    /// Maximum LOD clamp.
+    pub(crate) max_lod: f32,
+}
+
+/// Dimension-specific shader resource view parameters (`docs/backend.md`, step 3).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum SrvView {
+    /// Buffer SRV (raw, typed, or structured).
+    Buffer {
+        /// Index of the first element in the view.
+        first_element: u64,
+        /// Number of elements in the view.
+        num_elements: u32,
+        /// Byte stride per element for structured buffers (0 otherwise).
+        structure_byte_stride: u32,
+        /// True for `R32_TYPELESS` raw byte-address buffer views.
+        raw: bool,
+    },
+    /// 1D texture SRV.
+    Texture1D {
+        /// Most detailed mip level.
+        most_detailed_mip: u32,
+        /// Number of mip levels (`u32::MAX` for all remaining).
+        mip_levels: u32,
+        /// Minimum LOD clamp.
+        resource_min_lod_clamp: f32,
+    },
+    /// 1D texture array SRV.
+    Texture1DArray {
+        /// Most detailed mip level.
+        most_detailed_mip: u32,
+        /// Number of mip levels (`u32::MAX` for all remaining).
+        mip_levels: u32,
+        /// First array slice.
+        first_array_slice: u32,
+        /// Number of array slices.
+        array_size: u32,
+        /// Minimum LOD clamp.
+        resource_min_lod_clamp: f32,
+    },
+    /// 2D texture SRV.
+    Texture2D {
+        /// Most detailed mip level.
+        most_detailed_mip: u32,
+        /// Number of mip levels (`u32::MAX` for all remaining).
+        mip_levels: u32,
+        /// Plane slice index.
+        plane_slice: u32,
+        /// Minimum LOD clamp.
+        resource_min_lod_clamp: f32,
+    },
+    /// 2D texture array SRV.
+    Texture2DArray {
+        /// Most detailed mip level.
+        most_detailed_mip: u32,
+        /// Number of mip levels (`u32::MAX` for all remaining).
+        mip_levels: u32,
+        /// First array slice.
+        first_array_slice: u32,
+        /// Number of array slices.
+        array_size: u32,
+        /// Plane slice index.
+        plane_slice: u32,
+        /// Minimum LOD clamp.
+        resource_min_lod_clamp: f32,
+    },
+    /// Multisampled 2D texture SRV.
+    Texture2DMS,
+    /// Multisampled 2D texture array SRV.
+    Texture2DMSArray {
+        /// First array slice.
+        first_array_slice: u32,
+        /// Number of array slices.
+        array_size: u32,
+    },
+    /// 3D volume texture SRV.
+    Texture3D {
+        /// Most detailed mip level.
+        most_detailed_mip: u32,
+        /// Number of mip levels (`u32::MAX` for all remaining).
+        mip_levels: u32,
+        /// Minimum LOD clamp.
+        resource_min_lod_clamp: f32,
+    },
+    /// Cube texture SRV.
+    TextureCube {
+        /// Most detailed mip level.
+        most_detailed_mip: u32,
+        /// Number of mip levels (`u32::MAX` for all remaining).
+        mip_levels: u32,
+        /// Minimum LOD clamp.
+        resource_min_lod_clamp: f32,
+    },
+    /// Cube texture array SRV.
+    TextureCubeArray {
+        /// Most detailed mip level.
+        most_detailed_mip: u32,
+        /// Number of mip levels (`u32::MAX` for all remaining).
+        mip_levels: u32,
+        /// First 2D array face.
+        first_2d_array_face: u32,
+        /// Number of cubes.
+        num_cubes: u32,
+        /// Minimum LOD clamp.
+        resource_min_lod_clamp: f32,
+    },
+}
+
+/// Host-independent shader resource view descriptor
+/// (`D3D12_SHADER_RESOURCE_VIEW_DESC`, `docs/backend.md`, step 3).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SrvDesc {
+    /// `DXGI_FORMAT` value.
+    pub(crate) format: u32,
+    /// Component swizzle (`D3D12_SHADER_COMPONENT_MAPPING`).
+    pub(crate) shader_4_component_mapping: u32,
+    /// Dimension-specific parameters.
+    pub(crate) view: SrvView,
+}
+
+/// Dimension-specific unordered access view parameters (`docs/backend.md`, step 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UavView {
+    /// Buffer UAV (raw, typed, or structured).
+    Buffer {
+        /// Index of the first element in the view.
+        first_element: u64,
+        /// Number of elements in the view.
+        num_elements: u32,
+        /// Byte stride per element for structured buffers (0 otherwise).
+        structure_byte_stride: u32,
+        /// Byte offset of the append/consume counter (0 when unused).
+        counter_offset_in_bytes: u64,
+        /// True for `R32_TYPELESS` raw byte-address buffer views.
+        raw: bool,
+    },
+    /// 1D texture UAV.
+    Texture1D {
+        /// Mipmap slice index.
+        mip_slice: u32,
+    },
+    /// 1D texture array UAV.
+    Texture1DArray {
+        /// Mipmap slice index.
+        mip_slice: u32,
+        /// First array slice.
+        first_array_slice: u32,
+        /// Number of array slices.
+        array_size: u32,
+    },
+    /// 2D texture UAV.
+    Texture2D {
+        /// Mipmap slice index.
+        mip_slice: u32,
+        /// Plane slice index.
+        plane_slice: u32,
+    },
+    /// 2D texture array UAV.
+    Texture2DArray {
+        /// Mipmap slice index.
+        mip_slice: u32,
+        /// First array slice.
+        first_array_slice: u32,
+        /// Number of array slices.
+        array_size: u32,
+        /// Plane slice index.
+        plane_slice: u32,
+    },
+    /// 3D volume texture UAV.
+    Texture3D {
+        /// Mipmap slice index.
+        mip_slice: u32,
+        /// First depth slice.
+        first_w_slice: u32,
+        /// Number of depth slices.
+        w_size: u32,
+    },
+}
+
+/// Host-independent unordered access view descriptor
+/// (`D3D12_UNORDERED_ACCESS_VIEW_DESC`, `docs/backend.md`, step 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UavDesc {
+    /// `DXGI_FORMAT` value.
+    pub(crate) format: u32,
+    /// Dimension-specific parameters.
+    pub(crate) view: UavView,
+}
+
+/// Host descriptor heaps, descriptor copies, and descriptor writes
 /// (`docs/backend.md`, step 3).
 #[allow(dead_code)]
 pub(crate) trait HostDescriptors: Send + Sync {
@@ -1037,6 +1248,29 @@ pub(crate) trait HostDescriptors: Send + Sync {
         first_dword: u64,
         dwords: u32,
         uav: bool,
+        at: Self::CpuDescriptor,
+    );
+
+    /// Writes a sampler descriptor described by `desc` at `at`.
+    fn create_sampler(&self, desc: &SamplerDesc, at: Self::CpuDescriptor);
+
+    /// Writes a shader resource view described by `desc` (or the resource's
+    /// default view when `desc` is `None`) for `resource` (or a null view when
+    /// `resource` is `None`) at `at`.
+    fn create_srv(
+        &self,
+        resource: Option<&Self::Buffer>,
+        desc: Option<&SrvDesc>,
+        at: Self::CpuDescriptor,
+    );
+
+    /// Writes an unordered access view described by `desc` (or the resource's
+    /// default view when `desc` is `None`) for `resource` (or a null view when
+    /// `resource` is `None`) at `at`.
+    fn create_uav(
+        &self,
+        resource: Option<&Self::Buffer>,
+        desc: Option<&UavDesc>,
         at: Self::CpuDescriptor,
     );
 }
@@ -2129,10 +2363,12 @@ mod backend_switch_tests {
 
 #[cfg(test)]
 mod descriptor_tests {
-    use super::{DescriptorHeapKind, HostDescriptors};
+    use super::{
+        DescriptorHeapKind, HostDescriptors, SamplerDesc, SrvDesc, SrvView, UavDesc, UavView,
+    };
     use std::sync::Mutex;
 
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Debug, PartialEq)]
     enum Op {
         CreateHeap(DescriptorHeapKind, u32, bool),
         Increment(DescriptorHeapKind),
@@ -2146,6 +2382,9 @@ mod descriptor_tests {
             uav: bool,
             at: usize,
         },
+        Sampler(SamplerDesc, usize),
+        Srv(Option<u32>, Option<SrvDesc>, usize),
+        Uav(Option<u32>, Option<UavDesc>, usize),
     }
 
     #[derive(Default)]
@@ -2221,6 +2460,24 @@ mod descriptor_tests {
                 at,
             });
         }
+
+        fn create_sampler(&self, desc: &SamplerDesc, at: usize) {
+            self.ops.lock().unwrap().push(Op::Sampler(*desc, at));
+        }
+
+        fn create_srv(&self, resource: Option<&u32>, desc: Option<&SrvDesc>, at: usize) {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(Op::Srv(resource.copied(), desc.copied(), at));
+        }
+
+        fn create_uav(&self, resource: Option<&u32>, desc: Option<&UavDesc>, at: usize) {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(Op::Uav(resource.copied(), desc.copied(), at));
+        }
     }
 
     #[test]
@@ -2234,6 +2491,34 @@ mod descriptor_tests {
         host.create_null_sampler(0x100);
         host.create_raw_buffer_view(Some(&7), 16, 256, true, 0x200);
         host.create_raw_buffer_view(None, 0, 1, false, 0x220);
+        let sampler = SamplerDesc {
+            filter: 21,
+            max_anisotropy: 4,
+            ..Default::default()
+        };
+        let srv = SrvDesc {
+            format: 28,
+            shader_4_component_mapping: 0x1688,
+            view: SrvView::Texture2D {
+                most_detailed_mip: 0,
+                mip_levels: 1,
+                plane_slice: 0,
+                resource_min_lod_clamp: 0.0,
+            },
+        };
+        let uav = UavDesc {
+            format: 41,
+            view: UavView::Buffer {
+                first_element: 2,
+                num_elements: 16,
+                structure_byte_stride: 0,
+                counter_offset_in_bytes: 0,
+                raw: false,
+            },
+        };
+        host.create_sampler(&sampler, 0x120);
+        host.create_srv(Some(&9), Some(&srv), 0x240);
+        host.create_uav(None, Some(&uav), 0x260);
         host.copy_descriptors_simple(DescriptorHeapKind::Sampler, 8, 0x300, 0x100);
         host.copy_descriptors(
             DescriptorHeapKind::Resource,
@@ -2261,6 +2546,9 @@ mod descriptor_tests {
                     uav: false,
                     at: 0x220,
                 },
+                Op::Sampler(sampler, 0x120),
+                Op::Srv(Some(9), Some(srv), 0x240),
+                Op::Uav(None, Some(uav), 0x260),
                 Op::CopySimple(DescriptorHeapKind::Sampler, 8, 0x300, 0x100),
                 Op::Copy(
                     DescriptorHeapKind::Resource,

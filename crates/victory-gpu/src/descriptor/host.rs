@@ -23,7 +23,10 @@ use super::{
     VIEW_TAG, View, ViewPin, view_at, view_gen_current, views_at_batch, views_current_into,
     views_forgot,
 };
-use crate::backend::{DescriptorHeapKind, HostDescriptors, HostGpu, HostMemory};
+use crate::backend::{
+    DescriptorHeapKind, HostDescriptors, HostGpu, HostMemory, SamplerDesc, SrvDesc, SrvView,
+    UavDesc, UavView,
+};
 use crate::host::host;
 
 const SYNC_BLOCK_SLOTS: u32 = 128;
@@ -3059,6 +3062,177 @@ fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     }
 }
 
+fn backend_sampler(desc: &D3D12_SAMPLER_DESC) -> SamplerDesc {
+    SamplerDesc {
+        filter: desc.Filter.0,
+        address_u: desc.AddressU.0,
+        address_v: desc.AddressV.0,
+        address_w: desc.AddressW.0,
+        mip_lod_bias: desc.MipLODBias,
+        max_anisotropy: desc.MaxAnisotropy,
+        comparison_func: desc.ComparisonFunc.0,
+        border_color: desc.BorderColor,
+        min_lod: desc.MinLOD,
+        max_lod: desc.MaxLOD,
+    }
+}
+
+fn backend_srv(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> Option<SrvDesc> {
+    // SAFETY: each branch reads only the union member matching `desc.ViewDimension`.
+    let view = unsafe {
+        match desc.ViewDimension {
+            D3D12_SRV_DIMENSION_BUFFER => {
+                let b = desc.Anonymous.Buffer;
+                SrvView::Buffer {
+                    first_element: b.FirstElement,
+                    num_elements: b.NumElements,
+                    structure_byte_stride: b.StructureByteStride,
+                    raw: b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0,
+                }
+            }
+            D3D12_SRV_DIMENSION_TEXTURE1D => {
+                let t = desc.Anonymous.Texture1D;
+                SrvView::Texture1D {
+                    most_detailed_mip: t.MostDetailedMip,
+                    mip_levels: t.MipLevels,
+                    resource_min_lod_clamp: t.ResourceMinLODClamp,
+                }
+            }
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY => {
+                let t = desc.Anonymous.Texture1DArray;
+                SrvView::Texture1DArray {
+                    most_detailed_mip: t.MostDetailedMip,
+                    mip_levels: t.MipLevels,
+                    first_array_slice: t.FirstArraySlice,
+                    array_size: t.ArraySize,
+                    resource_min_lod_clamp: t.ResourceMinLODClamp,
+                }
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2D => {
+                let t = desc.Anonymous.Texture2D;
+                SrvView::Texture2D {
+                    most_detailed_mip: t.MostDetailedMip,
+                    mip_levels: t.MipLevels,
+                    plane_slice: t.PlaneSlice,
+                    resource_min_lod_clamp: t.ResourceMinLODClamp,
+                }
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                let t = desc.Anonymous.Texture2DArray;
+                SrvView::Texture2DArray {
+                    most_detailed_mip: t.MostDetailedMip,
+                    mip_levels: t.MipLevels,
+                    first_array_slice: t.FirstArraySlice,
+                    array_size: t.ArraySize,
+                    plane_slice: t.PlaneSlice,
+                    resource_min_lod_clamp: t.ResourceMinLODClamp,
+                }
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DMS => SrvView::Texture2DMS,
+            D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY => {
+                let t = desc.Anonymous.Texture2DMSArray;
+                SrvView::Texture2DMSArray {
+                    first_array_slice: t.FirstArraySlice,
+                    array_size: t.ArraySize,
+                }
+            }
+            D3D12_SRV_DIMENSION_TEXTURE3D => {
+                let t = desc.Anonymous.Texture3D;
+                SrvView::Texture3D {
+                    most_detailed_mip: t.MostDetailedMip,
+                    mip_levels: t.MipLevels,
+                    resource_min_lod_clamp: t.ResourceMinLODClamp,
+                }
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBE => {
+                let t = desc.Anonymous.TextureCube;
+                SrvView::TextureCube {
+                    most_detailed_mip: t.MostDetailedMip,
+                    mip_levels: t.MipLevels,
+                    resource_min_lod_clamp: t.ResourceMinLODClamp,
+                }
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+                let t = desc.Anonymous.TextureCubeArray;
+                SrvView::TextureCubeArray {
+                    most_detailed_mip: t.MostDetailedMip,
+                    mip_levels: t.MipLevels,
+                    first_2d_array_face: t.First2DArrayFace,
+                    num_cubes: t.NumCubes,
+                    resource_min_lod_clamp: t.ResourceMinLODClamp,
+                }
+            }
+            _ => return None,
+        }
+    };
+    Some(SrvDesc {
+        format: desc.Format.0 as u32,
+        shader_4_component_mapping: desc.Shader4ComponentMapping,
+        view,
+    })
+}
+
+fn backend_uav(desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> Option<UavDesc> {
+    // SAFETY: each branch reads only the union member matching `desc.ViewDimension`.
+    let view = unsafe {
+        match desc.ViewDimension {
+            D3D12_UAV_DIMENSION_BUFFER => {
+                let b = desc.Anonymous.Buffer;
+                UavView::Buffer {
+                    first_element: b.FirstElement,
+                    num_elements: b.NumElements,
+                    structure_byte_stride: b.StructureByteStride,
+                    counter_offset_in_bytes: b.CounterOffsetInBytes,
+                    raw: b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0,
+                }
+            }
+            D3D12_UAV_DIMENSION_TEXTURE1D => {
+                let t = desc.Anonymous.Texture1D;
+                UavView::Texture1D {
+                    mip_slice: t.MipSlice,
+                }
+            }
+            D3D12_UAV_DIMENSION_TEXTURE1DARRAY => {
+                let t = desc.Anonymous.Texture1DArray;
+                UavView::Texture1DArray {
+                    mip_slice: t.MipSlice,
+                    first_array_slice: t.FirstArraySlice,
+                    array_size: t.ArraySize,
+                }
+            }
+            D3D12_UAV_DIMENSION_TEXTURE2D => {
+                let t = desc.Anonymous.Texture2D;
+                UavView::Texture2D {
+                    mip_slice: t.MipSlice,
+                    plane_slice: t.PlaneSlice,
+                }
+            }
+            D3D12_UAV_DIMENSION_TEXTURE2DARRAY => {
+                let t = desc.Anonymous.Texture2DArray;
+                UavView::Texture2DArray {
+                    mip_slice: t.MipSlice,
+                    first_array_slice: t.FirstArraySlice,
+                    array_size: t.ArraySize,
+                    plane_slice: t.PlaneSlice,
+                }
+            }
+            D3D12_UAV_DIMENSION_TEXTURE3D => {
+                let t = desc.Anonymous.Texture3D;
+                UavView::Texture3D {
+                    mip_slice: t.MipSlice,
+                    first_w_slice: t.FirstWSlice,
+                    w_size: t.WSize,
+                }
+            }
+            _ => return None,
+        }
+    };
+    Some(UavDesc {
+        format: desc.Format.0 as u32,
+        view,
+    })
+}
+
 /// The byte stride of a buffer view (its element size, at least 1), 0 for
 /// other views: what the view-stride table holds for it.
 pub(crate) fn view_stride(view: &View) -> u32 {
@@ -3685,11 +3859,8 @@ fn buffer_srv(
         desc.Format = widened_format(desc.Format.0).expect("a three-channel format");
         buffer.FirstElement = 0;
         buffer.NumElements = count;
-        // SAFETY: a live widened buffer and a slot of our heap.
-        unsafe {
-            host.device
-                .CreateShaderResourceView(&widened.buffer, Some(&desc), at)
-        };
+        let backend_desc = backend_srv(&desc)?;
+        host.create_srv(Some(&widened.buffer), Some(&backend_desc), at);
         return Some(Some((
             widened.buffer.clone(),
             Some(HeldSource::Widened(widened, shadow.clone())),
@@ -3719,11 +3890,8 @@ fn buffer_srv(
             _ => once!(byte, stride, "structured buffer view not made raw: unaligned"),
         }
     }
-    // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
-    };
+    let backend_desc = backend_srv(&desc)?;
+    host.create_srv(Some(&shadow.buffer), Some(&backend_desc), at);
     Some(Some((
         shadow.buffer.clone(),
         own.then(|| HeldSource::Shadow(shadow)),
@@ -3815,15 +3983,8 @@ fn buffer_uav(
             return None;
         }
     }
-    // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
-        host.device.CreateUnorderedAccessView(
-            &shadow.buffer,
-            None::<&ID3D12Resource>,
-            Some(&desc),
-            at,
-        )
-    };
+    let backend_desc = backend_uav(&desc)?;
+    host.create_uav(Some(&shadow.buffer), Some(&backend_desc), at);
     // CreateUnorderedAccessView is void and cannot report failure directly.
     // If it removed the native device, do not keep its descriptor or mark.
     // SAFETY: a plain device query.
@@ -4038,14 +4199,11 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                 if !fits(&copy, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
-                // SAFETY: a live texture and a slot of our heap.
-                unsafe {
-                    device.CreateShaderResourceView(
-                        texture,
-                        desc.as_ref().map(std::ptr::from_ref),
-                        at,
-                    )
+                let backend_desc = match desc.as_ref() {
+                    Some(d) => Some(backend_srv(d)?),
+                    None => None,
                 };
+                host.create_srv(Some(texture), backend_desc.as_ref(), at);
                 Some(Some((texture.clone(), None)))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
@@ -4095,15 +4253,11 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             if !fits(&copy, desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
             }
-            // SAFETY: a live texture and a slot of our heap.
-            unsafe {
-                device.CreateUnorderedAccessView(
-                    texture,
-                    None::<&ID3D12Resource>,
-                    desc.as_ref().map(std::ptr::from_ref),
-                    at,
-                )
+            let backend_desc = match desc.as_ref() {
+                Some(d) => Some(backend_uav(d)?),
+                None => None,
             };
+            host.create_uav(Some(texture), backend_desc.as_ref(), at);
             Some(Some((texture.clone(), None)))
         }
         View::Sampler(words) => {
@@ -4113,14 +4267,12 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
-            // SAFETY: a slot of our sampler heap.
-            unsafe { device.CreateSampler(&desc, at) };
+            host.create_sampler(&backend_sampler(&desc), at);
             Some(None)
         }
         View::ConsoleSampler(words) => {
             let desc = crate::sampler::console(words, crate::sampler::aniso_point_mip(device));
-            // SAFETY: a slot of our sampler heap.
-            unsafe { device.CreateSampler(&desc, at) };
+            host.create_sampler(&backend_sampler(&desc), at);
             Some(None)
         }
         View::Placed(unordered, resource, desc) => {
@@ -4319,15 +4471,9 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     } else {
         null_uav_desc(dimension)
     };
-    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device.CreateUnorderedAccessView(
-            None::<&ID3D12Resource>,
-            None::<&ID3D12Resource>,
-            Some(&desc),
-            at,
-        )
-    };
+    if let Some(backend_desc) = backend_uav(&desc) {
+        host.create_uav(None, Some(&backend_desc), at);
+    }
 }
 
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
@@ -4374,23 +4520,7 @@ fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
 /// buffers).
 fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
-    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: DXGI_FORMAT_R32_TYPELESS,
-        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Buffer: D3D12_BUFFER_SRV {
-                NumElements: 1,
-                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-                ..Default::default()
-            },
-        },
-    };
-    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
-    };
+    host.create_raw_buffer_view(None, 0, 1, false, at);
 }
 
 /// A texture view that reads zeros with the dimension (and mip and array
@@ -4413,11 +4543,9 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let mut desc = srv_desc(&w);
     desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
-    };
+    if let Some(backend_desc) = backend_srv(&desc) {
+        host.create_srv(None, Some(&backend_desc), at);
+    }
 }
 
 /// A view that reads zeros, for slots whose view the host cannot make.
@@ -4426,22 +4554,20 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// page faults (2026-11-24, run w10), so they are not the cause.
 fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
-    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_SRV {
-                MipLevels: 1,
-                ..Default::default()
+    host.create_srv(
+        None,
+        Some(&SrvDesc {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32,
+            shader_4_component_mapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            view: SrvView::Texture2D {
+                most_detailed_mip: 0,
+                mip_levels: 1,
+                plane_slice: 0,
+                resource_min_lod_clamp: 0.0,
             },
-        },
-    };
-    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
-    };
+        }),
+        at,
+    );
 }
 
 /// The most 32-bit elements a raw view holds ([`HostHeap::raw_view_at`]).
