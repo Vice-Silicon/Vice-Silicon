@@ -6221,6 +6221,10 @@ mod tests {
 
     #[test]
     fn fast_heap_sync_handles_placed_null_duplicates_forget_and_concurrent_rewrite() {
+        // Placed-texture slots left null until drawn (`0`): with the default
+        // `keep`, a host texture another test left at a reused address is made
+        // at once and the slot is kept.
+        let _guard = PlacedAtOnceGuard::set(PlacedAtOnce::Off);
         let Some(host) = HostHeap::new(false, 512) else {
             return;
         };
