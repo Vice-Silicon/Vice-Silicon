@@ -37,6 +37,8 @@ use crate::backend::{
     BufferState, HostCommands, HostMemory, HostTextures, TextureBox, TextureCopyLocation,
     TextureFootprint, TextureState,
 };
+#[cfg(feature = "diagnostics")]
+use crate::copystat::{C, add, time_texture_upload};
 use crate::host::{HostList, host};
 use crate::object::This;
 use windows::core::Interface;
@@ -1072,6 +1074,8 @@ impl Staging {
             let last = &mut *guard;
             // Most refreshes find nothing: the tracker's dense bit says so
             // without its lock (123,000 refreshes a frame, run evict3).
+            #[cfg(feature = "diagnostics")]
+            let planning = time_texture_upload(C::TexturePlanUs);
             let (copy, zero) = if forced {
                 let _ = t.take_split(start, start + size);
                 (vec![(start, start + size)], Vec::new())
@@ -1177,6 +1181,8 @@ impl Staging {
             {
                 return (0, None);
             }
+            #[cfg(feature = "diagnostics")]
+            drop(planning);
             // Read only mapped spans through `copy_mapped`; pages known to be
             // unmapped from `take_split` are zeroed directly so `copy_mapped`
             // never enters its per-region `VirtualQuery` fallback on streamed
@@ -1187,12 +1193,20 @@ impl Staging {
             let mut bytes = 0;
             let mut zeroed_bytes = 0;
             let mut done: Vec<(usize, usize)> = Vec::new();
+            #[cfg(feature = "diagnostics")]
+            let reading = time_texture_upload(C::TextureReadUs);
+            #[cfg(feature = "diagnostics")]
+            let (mut ranges, mut calls) = (0, 0);
             for (i, band) in &plan {
                 let (a, b) = match band {
                     Some((rows, _)) if rows.is_empty() => continue,
                     Some((_, tiled)) => (tiled.start, tiled.end.min(size)),
                     None => span(*i),
                 };
+                #[cfg(feature = "diagnostics")]
+                if reading.is_some() && a < b {
+                    ranges += 1;
+                }
                 if a < b && !done.contains(&(a, b)) {
                     let (mapped, zeroed) = read_span_skipping_unmapped(
                         read,
@@ -1201,6 +1215,10 @@ impl Staging {
                         b,
                         &last.unmapped,
                         |off, dst| {
+                            #[cfg(feature = "diagnostics")]
+                            if reading.is_some() {
+                                calls += 1;
+                            }
                             crate::host::copy_mapped(
                                 dst.as_mut_ptr(),
                                 self.memory.wrapping_add(off),
@@ -1215,11 +1233,19 @@ impl Staging {
                 }
             }
             #[cfg(feature = "diagnostics")]
+            if reading.is_some() {
+                drop(reading);
+                add(C::TextureReadRanges, ranges);
+                add(C::TextureReadCalls, calls);
+            }
+            #[cfg(feature = "diagnostics")]
             if zeroed_bytes > 0 {
                 crate::copystat::add(crate::copystat::C::Unmapped, zeroed_bytes as u64);
             }
             #[cfg(not(feature = "diagnostics"))]
             let _ = zeroed_bytes;
+            #[cfg(feature = "diagnostics")]
+            let classifying = time_texture_upload(C::TextureClassifyUs);
             let fresh: Vec<Sub> = plan
                 .into_iter()
                 .filter_map(|(i, band)| match band {
@@ -1248,6 +1274,8 @@ impl Staging {
                     }
                 })
                 .collect();
+            #[cfg(feature = "diagnostics")]
+            drop(classifying);
             if fresh.is_empty() {
                 return (bytes, None);
             }
@@ -1284,6 +1312,8 @@ impl Staging {
         // A large memory on the workers, a part each: one thread reads and
         // compares at about 14 GB/s under Wine on Rosetta, so a 90 MiB
         // texture held a refresh 6.5 ms on one worker, 2.8 ms on three.
+        #[cfg(feature = "diagnostics")]
+        let comparing = time_texture_upload(C::TextureCompareUs);
         let runs;
         (guard, runs) = if guard.valid
             && size > COMPARE_PART
@@ -1297,6 +1327,8 @@ impl Staging {
             });
             (guard, runs)
         };
+        #[cfg(feature = "diagnostics")]
+        drop(comparing);
         let last = &mut *guard;
         let Some(runs) = runs else {
             #[cfg(feature = "diagnostics")]
@@ -1401,7 +1433,11 @@ impl Staging {
     ) -> Option<(ID3D12Resource, u64)> {
         let packed = self.packed_band(subresources);
         let size = packed.as_ref().map_or(self.size, PackedBand::bytes);
+        #[cfg(feature = "diagnostics")]
+        let allocating = time_texture_upload(C::TextureAllocUs);
         let (buffer, at, data) = alloc(size)?;
+        #[cfg(feature = "diagnostics")]
+        drop(allocating);
         #[cfg(feature = "diagnostics")]
         // Scanned only when its message is wanted: a pass over every
         // texture read, in timing runs too.
@@ -1416,6 +1452,8 @@ impl Staging {
                 tracing::debug!(memory = ?self.memory, desc = ?self.layout.desc, "a sampled texture detiled");
             }
         }
+        #[cfg(feature = "diagnostics")]
+        let _detiling = time_texture_upload(C::TextureDetileUs);
         for (i, band) in subresources {
             let i = *i;
             let (mip, slice) = (i % self.mips, i / self.mips);

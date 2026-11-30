@@ -1240,8 +1240,12 @@ pub(crate) fn uploads_for_slot(
     heaps: &[Arc<Viewed>],
     textures: &[(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)],
 ) -> Option<Uploads> {
+    #[cfg(feature = "diagnostics")]
+    use crate::copystat::{C, time_texture_upload};
     static LIST: [Mutex<Holder>; crate::host::MAX_FLIGHTS_CAP] =
         [const { Mutex::new(Holder(None, false)) }; crate::host::MAX_FLIGHTS_CAP];
+    #[cfg(feature = "diagnostics")]
+    let setup = time_texture_upload(C::UploadSetupUs);
     let slot = slot % crate::host::MAX_FLIGHTS_CAP;
     let pool = &LIST[slot];
     let list = {
@@ -1275,6 +1279,10 @@ pub(crate) fn uploads_for_slot(
         worker: Mutex::new(None),
     };
     let list = uploads.list();
+    #[cfg(feature = "diagnostics")]
+    drop(setup);
+    #[cfg(feature = "diagnostics")]
+    let selecting = time_texture_upload(C::UploadSelectUs);
     // What to bring up: the textures lists read through tables, and those
     // the heaps view that shaders read lately. Collected under the heaps'
     // locks and brought up without them, several at a time: reading title
@@ -1340,7 +1348,16 @@ pub(crate) fn uploads_for_slot(
     let mut recorded = false;
     // The textures copied into stay alive in `work` until recorded.
     let mut readable = Vec::new();
-    for ((staging, copy), upload) in work.iter().zip(crate::texture::refresh_all(&work)) {
+    #[cfg(feature = "diagnostics")]
+    drop(selecting);
+    #[cfg(feature = "diagnostics")]
+    let refreshing = time_texture_upload(C::UploadRefreshUs);
+    let refreshed = crate::texture::refresh_all(&work);
+    #[cfg(feature = "diagnostics")]
+    drop(refreshing);
+    #[cfg(feature = "diagnostics")]
+    let _recording = time_texture_upload(C::UploadRecordUs);
+    for ((staging, copy), upload) in work.iter().zip(refreshed) {
         if let Some(upload) = upload {
             readable.extend(crate::texture::record_upload(list, copy, staging, &upload));
             recorded = true;

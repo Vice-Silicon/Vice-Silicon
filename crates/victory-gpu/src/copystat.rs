@@ -143,12 +143,77 @@ pub(crate) enum C {
     TwinToDepthBytes,
     TwinToTwin,
     TwinToTwinBytes,
+    /// Submit-thread wall time by upload phase.
+    UploadSetupUs,
+    UploadSelectUs,
+    UploadRefreshUs,
+    UploadRecordUs,
+    /// Accumulated refresh time, including work done in parallel.
+    TexturePlanUs,
+    TextureReadUs,
+    TextureReadRanges,
+    TextureReadCalls,
+    TextureClassifyUs,
+    TextureCompareUs,
+    TextureAllocUs,
+    TextureDetileUs,
 }
-const COUNTERS: usize = C::TwinToTwinBytes as usize + 1;
+const COUNTERS: usize = C::TextureDetileUs as usize + 1;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
     COUNT[c as usize].fetch_add(n, Relaxed);
+}
+
+pub(crate) fn time_texture_upload(counter: C) -> Option<crate::watch::Timed> {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ENABLED
+        .get_or_init(|| crate::switch::on("VICTORY_TEXTURE_UPLOAD_TIMING"))
+        .then(|| crate::watch::Timed(std::time::Instant::now(), counter))
+}
+
+fn texture_upload_report(c: &[f64]) -> Option<String> {
+    if c[C::UploadSetupUs as usize..=C::TextureDetileUs as usize]
+        .iter()
+        .all(|&n| n == 0.0)
+    {
+        return None;
+    }
+    let ms = |counter: C| c[counter as usize] / 1e3;
+    Some(format!(
+        "texture uploads per frame: submit wall ms setup {:.1}, selection {:.1}, refresh {:.1}, record {:.1}; \
+         accumulated refresh ms tracked planning {:.1}, tracked reads {:.1} ({:.1} source ranges, {:.1} mapped calls), \
+         tracked classification {:.1}, untracked read and compare {:.1}, staging allocation {:.1}, detile {:.1}",
+        ms(C::UploadSetupUs),
+        ms(C::UploadSelectUs),
+        ms(C::UploadRefreshUs),
+        ms(C::UploadRecordUs),
+        ms(C::TexturePlanUs),
+        ms(C::TextureReadUs),
+        c[C::TextureReadRanges as usize],
+        c[C::TextureReadCalls as usize],
+        ms(C::TextureClassifyUs),
+        ms(C::TextureCompareUs),
+        ms(C::TextureAllocUs),
+        ms(C::TextureDetileUs),
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn texture_upload_report_distinguishes_wall_time_refresh_time_and_counts() {
+    let mut per_frame = [0.0; COUNTERS];
+    per_frame[C::UploadsUs as usize] = 15_000.0;
+    assert!(texture_upload_report(&per_frame).is_none());
+    per_frame[C::UploadRefreshUs as usize] = 12_300.0;
+    per_frame[C::TextureReadUs as usize] = 24_500.0;
+    per_frame[C::TextureReadRanges as usize] = 6.5;
+    per_frame[C::TextureReadCalls as usize] = 8.0;
+    per_frame[C::TextureDetileUs as usize] = 1_200.0;
+    let report = texture_upload_report(&per_frame).unwrap();
+    assert!(report.contains("submit wall ms setup 0.0, selection 0.0, refresh 12.3, record 0.0"));
+    assert!(report.contains("tracked reads 24.5 (6.5 source ranges, 8.0 mapped calls)"));
+    assert!(report.ends_with("staging allocation 0.0, detile 1.2"));
 }
 
 /// A counter's count so far, for the tests.
@@ -408,6 +473,9 @@ pub(crate) fn log(frames: f64) {
             (hard - HARD.swap(hard, Relaxed).min(hard)) as f64 / frames
         },
     );
+    if let Some(report) = texture_upload_report(&c) {
+        tracing::info!("{report}");
+    }
     let held: Vec<String> = crate::watch::held_times()
         .iter()
         .map(|(line, total, longest)| format!("watch.rs:{line} {:.1} ms (longest {longest:.1})", total / frames))
