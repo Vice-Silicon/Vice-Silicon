@@ -133,6 +133,8 @@ mod sampler;
 pub mod shader_cache;
 #[cfg(windows)]
 mod shadow;
+#[cfg(any(windows, test))]
+mod slow_frames;
 #[cfg(windows)]
 mod tiled;
 #[cfg(windows)]

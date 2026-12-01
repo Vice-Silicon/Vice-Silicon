@@ -4083,6 +4083,7 @@ impl Released {
     fn remade(&mut self, start: u64) {
         if self.starts.remove(&start) {
             self.remade += 1;
+            crate::slow_frames::remade();
         }
     }
 }

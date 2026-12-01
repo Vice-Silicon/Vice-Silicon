@@ -528,11 +528,22 @@ impl PhaseClock {
     /// Counts the time since the last lap as `phase`'s.
     fn lap(&mut self, phase: Phase) {
         let now = std::time::Instant::now();
-        PREP_PHASES[phase as usize]
-            .fetch_add((now - self.0).as_nanos() as u64, Ordering::Relaxed);
+        let ns = (now - self.0).as_nanos() as u64;
+        PREP_PHASES[phase as usize].fetch_add(ns, Ordering::Relaxed);
+        crate::slow_frames::add_phase(phase as usize, ns);
         self.0 = now;
     }
 }
+
+/// Adds to `PREPARING[i]`, and to the frame's own count with
+/// `VICTORY_SLOW_FRAMES` (`crate::slow_frames`).
+pub(crate) fn note_preparing(i: usize, v: u64) {
+    PREPARING[i].fetch_add(v, Ordering::Relaxed);
+    crate::slow_frames::add_preparing(i, v);
+}
+
+/// The phase names [`crate::slow_frames`] logs by.
+pub(crate) const SLOW_PHASE_NAMES: [&str; crate::slow_frames::PHASES] = PHASE_NAMES;
 
 /// The phases' microseconds since the last call, by [`PHASE_NAMES`]
 /// (counted in nanoseconds: a phase between two lists is often less than one).
@@ -7194,8 +7205,8 @@ impl HostList {
             };
             if let Some(copy_started) = copy_started {
                 let us = copy_started.elapsed().as_micros() as u64;
-                PREPARING[0].fetch_add(us, Ordering::Relaxed);
-                PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+                note_preparing(0, us);
+                note_preparing(1, copied as u64);
                 let kind = if matches!(step, Step::Fill(..)) { 3 } else { 0 };
                 COPY_KINDS[kind].fetch_add(1, Ordering::Relaxed);
                 COPY_KINDS[kind + 1].fetch_add(us, Ordering::Relaxed);
@@ -7872,8 +7883,8 @@ impl Batch {
                     have.insert(from, to, 0);
                 }
             }
-            PREPARING[0].fetch_add(total_us, Ordering::Relaxed);
-            PREPARING[1].fetch_add(total as u64, Ordering::Relaxed);
+            note_preparing(0, total_us);
+            note_preparing(1, total as u64);
             return total;
         }
         for (shadow, ranges) in work {
@@ -7912,8 +7923,8 @@ impl Batch {
                 have.insert(from, to, 0);
             }
         }
-        PREPARING[0].fetch_add(total_us, Ordering::Relaxed);
-        PREPARING[1].fetch_add(total as u64, Ordering::Relaxed);
+        note_preparing(0, total_us);
+        note_preparing(1, total as u64);
         total
     }
 
