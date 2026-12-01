@@ -5,7 +5,9 @@
 //! overlap them with per-submission fences once more than clears run.
 
 mod calls;
+mod descriptors;
 mod flight;
+mod pipelines;
 #[cfg(test)]
 mod present_probe;
 pub(crate) mod same_copy;
@@ -19,9 +21,9 @@ use std::time::{Duration, Instant};
 
 use crate::backend::{
     BackendKind, BufferState, ClearRect, HostBackend, HostCommands, HostCompute, HostExecution,
-    HostGpu, HostGraphics, HostMemory, HostPipelines, HostPresent, HostRect, HostRenderTargets,
-    HostTextures, IndexBufferView, TextureBox, TextureCopyLocation, TextureState, TitleBuffer,
-    VertexBufferView, Viewport,
+    HostGpu, HostGraphics, HostGraphicsBindings, HostMemory, HostPresent, HostRect,
+    HostRenderTargets, HostTextures, IndexBufferView, TextureBox, TextureCopyLocation,
+    TextureState, TitleBuffer, VertexBufferView, Viewport,
 };
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -8004,35 +8006,6 @@ impl HostMemory for Host {
     }
 }
 
-impl HostPipelines for Host {
-    type RootSignature = ID3D12RootSignature;
-    type PipelineState = ID3D12PipelineState;
-    type PipelineError = windows::core::Error;
-
-    fn create_root_signature(&self, blob: &[u8]) -> windows::core::Result<ID3D12RootSignature> {
-        // SAFETY: `blob` contains serialized root signature bytes or embedded container bytes.
-        unsafe { self.device.CreateRootSignature(0, blob) }
-    }
-
-    fn create_compute_pipeline(
-        &self,
-        root: &ID3D12RootSignature,
-        bytecode: &[u8],
-    ) -> windows::core::Result<ID3D12PipelineState> {
-        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            // SAFETY: a borrowed pointer the description never releases.
-            pRootSignature: unsafe { std::mem::transmute_copy(root) },
-            CS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: bytecode.as_ptr().cast(),
-                BytecodeLength: bytecode.len(),
-            },
-            ..Default::default()
-        };
-        // SAFETY: `desc` points to `root` and `bytecode` for the duration of the call.
-        unsafe { self.device.CreateComputePipelineState(&desc) }
-    }
-}
-
 impl HostPresent for Host {
     type Texture = ID3D12Resource;
 
@@ -8593,6 +8566,52 @@ impl HostExecution for HostList {
                 }
             }
         }
+    }
+}
+
+impl HostGraphicsBindings for HostList {
+    type RootSignature = ID3D12RootSignature;
+    type GpuView = D3D12_GPU_DESCRIPTOR_HANDLE;
+
+    fn set_graphics_root_signature(&self, root: &ID3D12RootSignature) {
+        // SAFETY: an open command list and a live root signature.
+        unsafe { self.list.SetGraphicsRootSignature(root) };
+    }
+
+    fn set_graphics_constants(&self, slot: u32, words: &[u32], offset: u32) {
+        if words.is_empty() {
+            return;
+        }
+        // SAFETY: an open command list and `words` covers `words.len()` dwords.
+        unsafe {
+            self.list
+                .SetGraphicsRoot32BitConstants(slot, words.len() as u32, words.as_ptr().cast(), offset);
+        }
+    }
+
+    fn set_graphics_cbv(&self, slot: u32, gpu_address: u64) {
+        // SAFETY: an open command list and a live host GPU buffer address.
+        unsafe { self.list.SetGraphicsRootConstantBufferView(slot, gpu_address) };
+    }
+
+    fn set_graphics_srv(&self, slot: u32, gpu_address: u64) {
+        // SAFETY: an open command list and a live host GPU buffer address.
+        unsafe { self.list.SetGraphicsRootShaderResourceView(slot, gpu_address) };
+    }
+
+    fn set_graphics_uav(&self, slot: u32, gpu_address: u64) {
+        // SAFETY: an open command list and a live host GPU buffer address.
+        unsafe { self.list.SetGraphicsRootUnorderedAccessView(slot, gpu_address) };
+    }
+
+    fn set_graphics_descriptor_table(&self, slot: u32, base: &D3D12_GPU_DESCRIPTOR_HANDLE) {
+        // SAFETY: an open command list and a live shader-visible descriptor handle.
+        unsafe { self.list.SetGraphicsRootDescriptorTable(slot, *base) };
+    }
+
+    fn set_compute_descriptor_table(&self, slot: u32, base: &D3D12_GPU_DESCRIPTOR_HANDLE) {
+        // SAFETY: an open command list and a live shader-visible descriptor handle.
+        unsafe { self.list.SetComputeRootDescriptorTable(slot, *base) };
     }
 }
 
@@ -12502,5 +12521,287 @@ void main(uint3 id : SV_DispatchThreadID) {
                 assert_eq!(got, &[0, 255, 0, 255], "pixel ({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn host_graphics_bindings_and_tables_roundtrip() {
+        use crate::backend::{
+            BufferState, HostCommands, HostCompute, HostExecution, HostGpu, HostGraphics,
+            HostGraphicsBindings, HostMemory, HostRect, Viewport,
+        };
+        use crate::compute::{Param, pipeline, root_signature, srv, uav};
+        use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::s;
+
+        let Some(host) = super::host() else {
+            return;
+        };
+        let _mode = super::ModeGuard::new(false, false);
+
+        // Compute pass using `set_compute_descriptor_table` + root constants:
+        // reads `t0` from slot 0 and writes `src[0] + addend` into `u0` at slot 1.
+        let cs_table = [srv(0, 1), uav(0, 1)];
+        let Ok((cs_root, cs_pso)) = pipeline(
+            r#"
+cbuffer C : register(b0) { uint addend; uint u0_pad; uint u1_pad; uint u2_pad; };
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[numthreads(1, 1, 1)]
+void main() {
+    dst.Store(0, src.Load(0) + addend);
+}
+"#,
+            s!("host_compute_table_roundtrip"),
+            0,
+            &[
+                Param::Constants {
+                    register: 0,
+                    count: 4,
+                },
+                Param::Table(&cs_table),
+            ],
+        ) else {
+            return;
+        };
+
+        let (cs_src, cs_src_ptr) = host.upload_buffer(64).expect("cs upload");
+        let (cs_dst, _) = host.shared_buffer(64).expect("cs shared");
+        let (cs_rb, cs_rb_ptr) = host.readback_buffer(64).expect("cs readback");
+        // SAFETY: mapped upload and readback buffers owned by this test.
+        unsafe {
+            cs_src_ptr.cast::<u32>().write_volatile(30);
+            std::ptr::write_bytes(cs_rb_ptr, 0, 16);
+        }
+
+        // Graphics pass exercising root signature, root constants, root CBV/SRV/UAV,
+        // and graphics descriptor table via a full-screen 1x1 triangle draw.
+        const GFX_HLSL: &str = r#"
+cbuffer RootConst : register(b0) { uint k0; uint k1; uint k2; uint k3; };
+cbuffer RootCbv : register(b1) { uint cbv_val; uint cbv1; uint cbv2; uint cbv3; };
+ByteAddressBuffer root_srv : register(t0);
+ByteAddressBuffer table_srv : register(t1);
+RWByteAddressBuffer root_uav : register(u0);
+
+float4 vs(uint vid : SV_VertexID) : SV_Position {
+    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);
+    return float4(p, 0.0, 1.0);
+}
+
+void ps() {
+    root_uav.Store(0, k0 + cbv_val + root_srv.Load(0) + table_srv.Load(0));
+}
+"#;
+        let compile = |entry: windows::core::PCSTR, target: windows::core::PCSTR| {
+            let mut blob: Option<ID3DBlob> = None;
+            // SAFETY: static strings and entry names outlive the call.
+            unsafe {
+                D3DCompile(
+                    GFX_HLSL.as_ptr().cast(),
+                    GFX_HLSL.len(),
+                    s!("host_gfx_bindings"),
+                    None,
+                    None,
+                    entry,
+                    target,
+                    0,
+                    0,
+                    &mut blob,
+                    None,
+                )
+            }
+            .ok()
+            .and(blob)
+        };
+        let (Some(vs), Some(ps)) = (compile(s!("vs"), s!("vs_5_1")), compile(s!("ps"), s!("ps_5_1")))
+        else {
+            return;
+        };
+        let gfx_table = [srv(1, 1)];
+        let Ok(gfx_root) = root_signature(
+            &host.device,
+            &[
+                Param::Constants {
+                    register: 0,
+                    count: 4,
+                },
+                Param::Cbv {
+                    register: 1,
+                    space: 0,
+                },
+                Param::Srv {
+                    register: 0,
+                    space: 0,
+                },
+                Param::Uav { register: 0 },
+                Param::Table(&gfx_table),
+            ],
+        ) else {
+            return;
+        };
+        // SAFETY: blobs own their bytecode.
+        let bytecode = |b: &ID3DBlob| unsafe {
+            D3D12_SHADER_BYTECODE {
+                pShaderBytecode: b.GetBufferPointer(),
+                BytecodeLength: b.GetBufferSize(),
+            }
+        };
+        let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            // SAFETY: borrowed for the call.
+            pRootSignature: unsafe { std::mem::transmute_copy(&gfx_root) },
+            VS: bytecode(&vs),
+            PS: bytecode(&ps),
+            SampleMask: u32::MAX,
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 0,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        pso_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        pso_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        // SAFETY: valid graphics pipeline description with no render targets (UAV output).
+        let gfx_pso: ID3D12PipelineState =
+            unsafe { host.device.CreateGraphicsPipelineState(&pso_desc) }
+                .expect("CreateGraphicsPipelineState");
+
+        let (gfx_cbv, gfx_cbv_ptr) = host.upload_buffer(256).expect("gfx cbv");
+        let (gfx_srv, gfx_srv_ptr) = host.upload_buffer(64).expect("gfx srv");
+        let (gfx_tbl, gfx_tbl_ptr) = host.upload_buffer(64).expect("gfx table srv");
+        let (gfx_uav, _) = host.shared_buffer(64).expect("gfx uav");
+        let (gfx_rb, gfx_rb_ptr) = host.readback_buffer(64).expect("gfx readback");
+        // SAFETY: mapped upload and readback buffers owned by this test.
+        unsafe {
+            gfx_cbv_ptr.cast::<u32>().write_volatile(200);
+            gfx_srv_ptr.cast::<u32>().write_volatile(3000);
+            gfx_tbl_ptr.cast::<u32>().write_volatile(40000);
+            std::ptr::write_bytes(gfx_rb_ptr, 0, 16);
+        }
+
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 3,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        };
+        // SAFETY: valid shader-visible CBV/SRV/UAV descriptor heap with 3 slots.
+        let heap: ID3D12DescriptorHeap =
+            unsafe { host.device.CreateDescriptorHeap(&heap_desc) }.expect("descriptor heap");
+        // SAFETY: live device and heap.
+        let (step, cpu0, gpu0) = unsafe {
+            (
+                host.device
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                    as usize,
+                heap.GetCPUDescriptorHandleForHeapStart(),
+                heap.GetGPUDescriptorHandleForHeapStart(),
+            )
+        };
+        let cpu = |slot: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: cpu0.ptr + slot * step,
+        };
+        let gpu = |slot: usize| D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: gpu0.ptr + (slot * step) as u64,
+        };
+        let raw_srv = |bytes: u32| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: bytes / 4,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        let raw_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: 16,
+                    StructureByteStride: 0,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: live buffers and descriptor slots within the 3-slot heap.
+        unsafe {
+            host.device
+                .CreateShaderResourceView(&cs_src, Some(&raw_srv(64)), cpu(0));
+            host.device
+                .CreateUnorderedAccessView(&cs_dst, None, Some(&raw_uav), cpu(1));
+            host.device
+                .CreateShaderResourceView(&gfx_tbl, Some(&raw_srv(64)), cpu(2));
+        }
+
+        // SAFETY: live buffers owned by this test.
+        let (cbv_va, srv_va, uav_va) = unsafe {
+            (
+                gfx_cbv.GetGPUVirtualAddress(),
+                gfx_srv.GetGPUVirtualAddress(),
+                gfx_uav.GetGPUVirtualAddress(),
+            )
+        };
+
+        let list = host.new_list().expect("new list");
+        list.set_descriptor_heaps(&[&heap]);
+
+        // Compute table dispatch.
+        list.buffer_barrier(&cs_dst, BufferState::Common, BufferState::UnorderedAccess);
+        list.set_compute_root_signature(&cs_root);
+        list.set_pipeline_state(&cs_pso);
+        list.set_compute_constants(0, &[12, 0, 0, 0], 0);
+        list.set_compute_descriptor_table(1, &gpu(0));
+        list.dispatch(1, 1, 1);
+        list.buffer_barrier(&cs_dst, BufferState::UnorderedAccess, BufferState::CopySource);
+        list.copy_buffer(&cs_rb, 0, &cs_dst, 0, 64);
+
+        // Graphics root bindings and table draw.
+        list.buffer_barrier(&gfx_uav, BufferState::Common, BufferState::UnorderedAccess);
+        list.set_graphics_root_signature(&gfx_root);
+        list.set_pipeline_state(&gfx_pso);
+        list.set_graphics_constants(0, &[10, 0, 0, 0], 0);
+        list.set_graphics_cbv(1, cbv_va);
+        list.set_graphics_srv(2, srv_va);
+        list.set_graphics_uav(3, uav_va);
+        list.set_graphics_descriptor_table(4, &gpu(2));
+        list.set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32);
+        list.set_viewports(&[Viewport {
+            top_left_x: 0.0,
+            top_left_y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }]);
+        list.set_scissor_rects(&[HostRect {
+            left: 0,
+            top: 0,
+            right: 1,
+            bottom: 1,
+        }]);
+        list.draw_instanced(3, 1, 0, 0);
+        list.buffer_barrier(&gfx_uav, BufferState::UnorderedAccess, BufferState::CopySource);
+        list.copy_buffer(&gfx_rb, 0, &gfx_uav, 0, 64);
+
+        HostCommands::close(&list);
+        host.execute(&[&list]);
+
+        // SAFETY: `host.execute` waited for completion.
+        let cs_got = unsafe { cs_rb_ptr.cast::<u32>().read_volatile() };
+        // SAFETY: `host.execute` waited for completion.
+        let gfx_got = unsafe { gfx_rb_ptr.cast::<u32>().read_volatile() };
+        assert_eq!(cs_got, 42);
+        assert_eq!(gfx_got, 43210);
     }
 }

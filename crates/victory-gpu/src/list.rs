@@ -1494,16 +1494,13 @@ extern "system" fn clear_rtv(
         let rects = clear_rects(count, rects);
         const RENDER_TARGET: u32 = 0x4;
         let rtv = host.rtv(&texture, record.desc().as_ref());
-        // SAFETY: an open list, a fresh view of a live texture.
-        unsafe {
-            if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
-                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-                list.list.ResourceBarrier(&[crate::host::transition(
-                    &texture,
-                    State(before as i32),
-                    State(RENDER_TARGET as i32),
-                )]);
-            }
+        if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
+            crate::backend::HostTextures::texture_barrier(
+                list,
+                &texture,
+                crate::backend::TextureState(before),
+                crate::backend::TextureState(RENDER_TARGET),
+            );
         }
         crate::backend::HostRenderTargets::clear_render_target_view(list, &rtv, *color, &rects);
     }
