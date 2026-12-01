@@ -26,12 +26,17 @@
 //! A fault inside a timed list or view call counts in both (it is rare: our
 //! calls seldom write guarded title memory).
 //!
+//! A second line names the call sites the sampled time went to
+//! (`file:line` of the method that entered, by its share), so that the list
+//! calls' time can be told apart by method.
+//!
 //! The line also states the counter's own cost: the clock pairs taken times
 //! the cost of an empty pair, measured once at start.
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::panic::Location;
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 /// Whether the switch is on.
@@ -114,6 +119,86 @@ impl Slot {
 }
 
 static SLOTS: [Slot; THREADS] = [const { Slot::new() }; THREADS];
+
+/// A call site's sampled time, for all threads together.
+struct Site {
+    at: AtomicPtr<Location<'static>>,
+    samples: AtomicU64,
+    /// Scaled nanoseconds.
+    ns: AtomicU64,
+}
+
+/// More than the methods that enter (about 80); a site past them is dropped.
+const SITES: usize = 256;
+static SITE_TABLE: [Site; SITES] = [const {
+    Site {
+        at: AtomicPtr::new(std::ptr::null_mut()),
+        samples: AtomicU64::new(0),
+        ns: AtomicU64::new(0),
+    }
+}; SITES];
+
+/// The table entry of the call site `at`, taking a free one at its first
+/// sample: open addressing from the location's address.
+fn site(at: &'static Location<'static>) -> Option<&'static Site> {
+    let key = std::ptr::from_ref(at).cast_mut();
+    let start = (key as usize >> 3) % SITES;
+    for i in 0..SITES {
+        let site = &SITE_TABLE[(start + i) % SITES];
+        let seen = site.at.load(Relaxed);
+        if seen == key {
+            return Some(site);
+        }
+        if seen.is_null() {
+            match site.at.compare_exchange(seen, key, Relaxed, Relaxed) {
+                Ok(_) => return Some(site),
+                Err(other) if other == key => return Some(site),
+                Err(_) => {}
+            }
+        }
+    }
+    None
+}
+
+/// The sampled sites since the last call, busiest first: location, scaled
+/// nanoseconds and samples.
+fn take_sites() -> Vec<(&'static Location<'static>, u64, u64)> {
+    let mut sites: Vec<_> = SITE_TABLE
+        .iter()
+        .filter_map(|s| {
+            let at = s.at.load(Relaxed);
+            let (ns, samples) = (s.ns.swap(0, Relaxed), s.samples.swap(0, Relaxed));
+            // SAFETY: only `&'static Location`s are stored.
+            (!at.is_null() && samples > 0).then(|| (unsafe { &*at.cast_const() }, ns, samples))
+        })
+        .collect();
+    sites.sort_by_key(|&(_, ns, _)| std::cmp::Reverse(ns));
+    sites
+}
+
+/// The sites' report: the busiest `most`, in ms and calls a frame.
+fn sites_line(sites: &[(&'static Location<'static>, u64, u64)], frames: f64, most: usize) -> String {
+    let all: u64 = sites.iter().map(|s| s.1).sum();
+    let named: Vec<String> = sites
+        .iter()
+        .take(most)
+        .map(|&(at, ns, samples)| {
+            let file = at.file().rsplit(['/', '\\']).next().unwrap_or("?");
+            format!(
+                "{file}:{} {:.1} ms ({:.0} calls)",
+                at.line(),
+                ns as f64 / 1e6 / frames,
+                samples as f64 * f64::from(every()) / frames
+            )
+        })
+        .collect();
+    format!(
+        "{:.1} ms sampled over {} sites: {}",
+        all as f64 / 1e6 / frames,
+        sites.len(),
+        named.join(", ")
+    )
+}
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 struct Local {
@@ -169,22 +254,25 @@ pub(crate) struct Span {
     slot: usize,
     kind: usize,
     start: Option<Instant>,
+    /// Where the timed call entered.
+    at: Option<&'static Location<'static>>,
 }
 
 impl Span {
-    const NONE: Self = Self { slot: OURS, kind: 0, start: None };
+    const NONE: Self = Self { slot: OURS, kind: 0, start: None, at: None };
 }
 
 /// Enters a call of `kind`; time it by keeping the span until it returns.
 #[inline]
+#[track_caller]
 pub(crate) fn enter(kind: Kind) -> Span {
     if !on() {
         return Span::NONE;
     }
-    enter_on(kind as usize)
+    enter_on(kind as usize, Location::caller())
 }
 
-fn enter_on(kind: usize) -> Span {
+fn enter_on(kind: usize, at: &'static Location<'static>) -> Span {
     LOCAL.with(|l| {
         let s = slot(l);
         if s == OURS {
@@ -195,15 +283,15 @@ fn enter_on(kind: usize) -> Span {
         SLOTS[s].calls[kind].fetch_add(1, Relaxed);
         // A call inside another of ours is in that one's time already.
         if depth > 0 {
-            return Span { slot: s, kind, start: None };
+            return Span { slot: s, kind, start: None, at: None };
         }
         let n = l.calls[kind].get().wrapping_add(1);
         l.calls[kind].set(n);
         if !n.is_multiple_of(every()) {
-            return Span { slot: s, kind, start: None };
+            return Span { slot: s, kind, start: None, at: None };
         }
         l.sampling.set(true);
-        Span { slot: s, kind, start: Some(Instant::now()) }
+        Span { slot: s, kind, start: Some(Instant::now()), at: Some(at) }
     })
 }
 
@@ -223,6 +311,10 @@ impl Drop for Span {
             let slot = &SLOTS[self.slot];
             slot.ns[self.kind].fetch_add(ns * u64::from(every()), Relaxed);
             slot.samples[self.kind].fetch_add(1, Relaxed);
+            if let Some(site) = self.at.and_then(site) {
+                site.ns.fetch_add(ns * u64::from(every()), Relaxed);
+                site.samples.fetch_add(1, Relaxed);
+            }
         }
     }
 }
@@ -498,6 +590,11 @@ pub(crate) fn log(frames: f64) {
         pair_ns(),
         pairs as f64 * pair_ns() / 1e6 / frames,
     );
+    tracing::info!(
+        "title threads in our code per frame, by the method that entered (VICTORY_TITLE_SPLIT=1; all title threads, \
+         scaled): {}",
+        sites_line(&take_sites(), frames, 16)
+    );
 }
 
 #[cfg(test)]
@@ -562,6 +659,30 @@ mod tests {
         assert!(in_heap(0x1000) && in_heap(0x2fff));
         assert!(!in_heap(0x3000) && !in_heap(0xfff));
         HEAP_COUNT.store(0, Relaxed);
+    }
+
+    #[test]
+    fn sites_are_kept_apart_and_reported_busiest_first() {
+        let a = Location::caller();
+        let b = Location::caller();
+        let (first, second) = (site(a).unwrap(), site(b).unwrap());
+        assert!(!std::ptr::eq(first, second));
+        assert!(std::ptr::eq(site(a).unwrap(), first));
+        first.ns.fetch_add(2_000_000, Relaxed);
+        first.samples.fetch_add(1, Relaxed);
+        second.ns.fetch_add(6_000_000, Relaxed);
+        second.samples.fetch_add(3, Relaxed);
+        let sites: Vec<_> = take_sites()
+            .into_iter()
+            .filter(|s| std::ptr::eq(s.0, a) || std::ptr::eq(s.0, b))
+            .collect();
+        assert_eq!(sites.len(), 2);
+        assert!(std::ptr::eq(sites[0].0, b), "the busiest site comes first");
+        let line = sites_line(&sites, 2.0, 16);
+        assert!(line.starts_with("4.0 ms sampled over 2 sites: title_split.rs:"), "{line}");
+        assert!(line.contains(" 3.0 ms (") && line.contains(" 1.0 ms ("), "{line}");
+        // Taken: nothing is left for the next report.
+        assert!(take_sites().iter().all(|s| !std::ptr::eq(s.0, a) && !std::ptr::eq(s.0, b)));
     }
 
     #[test]
