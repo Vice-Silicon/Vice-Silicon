@@ -1184,36 +1184,26 @@ impl Staging {
             // hashed and detiled.
             let mut scratch = Scratch::take(size);
             let read = &mut scratch.0[..size];
-            let mut bytes = 0;
-            let mut zeroed_bytes = 0;
-            let mut done: Vec<(usize, usize)> = Vec::new();
-            for (i, band) in &plan {
-                let (a, b) = match band {
-                    Some((rows, _)) if rows.is_empty() => continue,
-                    Some((_, tiled)) => (tiled.start, tiled.end.min(size)),
-                    None => span(*i),
-                };
-                if a < b && !done.contains(&(a, b)) {
-                    let (mapped, zeroed) = read_span_skipping_unmapped(
-                        read,
-                        start,
-                        a,
-                        b,
-                        &last.unmapped,
-                        |off, dst| {
-                            crate::host::copy_mapped(
-                                dst.as_mut_ptr(),
-                                self.memory.wrapping_add(off),
-                                dst.len(),
-                                false,
-                            );
-                        },
+            let source = plan.iter().filter_map(|(i, band)| match band {
+                Some((rows, _)) if rows.is_empty() => None,
+                Some((_, tiled)) => Some((tiled.start, tiled.end.min(size))),
+                None => Some(span(*i)),
+            });
+            let (bytes, zeroed_bytes) = read_tracked_spans(
+                read,
+                start,
+                source,
+                &last.unmapped,
+                coalesce_reads(),
+                |off, dst| {
+                    crate::host::copy_mapped(
+                        dst.as_mut_ptr(),
+                        self.memory.wrapping_add(off),
+                        dst.len(),
+                        false,
                     );
-                    bytes += mapped;
-                    zeroed_bytes += zeroed;
-                    done.push((a, b));
-                }
-            }
+                },
+            );
             #[cfg(feature = "diagnostics")]
             if zeroed_bytes > 0 {
                 crate::copystat::add(crate::copystat::C::Unmapped, zeroed_bytes as u64);
@@ -1675,6 +1665,47 @@ fn all_pages_unmapped(
     let page = crate::watch::PAGE;
     let pages = a0 / page..b0.div_ceil(page);
     unmapped.range(pages.clone()).copied().eq(pages)
+}
+
+fn coalesce_reads() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| crate::switch::on("VICTORY_TEXTURE_READ_COALESCE"))
+}
+
+/// Reads the tiled bytes needed by selected subresources, optionally joining
+/// touching and overlapping ranges before splitting around unmapped pages.
+fn read_tracked_spans(
+    read: &mut [u8],
+    start: usize,
+    spans: impl IntoIterator<Item = (usize, usize)>,
+    unmapped: &std::collections::BTreeSet<usize>,
+    coalesce: bool,
+    mut read_mapped: impl FnMut(usize, &mut [u8]),
+) -> (usize, usize) {
+    let (mut mapped, mut zeroed) = (0, 0);
+    let mut read_span = |a, b| {
+        let (bytes, zeros) = read_span_skipping_unmapped(read, start, a, b, unmapped, &mut read_mapped);
+        mapped += bytes;
+        zeroed += zeros;
+    };
+    if coalesce {
+        let mut merged = crate::ranges::Ranges::new();
+        for (a, b) in spans {
+            merged.insert(a, b, 0);
+        }
+        for (a, b) in merged.iter() {
+            read_span(a, b);
+        }
+    } else {
+        let mut done = Vec::new();
+        for (a, b) in spans {
+            if a < b && !done.contains(&(a, b)) {
+                read_span(a, b);
+                done.push((a, b));
+            }
+        }
+    }
+    (mapped, zeroed)
 }
 
 /// Reads `[a, b)` of a texture starting at `start` into `read[a..b]`, filling
@@ -2358,6 +2389,41 @@ pub(crate) mod tests {
         assert!(skip_same_frame(&uploaded, &checked, 10));
         assert!(!skip_same_frame(&uploaded, &checked, 11));
         assert!(skip_same_frame(&uploaded, &checked, 11));
+    }
+
+    #[test]
+    fn coalesced_texture_reads_preserve_gaps_and_unmapped_pages() {
+        let page = crate::watch::PAGE;
+        let base = 64 * page;
+        let unmapped = std::collections::BTreeSet::from([base / page + 1]);
+        let spans = [
+            (page - 16, page + 16),
+            (2 * page, 2 * page + 8),
+            (page - 32, page - 16),
+            (page + 16, 2 * page + 16),
+            (2 * page + 64, 2 * page + 80),
+            (page - 32, page - 16),
+            (page / 2, page / 2),
+        ];
+        let backing: Vec<u8> = (0..3 * page).map(|i| (i % 251 + 1) as u8).collect();
+        let read = |coalesce| {
+            let mut out = vec![0xee; backing.len()];
+            let mut calls = Vec::new();
+            let bytes = read_tracked_spans(&mut out, base, spans, &unmapped, coalesce, |off, dst| {
+                calls.push((off, dst.len()));
+                dst.copy_from_slice(&backing[off..off + dst.len()]);
+            });
+            (out, calls, bytes)
+        };
+        let (separate, separate_calls, separate_bytes) = read(false);
+        let (merged, merged_calls, merged_bytes) = read(true);
+        assert_eq!(merged, separate);
+        assert_eq!(separate_calls.len(), 5);
+        assert_eq!(merged_calls, [(page - 32, 32), (2 * page, 16), (2 * page + 64, 16)]);
+        assert_eq!(separate_bytes, (72, page));
+        assert_eq!(merged_bytes, (64, page));
+        assert!(merged[page..2 * page].iter().all(|&b| b == 0));
+        assert!(merged[2 * page + 16..2 * page + 64].iter().all(|&b| b == 0xee));
     }
 
     #[test]
