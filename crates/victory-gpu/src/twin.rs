@@ -28,6 +28,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::s;
 
+use crate::backend::{HostTextures, TextureState};
+
 use crate::host::{HostList, host, transition, uav_barrier};
 use crate::object::This;
 use crate::resource::HostTexture;
@@ -439,10 +441,16 @@ pub(crate) fn route(list: &HostList, depth: &Arc<HostTexture>, twin: &Twin, want
     if side == DEPTH {
         return false;
     }
-    let barriers: Vec<_> = twin.planes.iter().filter_map(|p| list.move_texture(p, UNORDERED_ACCESS)).collect();
+    let barriers: Vec<_> = twin
+        .planes
+        .iter()
+        .filter_map(|p| {
+            list.move_texture_states(p, TextureState(UNORDERED_ACCESS))
+                .map(|(before, after)| (&p.texture, before, after))
+        })
+        .collect();
     if !barriers.is_empty() {
-        // SAFETY: an open list and live textures.
-        unsafe { list.list.ResourceBarrier(&barriers) };
+        list.texture_barriers(&barriers);
     }
     true
 }
@@ -1039,9 +1047,8 @@ mod tests {
         assert!(route(&list, &depth, twin, UNORDERED_ACCESS));
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         assert!(!route(&list, &depth, twin, PIXEL_SHADER_RESOURCE));
-        if let Some(b) = list.move_texture(&depth, PIXEL_SHADER_RESOURCE) {
-            // SAFETY: an open list and a live texture.
-            unsafe { list.list.ResourceBarrier(&[b]) };
+        if let Some((before, after)) = list.move_texture_states(&depth, TextureState(PIXEL_SHADER_RESOURCE)) {
+            list.texture_barrier(&depth.texture, before, after);
         }
         list.close();
         let recorded = issued();

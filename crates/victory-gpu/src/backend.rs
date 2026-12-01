@@ -17,8 +17,8 @@
 //!   in-place title buffers and residency.
 //! - [`HostCommands`]: buffer copies, buffer state barriers, global
 //!   shader-write barriers, and closing a list for submission.
-//! - [`HostPipelines`]: host root signature and compute pipeline creation
-//!   (`docs/backend.md`, step 4).
+//! - [`HostPipelines`]: host root signature, compute pipeline, and graphics/mesh
+//!   pipeline creation (`docs/backend.md`, step 4).
 //! - [`HostCompute`]: compute root signatures, pipelines, root arguments, and
 //!   dispatches.
 //! - [`HostTextures`]: texture copies (subresource, placed footprint, and
@@ -33,9 +33,12 @@
 //!   render-target, depth-stencil, and unordered-access views.
 //! - [`HostExecution`]: descriptor heap binding, indirect command execution,
 //!   and MSAA subresource resolves.
+//! - [`HostGraphicsBindings`]: graphics root arguments (signatures, 32-bit
+//!   constants, root CBVs/SRVs/UAVs) and graphics/compute descriptor tables.
+//! - [`HostDescriptors`]: descriptor heap creation, descriptor copies, and
+//!   sampler / raw-buffer view creation (`docs/backend.md`, step 3).
 //!
-//! Not yet: graphics root bindings, compute/graphics descriptor table bindings,
-//! descriptor heaps and views, graphics pipelines and archives, and GPU texture
+//! Not yet: typed/textured views, binary pipeline archives, and GPU texture
 //! detiling.
 //! `docs/backend.md` lists the order they are meant to follow in.
 
@@ -379,6 +382,181 @@ pub(crate) trait HostCommands {
     fn close(&self);
 }
 
+/// Per-render-target blend state (`D3D12_RENDER_TARGET_BLEND_DESC`,
+/// `docs/backend.md`, step 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct RenderTargetBlendDesc {
+    /// Whether blending is enabled for this target.
+    pub(crate) blend_enable: bool,
+    /// Whether logic operations are enabled for this target.
+    pub(crate) logic_op_enable: bool,
+    /// Source color blend factor (`D3D12_BLEND`).
+    pub(crate) src_blend: i32,
+    /// Destination color blend factor (`D3D12_BLEND`).
+    pub(crate) dst_blend: i32,
+    /// Color blend operation (`D3D12_BLEND_OP`).
+    pub(crate) blend_op: i32,
+    /// Source alpha blend factor (`D3D12_BLEND`).
+    pub(crate) src_blend_alpha: i32,
+    /// Destination alpha blend factor (`D3D12_BLEND`).
+    pub(crate) dst_blend_alpha: i32,
+    /// Alpha blend operation (`D3D12_BLEND_OP`).
+    pub(crate) blend_op_alpha: i32,
+    /// Logic operation (`D3D12_LOGIC_OP`).
+    pub(crate) logic_op: i32,
+    /// Color channel write mask (`D3D12_COLOR_WRITE_ENABLE`).
+    pub(crate) write_mask: u8,
+}
+
+/// Output-merger blend state (`D3D12_BLEND_DESC`, `docs/backend.md`, step 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct BlendDesc {
+    /// Enables alpha-to-coverage multisampling.
+    pub(crate) alpha_to_coverage_enable: bool,
+    /// Uses distinct blend state per render target when true.
+    pub(crate) independent_blend_enable: bool,
+    /// Blend states for up to 8 bound render targets.
+    pub(crate) render_targets: [RenderTargetBlendDesc; 8],
+}
+
+/// Fixed-function rasterizer state (`D3D12_RASTERIZER_DESC`, `docs/backend.md`,
+/// step 4).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct RasterizerDesc {
+    /// Fill mode (`D3D12_FILL_MODE`).
+    pub(crate) fill_mode: i32,
+    /// Triangle culling mode (`D3D12_CULL_MODE`).
+    pub(crate) cull_mode: i32,
+    /// Front-facing winding order.
+    pub(crate) front_counter_clockwise: bool,
+    /// Constant depth bias.
+    pub(crate) depth_bias: i32,
+    /// Maximum depth bias clamp.
+    pub(crate) depth_bias_clamp: f32,
+    /// Depth bias factor scaled by polygon slope.
+    pub(crate) slope_scaled_depth_bias: f32,
+    /// Enables depth-buffer clipping.
+    pub(crate) depth_clip_enable: bool,
+    /// Enables multisample antialiasing rules.
+    pub(crate) multisample_enable: bool,
+    /// Enables antialiased line rasterization.
+    pub(crate) antialiased_line_enable: bool,
+    /// Forced sample count when UAV-only rasterizing.
+    pub(crate) forced_sample_count: u32,
+    /// Conservative rasterization mode (`D3D12_CONSERVATIVE_RASTERIZATION_MODE`).
+    pub(crate) conservative_raster: i32,
+}
+
+/// Stencil test reactions for front or back faces (`D3D12_DEPTH_STENCILOP_DESC`,
+/// `docs/backend.md`, step 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct StencilOpDesc {
+    /// Action when stencil test fails (`D3D12_STENCIL_OP`).
+    pub(crate) fail_op: i32,
+    /// Action when stencil passes and depth fails (`D3D12_STENCIL_OP`).
+    pub(crate) depth_fail_op: i32,
+    /// Action when both stencil and depth pass (`D3D12_STENCIL_OP`).
+    pub(crate) pass_op: i32,
+    /// Comparison function (`D3D12_COMPARISON_FUNC`).
+    pub(crate) func: i32,
+}
+
+/// Depth and stencil state (`D3D12_DEPTH_STENCIL_DESC1`, `docs/backend.md`,
+/// step 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct DepthStencilDesc {
+    /// Enables depth testing.
+    pub(crate) depth_enable: bool,
+    /// Depth write mask (`D3D12_DEPTH_WRITE_MASK`).
+    pub(crate) depth_write_mask: i32,
+    /// Depth comparison function (`D3D12_COMPARISON_FUNC`).
+    pub(crate) depth_func: i32,
+    /// Enables stencil testing.
+    pub(crate) stencil_enable: bool,
+    /// Mask applied when reading stencil bits.
+    pub(crate) stencil_read_mask: u8,
+    /// Mask applied when writing stencil bits.
+    pub(crate) stencil_write_mask: u8,
+    /// Front-facing stencil operations.
+    pub(crate) front_face: StencilOpDesc,
+    /// Back-facing stencil operations.
+    pub(crate) back_face: StencilOpDesc,
+    /// Enables hardware depth-bounds testing (`OMSetDepthBounds`).
+    pub(crate) depth_bounds_test_enable: bool,
+}
+
+/// One vertex-input layout element (`D3D12_INPUT_ELEMENT_DESC`,
+/// `docs/backend.md`, step 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InputElementDesc<'a> {
+    /// HLSL semantic name (null-terminated for zero-copy D3D12 translation).
+    pub(crate) semantic_name: &'a std::ffi::CStr,
+    /// HLSL semantic index.
+    pub(crate) semantic_index: u32,
+    /// Element `DXGI_FORMAT` value.
+    pub(crate) format: u32,
+    /// Input assembler vertex buffer slot.
+    pub(crate) input_slot: u32,
+    /// Byte offset from the start of a vertex, or `u32::MAX` (`D3D12_APPEND_ALIGNED_ELEMENT`).
+    pub(crate) aligned_byte_offset: u32,
+    /// True for per-instance stepping; false for per-vertex stepping.
+    pub(crate) per_instance: bool,
+    /// Instances to draw before stepping per-instance data.
+    pub(crate) instance_data_step_rate: u32,
+}
+
+/// Pre-rasterization shader stages of a graphics pipeline (`docs/backend.md`,
+/// step 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GraphicsPipelineStages<'a> {
+    /// Classic vertex (+ optional geometry) shader stages and input layout.
+    Vertex {
+        /// Vertex shader DXIL/DXBC bytecode.
+        vs: &'a [u8],
+        /// Optional geometry shader bytecode (empty when unused).
+        gs: &'a [u8],
+        /// Vertex input element descriptions.
+        inputs: &'a [InputElementDesc<'a>],
+        /// Primitive restart strip-cut value (`D3D12_INDEX_BUFFER_STRIP_CUT_VALUE`).
+        strip_cut: i32,
+    },
+    /// Mesh-shader pipeline stage (`DXIL` mesh shader).
+    Mesh {
+        /// Mesh shader bytecode.
+        ms: &'a [u8],
+    },
+}
+
+/// Complete host-independent description for compiling a graphics or mesh
+/// pipeline state (`docs/backend.md`, step 4).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct GraphicsPipelineDesc<'a> {
+    /// Pre-rasterization stage configuration (vertex+geometry or mesh).
+    pub(crate) stages: GraphicsPipelineStages<'a>,
+    /// Pixel shader bytecode (empty when depth-only / UAV-only).
+    pub(crate) ps: &'a [u8],
+    /// Output-merger blend state.
+    pub(crate) blend: BlendDesc,
+    /// Multisample coverage mask.
+    pub(crate) sample_mask: u32,
+    /// Fixed-function rasterizer state.
+    pub(crate) rasterizer: RasterizerDesc,
+    /// Depth, stencil, and depth-bounds state.
+    pub(crate) depth_stencil: DepthStencilDesc,
+    /// Primitive topology class (`D3D12_PRIMITIVE_TOPOLOGY_TYPE`).
+    pub(crate) topology_type: i32,
+    /// Number of active render-target formats in `rtv_formats`.
+    pub(crate) num_render_targets: u32,
+    /// Render-target `DXGI_FORMAT` values.
+    pub(crate) rtv_formats: [u32; 8],
+    /// Depth-stencil `DXGI_FORMAT` value.
+    pub(crate) dsv_format: u32,
+    /// MSAA sample count.
+    pub(crate) sample_count: u32,
+    /// MSAA sample quality level.
+    pub(crate) sample_quality: u32,
+}
+
 /// Root signature and compiled pipeline creation (`docs/backend.md`, step 4).
 #[allow(dead_code)]
 pub(crate) trait HostPipelines: Send + Sync {
@@ -402,6 +580,14 @@ pub(crate) trait HostPipelines: Send + Sync {
         &self,
         root: &Self::RootSignature,
         bytecode: &[u8],
+    ) -> Result<Self::PipelineState, Self::PipelineError>;
+
+    /// Compiles/creates a graphics or mesh pipeline state from `root` and
+    /// `desc`.
+    fn create_graphics_pipeline(
+        &self,
+        root: &Self::RootSignature,
+        desc: &GraphicsPipelineDesc<'_>,
     ) -> Result<Self::PipelineState, Self::PipelineError>;
 }
 
@@ -749,10 +935,351 @@ pub(crate) trait HostExecution {
     );
 }
 
+/// Graphics root arguments and compute/graphics descriptor table bindings
+/// recorded on a host command list (`docs/backend.md`, step 1).
+#[allow(dead_code)]
+pub(crate) trait HostGraphicsBindings {
+    /// A compiled root signature (`ID3D12RootSignature` under D3D12).
+    type RootSignature;
+    /// A shader-visible descriptor handle (`D3D12_GPU_DESCRIPTOR_HANDLE` under D3D12).
+    type GpuView;
+
+    /// Binds the graphics root signature for subsequent draws.
+    fn set_graphics_root_signature(&self, root: &Self::RootSignature);
+
+    /// Writes `words` (32-bit dwords) into root parameter `slot` starting at
+    /// dword `offset` for the graphics pipeline.
+    fn set_graphics_constants(&self, slot: u32, words: &[u32], offset: u32);
+
+    /// Writes one 32-bit `value` into graphics root parameter `slot` at dword
+    /// `offset`.
+    fn set_graphics_constant(&self, slot: u32, value: u32, offset: u32) {
+        self.set_graphics_constants(slot, &[value], offset);
+    }
+
+    /// Binds a GPU virtual address as a graphics root constant buffer view.
+    fn set_graphics_cbv(&self, slot: u32, gpu_address: u64);
+
+    /// Binds a GPU virtual address as a graphics root shader resource view.
+    fn set_graphics_srv(&self, slot: u32, gpu_address: u64);
+
+    /// Binds a GPU virtual address as a graphics root unordered access view.
+    fn set_graphics_uav(&self, slot: u32, gpu_address: u64);
+
+    /// Binds a descriptor table base handle on the graphics pipeline.
+    fn set_graphics_descriptor_table(&self, slot: u32, base: &Self::GpuView);
+
+    /// Binds a descriptor table base handle on the compute pipeline.
+    fn set_compute_descriptor_table(&self, slot: u32, base: &Self::GpuView);
+}
+
+/// Which kind of host descriptor heap is created or copied (`docs/backend.md`,
+/// step 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DescriptorHeapKind {
+    /// CBV, SRV, and UAV descriptors.
+    Resource,
+    /// Sampler descriptors.
+    Sampler,
+}
+
+/// Host-independent sampler descriptor (`D3D12_SAMPLER_DESC`,
+/// `docs/backend.md`, step 3).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct SamplerDesc {
+    /// Sampling filter (`D3D12_FILTER`).
+    pub(crate) filter: i32,
+    /// U-coordinate addressing mode (`D3D12_TEXTURE_ADDRESS_MODE`).
+    pub(crate) address_u: i32,
+    /// V-coordinate addressing mode (`D3D12_TEXTURE_ADDRESS_MODE`).
+    pub(crate) address_v: i32,
+    /// W-coordinate addressing mode (`D3D12_TEXTURE_ADDRESS_MODE`).
+    pub(crate) address_w: i32,
+    /// Mipmap LOD bias.
+    pub(crate) mip_lod_bias: f32,
+    /// Maximum anisotropy clamp.
+    pub(crate) max_anisotropy: u32,
+    /// Depth comparison function (`D3D12_COMPARISON_FUNC`).
+    pub(crate) comparison_func: i32,
+    /// Border color RGBA.
+    pub(crate) border_color: [f32; 4],
+    /// Minimum LOD clamp.
+    pub(crate) min_lod: f32,
+    /// Maximum LOD clamp.
+    pub(crate) max_lod: f32,
+}
+
+/// Dimension-specific shader resource view parameters (`docs/backend.md`, step 3).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum SrvView {
+    /// Buffer SRV (raw, typed, or structured).
+    Buffer {
+        /// Index of the first element in the view.
+        first_element: u64,
+        /// Number of elements in the view.
+        num_elements: u32,
+        /// Byte stride per element for structured buffers (0 otherwise).
+        structure_byte_stride: u32,
+        /// True for `R32_TYPELESS` raw byte-address buffer views.
+        raw: bool,
+    },
+    /// 1D texture SRV.
+    Texture1D {
+        /// Most detailed mip level.
+        most_detailed_mip: u32,
+        /// Number of mip levels (`u32::MAX` for all remaining).
+        mip_levels: u32,
+        /// Minimum LOD clamp.
+        resource_min_lod_clamp: f32,
+    },
+    /// 1D texture array SRV.
+    Texture1DArray {
+        /// Most detailed mip level.
+        most_detailed_mip: u32,
+        /// Number of mip levels (`u32::MAX` for all remaining).
+        mip_levels: u32,
+        /// First array slice.
+        first_array_slice: u32,
+        /// Number of array slices.
+        array_size: u32,
+        /// Minimum LOD clamp.
+        resource_min_lod_clamp: f32,
+    },
+    /// 2D texture SRV.
+    Texture2D {
+        /// Most detailed mip level.
+        most_detailed_mip: u32,
+        /// Number of mip levels (`u32::MAX` for all remaining).
+        mip_levels: u32,
+        /// Plane slice index.
+        plane_slice: u32,
+        /// Minimum LOD clamp.
+        resource_min_lod_clamp: f32,
+    },
+    /// 2D texture array SRV.
+    Texture2DArray {
+        /// Most detailed mip level.
+        most_detailed_mip: u32,
+        /// Number of mip levels (`u32::MAX` for all remaining).
+        mip_levels: u32,
+        /// First array slice.
+        first_array_slice: u32,
+        /// Number of array slices.
+        array_size: u32,
+        /// Plane slice index.
+        plane_slice: u32,
+        /// Minimum LOD clamp.
+        resource_min_lod_clamp: f32,
+    },
+    /// Multisampled 2D texture SRV.
+    Texture2DMS,
+    /// Multisampled 2D texture array SRV.
+    Texture2DMSArray {
+        /// First array slice.
+        first_array_slice: u32,
+        /// Number of array slices.
+        array_size: u32,
+    },
+    /// 3D volume texture SRV.
+    Texture3D {
+        /// Most detailed mip level.
+        most_detailed_mip: u32,
+        /// Number of mip levels (`u32::MAX` for all remaining).
+        mip_levels: u32,
+        /// Minimum LOD clamp.
+        resource_min_lod_clamp: f32,
+    },
+    /// Cube texture SRV.
+    TextureCube {
+        /// Most detailed mip level.
+        most_detailed_mip: u32,
+        /// Number of mip levels (`u32::MAX` for all remaining).
+        mip_levels: u32,
+        /// Minimum LOD clamp.
+        resource_min_lod_clamp: f32,
+    },
+    /// Cube texture array SRV.
+    TextureCubeArray {
+        /// Most detailed mip level.
+        most_detailed_mip: u32,
+        /// Number of mip levels (`u32::MAX` for all remaining).
+        mip_levels: u32,
+        /// First 2D array face.
+        first_2d_array_face: u32,
+        /// Number of cubes.
+        num_cubes: u32,
+        /// Minimum LOD clamp.
+        resource_min_lod_clamp: f32,
+    },
+}
+
+/// Host-independent shader resource view descriptor
+/// (`D3D12_SHADER_RESOURCE_VIEW_DESC`, `docs/backend.md`, step 3).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SrvDesc {
+    /// `DXGI_FORMAT` value.
+    pub(crate) format: u32,
+    /// Component swizzle (`D3D12_SHADER_COMPONENT_MAPPING`).
+    pub(crate) shader_4_component_mapping: u32,
+    /// Dimension-specific parameters.
+    pub(crate) view: SrvView,
+}
+
+/// Dimension-specific unordered access view parameters (`docs/backend.md`, step 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UavView {
+    /// Buffer UAV (raw, typed, or structured).
+    Buffer {
+        /// Index of the first element in the view.
+        first_element: u64,
+        /// Number of elements in the view.
+        num_elements: u32,
+        /// Byte stride per element for structured buffers (0 otherwise).
+        structure_byte_stride: u32,
+        /// Byte offset of the append/consume counter (0 when unused).
+        counter_offset_in_bytes: u64,
+        /// True for `R32_TYPELESS` raw byte-address buffer views.
+        raw: bool,
+    },
+    /// 1D texture UAV.
+    Texture1D {
+        /// Mipmap slice index.
+        mip_slice: u32,
+    },
+    /// 1D texture array UAV.
+    Texture1DArray {
+        /// Mipmap slice index.
+        mip_slice: u32,
+        /// First array slice.
+        first_array_slice: u32,
+        /// Number of array slices.
+        array_size: u32,
+    },
+    /// 2D texture UAV.
+    Texture2D {
+        /// Mipmap slice index.
+        mip_slice: u32,
+        /// Plane slice index.
+        plane_slice: u32,
+    },
+    /// 2D texture array UAV.
+    Texture2DArray {
+        /// Mipmap slice index.
+        mip_slice: u32,
+        /// First array slice.
+        first_array_slice: u32,
+        /// Number of array slices.
+        array_size: u32,
+        /// Plane slice index.
+        plane_slice: u32,
+    },
+    /// 3D volume texture UAV.
+    Texture3D {
+        /// Mipmap slice index.
+        mip_slice: u32,
+        /// First depth slice.
+        first_w_slice: u32,
+        /// Number of depth slices.
+        w_size: u32,
+    },
+}
+
+/// Host-independent unordered access view descriptor
+/// (`D3D12_UNORDERED_ACCESS_VIEW_DESC`, `docs/backend.md`, step 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UavDesc {
+    /// `DXGI_FORMAT` value.
+    pub(crate) format: u32,
+    /// Dimension-specific parameters.
+    pub(crate) view: UavView,
+}
+
+/// Host descriptor heaps, descriptor copies, and descriptor writes
+/// (`docs/backend.md`, step 3).
+#[allow(dead_code)]
+pub(crate) trait HostDescriptors: Send + Sync {
+    /// A host buffer (`ID3D12Resource` under D3D12).
+    type Buffer;
+    /// A host descriptor heap (`ID3D12DescriptorHeap` under D3D12).
+    type DescriptorHeap;
+    /// A CPU-addressable descriptor handle (`D3D12_CPU_DESCRIPTOR_HANDLE` under D3D12).
+    type CpuDescriptor: Copy;
+    /// Why the host could not create a descriptor heap.
+    type DescriptorError;
+
+    /// Allocates a descriptor heap holding `count` slots of `kind`.
+    fn create_descriptor_heap(
+        &self,
+        kind: DescriptorHeapKind,
+        count: u32,
+        shader_visible: bool,
+    ) -> Result<Self::DescriptorHeap, Self::DescriptorError>;
+
+    /// Stride in bytes between consecutive descriptor slots of `kind`.
+    fn descriptor_increment(&self, kind: DescriptorHeapKind) -> u32;
+
+    /// Copies individual single-slot descriptors from `srcs` into `dsts`.
+    fn copy_descriptors(
+        &self,
+        kind: DescriptorHeapKind,
+        dsts: &[Self::CpuDescriptor],
+        srcs: &[Self::CpuDescriptor],
+    );
+
+    /// Copies `count` contiguous descriptor slots starting at `src_start` into
+    /// `dst_start`.
+    fn copy_descriptors_simple(
+        &self,
+        kind: DescriptorHeapKind,
+        count: u32,
+        dst_start: Self::CpuDescriptor,
+        src_start: Self::CpuDescriptor,
+    );
+
+    /// Writes a default point sampler at `at`.
+    fn create_null_sampler(&self, at: Self::CpuDescriptor);
+
+    /// Writes a raw (`R32_TYPELESS`) buffer SRV or UAV spanning `dwords` words
+    /// starting at `first_dword` (or a null raw buffer view when `buffer` is
+    /// `None`) at `at`.
+    fn create_raw_buffer_view(
+        &self,
+        buffer: Option<&Self::Buffer>,
+        first_dword: u64,
+        dwords: u32,
+        uav: bool,
+        at: Self::CpuDescriptor,
+    );
+
+    /// Writes a sampler descriptor described by `desc` at `at`.
+    fn create_sampler(&self, desc: &SamplerDesc, at: Self::CpuDescriptor);
+
+    /// Writes a shader resource view described by `desc` (or the resource's
+    /// default view when `desc` is `None`) for `resource` (or a null view when
+    /// `resource` is `None`) at `at`.
+    fn create_srv(
+        &self,
+        resource: Option<&Self::Buffer>,
+        desc: Option<&SrvDesc>,
+        at: Self::CpuDescriptor,
+    );
+
+    /// Writes an unordered access view described by `desc` (or the resource's
+    /// default view when `desc` is `None`) for `resource` (or a null view when
+    /// `resource` is `None`) at `at`.
+    fn create_uav(
+        &self,
+        resource: Option<&Self::Buffer>,
+        desc: Option<&UavDesc>,
+        at: Self::CpuDescriptor,
+    );
+}
+
 #[cfg(test)]
 mod command_tests {
     use super::{
-        BufferState, ClearRect, HostCommands, HostCompute, HostExecution, HostGraphics, HostRect,
+        BufferState, ClearRect, HostCommands, HostCompute, HostExecution, HostGraphics,
+        HostGraphicsBindings, HostRect,
         HostRenderTargets, HostTextures, IndexBufferView, TextureBox, TextureCopyLocation,
         TextureFootprint, TextureState, VertexBufferView, Viewport,
     };
@@ -1468,17 +1995,132 @@ mod command_tests {
             ]
         );
     }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum BindingOp {
+        GfxRootSig(u32),
+        GfxConstants { slot: u32, words: Vec<u32>, offset: u32 },
+        GfxCbv { slot: u32, gpu: u64 },
+        GfxSrv { slot: u32, gpu: u64 },
+        GfxUav { slot: u32, gpu: u64 },
+        GfxTable { slot: u32, base: u64 },
+        ComputeTable { slot: u32, base: u64 },
+    }
+
+    #[derive(Default)]
+    struct RecordingGraphicsBindings {
+        ops: RefCell<Vec<BindingOp>>,
+    }
+
+    impl HostGraphicsBindings for RecordingGraphicsBindings {
+        type RootSignature = u32;
+        type GpuView = u64;
+
+        fn set_graphics_root_signature(&self, root: &u32) {
+            self.ops.borrow_mut().push(BindingOp::GfxRootSig(*root));
+        }
+
+        fn set_graphics_constants(&self, slot: u32, words: &[u32], offset: u32) {
+            self.ops.borrow_mut().push(BindingOp::GfxConstants {
+                slot,
+                words: words.to_vec(),
+                offset,
+            });
+        }
+
+        fn set_graphics_cbv(&self, slot: u32, gpu_address: u64) {
+            self.ops.borrow_mut().push(BindingOp::GfxCbv {
+                slot,
+                gpu: gpu_address,
+            });
+        }
+
+        fn set_graphics_srv(&self, slot: u32, gpu_address: u64) {
+            self.ops.borrow_mut().push(BindingOp::GfxSrv {
+                slot,
+                gpu: gpu_address,
+            });
+        }
+
+        fn set_graphics_uav(&self, slot: u32, gpu_address: u64) {
+            self.ops.borrow_mut().push(BindingOp::GfxUav {
+                slot,
+                gpu: gpu_address,
+            });
+        }
+
+        fn set_graphics_descriptor_table(&self, slot: u32, base: &u64) {
+            self.ops.borrow_mut().push(BindingOp::GfxTable {
+                slot,
+                base: *base,
+            });
+        }
+
+        fn set_compute_descriptor_table(&self, slot: u32, base: &u64) {
+            self.ops.borrow_mut().push(BindingOp::ComputeTable {
+                slot,
+                base: *base,
+            });
+        }
+    }
+
+    #[test]
+    fn host_graphics_bindings_record_roots_and_tables() {
+        let list = RecordingGraphicsBindings::default();
+        list.set_graphics_root_signature(&9);
+        list.set_graphics_constants(0, &[10, 20], 1);
+        list.set_graphics_constant(0, 30, 3);
+        list.set_graphics_cbv(1, 0x4000);
+        list.set_graphics_srv(2, 0x5000);
+        list.set_graphics_uav(3, 0x6000);
+        list.set_graphics_descriptor_table(4, &0x7000);
+        list.set_compute_descriptor_table(5, &0x8000);
+
+        assert_eq!(
+            &*list.ops.borrow(),
+            &[
+                BindingOp::GfxRootSig(9),
+                BindingOp::GfxConstants {
+                    slot: 0,
+                    words: vec![10, 20],
+                    offset: 1,
+                },
+                BindingOp::GfxConstants {
+                    slot: 0,
+                    words: vec![30],
+                    offset: 3,
+                },
+                BindingOp::GfxCbv { slot: 1, gpu: 0x4000 },
+                BindingOp::GfxSrv { slot: 2, gpu: 0x5000 },
+                BindingOp::GfxUav { slot: 3, gpu: 0x6000 },
+                BindingOp::GfxTable { slot: 4, base: 0x7000 },
+                BindingOp::ComputeTable { slot: 5, base: 0x8000 },
+            ]
+        );
+    }
 }
 
 #[cfg(test)]
 mod pipeline_tests {
-    use super::HostPipelines;
+    use super::{
+        BlendDesc, DepthStencilDesc, GraphicsPipelineDesc, GraphicsPipelineStages, HostPipelines,
+        InputElementDesc, RasterizerDesc,
+    };
     use std::sync::Mutex;
 
     #[derive(Debug, PartialEq, Eq)]
     enum Op {
-        CreateRootSignature(Vec<u8>),
-        CreateComputePipeline { root: usize, bytecode: Vec<u8> },
+        RootSignature(Vec<u8>),
+        ComputePipeline { root: usize, bytecode: Vec<u8> },
+        GraphicsPipeline {
+            root: usize,
+            mesh: bool,
+            stage_len: usize,
+            ps_len: usize,
+            depth_bounds: bool,
+            inputs: usize,
+            rtv_count: u32,
+        },
     }
 
     #[derive(Default)]
@@ -1495,16 +2137,37 @@ mod pipeline_tests {
             self.ops
                 .lock()
                 .unwrap()
-                .push(Op::CreateRootSignature(blob.to_vec()));
+                .push(Op::RootSignature(blob.to_vec()));
             Ok(blob.len())
         }
 
         fn create_compute_pipeline(&self, root: &usize, bytecode: &[u8]) -> Result<usize, ()> {
-            self.ops.lock().unwrap().push(Op::CreateComputePipeline {
+            self.ops.lock().unwrap().push(Op::ComputePipeline {
                 root: *root,
                 bytecode: bytecode.to_vec(),
             });
             Ok(*root + bytecode.len())
+        }
+
+        fn create_graphics_pipeline(
+            &self,
+            root: &usize,
+            desc: &GraphicsPipelineDesc<'_>,
+        ) -> Result<usize, ()> {
+            let (mesh, stage_len, inputs) = match desc.stages {
+                GraphicsPipelineStages::Vertex { vs, inputs, .. } => (false, vs.len(), inputs.len()),
+                GraphicsPipelineStages::Mesh { ms } => (true, ms.len(), 0),
+            };
+            self.ops.lock().unwrap().push(Op::GraphicsPipeline {
+                root: *root,
+                mesh,
+                stage_len,
+                ps_len: desc.ps.len(),
+                depth_bounds: desc.depth_stencil.depth_bounds_test_enable,
+                inputs,
+                rtv_count: desc.num_render_targets,
+            });
+            Ok(*root + stage_len + desc.ps.len())
         }
     }
 
@@ -1514,15 +2177,91 @@ mod pipeline_tests {
         let root = host.create_root_signature(&[1, 2, 3, 4]).unwrap();
         let pso = host.create_compute_pipeline(&root, &[9, 8, 7]).unwrap();
 
+        let inputs = [InputElementDesc {
+            semantic_name: c"POSITION",
+            semantic_index: 0,
+            format: 6,
+            input_slot: 0,
+            aligned_byte_offset: 0,
+            per_instance: false,
+            instance_data_step_rate: 0,
+        }];
+        let gfx_pso = host
+            .create_graphics_pipeline(
+                &root,
+                &GraphicsPipelineDesc {
+                    stages: GraphicsPipelineStages::Vertex {
+                        vs: &[10, 11],
+                        gs: &[],
+                        inputs: &inputs,
+                        strip_cut: 0,
+                    },
+                    ps: &[12, 13, 14],
+                    blend: BlendDesc::default(),
+                    sample_mask: u32::MAX,
+                    rasterizer: RasterizerDesc::default(),
+                    depth_stencil: DepthStencilDesc::default(),
+                    topology_type: 3,
+                    num_render_targets: 1,
+                    rtv_formats: [28, 0, 0, 0, 0, 0, 0, 0],
+                    dsv_format: 0,
+                    sample_count: 1,
+                    sample_quality: 0,
+                },
+            )
+            .unwrap();
+        let mesh_pso = host
+            .create_graphics_pipeline(
+                &root,
+                &GraphicsPipelineDesc {
+                    stages: GraphicsPipelineStages::Mesh { ms: &[20, 21, 22, 23] },
+                    ps: &[24],
+                    blend: BlendDesc::default(),
+                    sample_mask: u32::MAX,
+                    rasterizer: RasterizerDesc::default(),
+                    depth_stencil: DepthStencilDesc {
+                        depth_bounds_test_enable: true,
+                        ..Default::default()
+                    },
+                    topology_type: 3,
+                    num_render_targets: 2,
+                    rtv_formats: [28, 28, 0, 0, 0, 0, 0, 0],
+                    dsv_format: 40,
+                    sample_count: 1,
+                    sample_quality: 0,
+                },
+            )
+            .unwrap();
+
         assert_eq!(root, 4);
         assert_eq!(pso, 7);
+        assert_eq!(gfx_pso, 9);
+        assert_eq!(mesh_pso, 9);
         assert_eq!(
             &*host.ops.lock().unwrap(),
             &[
-                Op::CreateRootSignature(vec![1, 2, 3, 4]),
-                Op::CreateComputePipeline {
+                Op::RootSignature(vec![1, 2, 3, 4]),
+                Op::ComputePipeline {
                     root: 4,
                     bytecode: vec![9, 8, 7],
+                },
+                Op::GraphicsPipeline {
+                    root: 4,
+                    mesh: false,
+                    stage_len: 2,
+                    ps_len: 3,
+                    depth_bounds: false,
+                    inputs: 1,
+                    rtv_count: 1,
+                },
+                Op::GraphicsPipeline {
+                    root: 4,
+                    mesh: true,
+                    stage_len: 4,
+                    ps_len: 1,
+                    depth_bounds: true,
+                    inputs: 0,
+                    rtv_count: 2,
                 },
             ]
         );
@@ -1619,5 +2358,204 @@ mod backend_switch_tests {
 
         assert_eq!(DummyHost(BackendKind::D3D12).name(), "d3d12");
         assert_eq!(DummyHost(BackendKind::Metal).name(), "metal");
+    }
+}
+
+#[cfg(test)]
+mod descriptor_tests {
+    use super::{
+        DescriptorHeapKind, HostDescriptors, SamplerDesc, SrvDesc, SrvView, UavDesc, UavView,
+    };
+    use std::sync::Mutex;
+
+    #[derive(Debug, PartialEq)]
+    enum Op {
+        CreateHeap(DescriptorHeapKind, u32, bool),
+        Increment(DescriptorHeapKind),
+        Copy(DescriptorHeapKind, Vec<usize>, Vec<usize>),
+        CopySimple(DescriptorHeapKind, u32, usize, usize),
+        NullSampler(usize),
+        RawView {
+            buffer: Option<u32>,
+            first_dword: u64,
+            dwords: u32,
+            uav: bool,
+            at: usize,
+        },
+        Sampler(SamplerDesc, usize),
+        Srv(Option<u32>, Option<SrvDesc>, usize),
+        Uav(Option<u32>, Option<UavDesc>, usize),
+    }
+
+    #[derive(Default)]
+    struct MockHost {
+        ops: Mutex<Vec<Op>>,
+    }
+
+    impl HostDescriptors for MockHost {
+        type Buffer = u32;
+        type DescriptorHeap = u32;
+        type CpuDescriptor = usize;
+        type DescriptorError = ();
+
+        fn create_descriptor_heap(
+            &self,
+            kind: DescriptorHeapKind,
+            count: u32,
+            shader_visible: bool,
+        ) -> Result<u32, ()> {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(Op::CreateHeap(kind, count, shader_visible));
+            Ok(count)
+        }
+
+        fn descriptor_increment(&self, kind: DescriptorHeapKind) -> u32 {
+            self.ops.lock().unwrap().push(Op::Increment(kind));
+            if kind == DescriptorHeapKind::Sampler {
+                16
+            } else {
+                32
+            }
+        }
+
+        fn copy_descriptors(&self, kind: DescriptorHeapKind, dsts: &[usize], srcs: &[usize]) {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(Op::Copy(kind, dsts.to_vec(), srcs.to_vec()));
+        }
+
+        fn copy_descriptors_simple(
+            &self,
+            kind: DescriptorHeapKind,
+            count: u32,
+            dst_start: usize,
+            src_start: usize,
+        ) {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(Op::CopySimple(kind, count, dst_start, src_start));
+        }
+
+        fn create_null_sampler(&self, at: usize) {
+            self.ops.lock().unwrap().push(Op::NullSampler(at));
+        }
+
+        fn create_raw_buffer_view(
+            &self,
+            buffer: Option<&u32>,
+            first_dword: u64,
+            dwords: u32,
+            uav: bool,
+            at: usize,
+        ) {
+            self.ops.lock().unwrap().push(Op::RawView {
+                buffer: buffer.copied(),
+                first_dword,
+                dwords,
+                uav,
+                at,
+            });
+        }
+
+        fn create_sampler(&self, desc: &SamplerDesc, at: usize) {
+            self.ops.lock().unwrap().push(Op::Sampler(*desc, at));
+        }
+
+        fn create_srv(&self, resource: Option<&u32>, desc: Option<&SrvDesc>, at: usize) {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(Op::Srv(resource.copied(), desc.copied(), at));
+        }
+
+        fn create_uav(&self, resource: Option<&u32>, desc: Option<&UavDesc>, at: usize) {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(Op::Uav(resource.copied(), desc.copied(), at));
+        }
+    }
+
+    #[test]
+    fn host_descriptors_records_heaps_copies_and_views() {
+        let host = MockHost::default();
+        assert_eq!(
+            host.create_descriptor_heap(DescriptorHeapKind::Resource, 64, true),
+            Ok(64)
+        );
+        assert_eq!(host.descriptor_increment(DescriptorHeapKind::Resource), 32);
+        host.create_null_sampler(0x100);
+        host.create_raw_buffer_view(Some(&7), 16, 256, true, 0x200);
+        host.create_raw_buffer_view(None, 0, 1, false, 0x220);
+        let sampler = SamplerDesc {
+            filter: 21,
+            max_anisotropy: 4,
+            ..Default::default()
+        };
+        let srv = SrvDesc {
+            format: 28,
+            shader_4_component_mapping: 0x1688,
+            view: SrvView::Texture2D {
+                most_detailed_mip: 0,
+                mip_levels: 1,
+                plane_slice: 0,
+                resource_min_lod_clamp: 0.0,
+            },
+        };
+        let uav = UavDesc {
+            format: 41,
+            view: UavView::Buffer {
+                first_element: 2,
+                num_elements: 16,
+                structure_byte_stride: 0,
+                counter_offset_in_bytes: 0,
+                raw: false,
+            },
+        };
+        host.create_sampler(&sampler, 0x120);
+        host.create_srv(Some(&9), Some(&srv), 0x240);
+        host.create_uav(None, Some(&uav), 0x260);
+        host.copy_descriptors_simple(DescriptorHeapKind::Sampler, 8, 0x300, 0x100);
+        host.copy_descriptors(
+            DescriptorHeapKind::Resource,
+            &[0x400, 0x420],
+            &[0x200, 0x220],
+        );
+
+        assert_eq!(
+            &*host.ops.lock().unwrap(),
+            &[
+                Op::CreateHeap(DescriptorHeapKind::Resource, 64, true),
+                Op::Increment(DescriptorHeapKind::Resource),
+                Op::NullSampler(0x100),
+                Op::RawView {
+                    buffer: Some(7),
+                    first_dword: 16,
+                    dwords: 256,
+                    uav: true,
+                    at: 0x200,
+                },
+                Op::RawView {
+                    buffer: None,
+                    first_dword: 0,
+                    dwords: 1,
+                    uav: false,
+                    at: 0x220,
+                },
+                Op::Sampler(sampler, 0x120),
+                Op::Srv(Some(9), Some(srv), 0x240),
+                Op::Uav(None, Some(uav), 0x260),
+                Op::CopySimple(DescriptorHeapKind::Sampler, 8, 0x300, 0x100),
+                Op::Copy(
+                    DescriptorHeapKind::Resource,
+                    vec![0x400, 0x420],
+                    vec![0x200, 0x220],
+                ),
+            ]
+        );
     }
 }
