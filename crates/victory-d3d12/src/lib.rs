@@ -436,6 +436,7 @@ impl ID3DBlob_Impl for Blob_Impl {
     }
 }
 
+mod alias;
 mod cache;
 mod cmds;
 mod debug;
