@@ -9553,7 +9553,9 @@ impl Host {
         let p = presenter.as_mut()?;
         let target = client_size(p.hwnd).unwrap_or(native);
         let size = crate::composite::output_size_for_target(native, target);
-        let use_pass = !test_pattern && can_sample && (overlay.is_some() || size != native);
+        // The grade works on what a UNORM view reads (`swap_format`).
+        let grade = crate::composite::grade().filter(|_| crate::composite::gradable(picture_format));
+        let use_pass = !test_pattern && can_sample && (overlay.is_some() || size != native || grade.is_some());
         let (width, height) = if use_pass { size } else { native };
         let format = if use_pass { crate::composite::result_format(picture_format) } else { picture_format };
         // The presentation pass and the texture it writes, made on first use.
@@ -9672,7 +9674,7 @@ impl Host {
                         list.ResourceBarrier(&[transition(o, D3D12_RESOURCE_STATES(ostate as i32), READ)]);
                     }
                     compositor.record(&self.device, &p.copy, (texture, picture_format),
-                        overlay.map(|(o, _, f)| (o, f)), result, format);
+                        overlay.map(|(o, _, f)| (o, f)), result, format, grade);
                     if let Some((o, ostate, _)) = overlay {
                         list.ResourceBarrier(&[transition(o, READ, D3D12_RESOURCE_STATES(ostate as i32))]);
                     }

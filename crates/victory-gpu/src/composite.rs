@@ -4,6 +4,9 @@
 //! VIctory blends the other plane over the selected picture when
 //! `VICTORY_PRESENT_COMPOSITE=1`. Each plane is filtered at its own resolution.
 //! `VICTORY_PRESENT_MAX` caps the presentation canvas.
+//!
+//! The same pass grades the picture when `VICTORY_GRADE` asks for it
+//! ([`grade`]). The overlay is never graded.
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -65,6 +68,10 @@ cbuffer C : register(b0) {
     uint2 overlaySize;
     uint2 outputSize;
     uint2 fitSize;
+    // Saturation, vibrance and the S curve's share; `grading` is 0 for the
+    // picture as the title made it.
+    float3 grade;
+    uint grading;
 };
 Texture2D<float4> picture : register(t0);
 Texture2D<float4> overlay : register(t1);
@@ -77,6 +84,18 @@ float2 sample_position(float2 uv, uint2 size) {
 
 float4 premultiply(float4 color) {
     return float4(color.rgb * color.a, color.a);
+}
+
+// On the encoded values the screen shows. Saturation scales every color's
+// distance from its own gray (Rec. 709 luma kept); vibrance adds more of it
+// to dull colors than to vivid ones, and none to grays; curve is the share
+// of a smooth S (0 and 1 stay where they are). 1, 0, 0: the picture as is.
+float3 graded(float3 c) {
+    float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+    float spread = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+    float k = grade.x * (1.0 + grade.y * (1.0 - saturate(spread)));
+    c = saturate(luma + (c - luma) * k);
+    return lerp(c, c * c * (3.0 - 2.0 * c), grade.z);
 }
 
 [numthreads(8, 8, 1)]
@@ -101,6 +120,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         float4 bottom = lerp(picture.Load(int3(lo.x, hi.y, 0)), picture.Load(int3(hi, 0)), weight.x);
         p = lerp(top, bottom, weight.y);
     }
+    if (grading != 0) p.rgb = graded(p.rgb);
     if (overlaySize.x == 0) {
         result[id.xy] = p;
         return;
@@ -122,6 +142,57 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// Saturation, vibrance and the S curve's share that leave the picture as is.
+pub(crate) const NEUTRAL: [f32; 3] = [1.0, 0.0, 0.0];
+
+/// `VICTORY_GRADE=<saturation>,<vibrance>,<curve>` (for example
+/// `1.1,0.25,0.1`): how the picture is graded when presented, in the pass
+/// that fits it into the window. Unset, `0`, `off` or the neutral `1,0,0`:
+/// `None`, and the picture is shown as the title made it. Missing values are
+/// neutral; each is bounded (saturation 0 to 3, vibrance -1 to 2, curve -1
+/// to 1).
+pub(crate) fn grade() -> Option<[f32; 3]> {
+    static GRADE: std::sync::OnceLock<Option<[f32; 3]>> = std::sync::OnceLock::new();
+    *GRADE.get_or_init(|| {
+        let set = std::env::var("VICTORY_GRADE").ok()?;
+        let grade = parse_grade(&set);
+        match grade {
+            Some(g) => tracing::info!(
+                saturation = g[0],
+                vibrance = g[1],
+                curve = g[2],
+                "the picture is graded when presented (VICTORY_GRADE)"
+            ),
+            None => tracing::info!("the picture is presented as the title made it (VICTORY_GRADE neutral or off)"),
+        }
+        grade
+    })
+}
+
+fn parse_grade(set: &str) -> Option<[f32; 3]> {
+    let set = set.trim();
+    if set.is_empty() || set == "0" || set.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    let bounds = [(0.0, 3.0), (-1.0, 2.0), (-1.0, 1.0)];
+    let mut grade = NEUTRAL;
+    for (i, part) in set.split(',').take(3).enumerate() {
+        if let Ok(v) = part.trim().parse::<f32>()
+            && v.is_finite()
+        {
+            grade[i] = v.clamp(bounds[i].0, bounds[i].1);
+        }
+    }
+    (grade != NEUTRAL).then_some(grade)
+}
+
+/// Whether a picture shown through a view of `format` can be graded: the
+/// grade works on encoded values between 0 and 1, and a float picture may
+/// hold more than 1, which the grade's bounds would cut.
+pub(crate) fn gradable(format: DXGI_FORMAT) -> bool {
+    format != DXGI_FORMAT_R16G16B16A16_FLOAT
+}
+
 /// The pass's pipeline and its shader-visible heap of three views
 /// (picture, overlay, result). Presents run one at a time, under the
 /// presenter's lock, and each waits for its list, so one heap serves all.
@@ -140,7 +211,7 @@ impl Compositor {
             Param::Table(&ranges),
             Param::Constants {
                 register: 0,
-                count: 8,
+                count: 12,
             },
         ];
         let (root, pso) = crate::compute::pipeline(SOURCE, s!("composite"), 0, &params)?;
@@ -166,7 +237,9 @@ impl Compositor {
     /// Records the pass through host execution/compute/binding traits. The
     /// picture and optional overlay must be in a non-pixel shader resource
     /// state and the output-sized `result` (in `format`) in the unordered
-    /// access state; they stay so.
+    /// access state; they stay so. `grade` is what [`grade`] gives, `None`
+    /// for the picture as is.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record<L>(
         &self,
         device: &ID3D12Device,
@@ -175,6 +248,7 @@ impl Compositor {
         overlay: Option<(&ID3D12Resource, DXGI_FORMAT)>,
         result: &ID3D12Resource,
         format: DXGI_FORMAT,
+        grade: Option<[f32; 3]>,
     ) where
         L: HostExecution<DescriptorHeap = ID3D12DescriptorHeap>
             + HostCompute<RootSignature = ID3D12RootSignature, PipelineState = ID3D12PipelineState>
@@ -215,7 +289,21 @@ impl Compositor {
             let picture = (p.Width as u32, p.Height);
             let output = (out.Width as u32, out.Height);
             let fit = fit_picture(picture, output);
-            let constants = [picture.0, picture.1, ow, oh, output.0, output.1, fit.0, fit.1];
+            let g = grade.unwrap_or(NEUTRAL);
+            let constants = [
+                picture.0,
+                picture.1,
+                ow,
+                oh,
+                output.0,
+                output.1,
+                fit.0,
+                fit.1,
+                g[0].to_bits(),
+                g[1].to_bits(),
+                g[2].to_bits(),
+                u32::from(grade.is_some()),
+            ];
             (
                 constants,
                 (out.Width as u32).div_ceil(8),
@@ -444,7 +532,7 @@ mod tests {
             let run = host.new_list().unwrap();
             let result = result_texture(&host.device, u64::from(w), h, format).unwrap();
             compositor.record(&host.device, &run, (&picture, format),
-                blend.then_some((&overlay, format)), &result, format);
+                blend.then_some((&overlay, format)), &result, format, None);
             let back = buffer(D3D12_HEAP_TYPE_READBACK, u64::from(stride) * u64::from(h), D3D12_RESOURCE_STATE_COPY_DEST);
             run.texture_barrier(
                 &result,
@@ -499,6 +587,86 @@ mod tests {
         eprintln!("verified {image_w}x{image_h} image on {w}x{h} output with and without the overlay");
     }
 
+    #[test]
+    fn the_grade_is_read_bounded_and_neutral_is_none() {
+        assert_eq!(parse_grade(""), None);
+        assert_eq!(parse_grade("0"), None);
+        assert_eq!(parse_grade("off"), None);
+        assert_eq!(parse_grade("1,0,0"), None);
+        assert_eq!(parse_grade("1.1, 0.25, 0.1"), Some([1.1, 0.25, 0.1]));
+        assert_eq!(parse_grade("1.2"), Some([1.2, 0.0, 0.0]));
+        assert_eq!(parse_grade("9,x,-5"), Some([3.0, 0.0, -1.0]));
+        assert!(gradable(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(gradable(DXGI_FORMAT_R10G10B10A2_UNORM));
+        assert!(!gradable(DXGI_FORMAT_R16G16B16A16_FLOAT));
+    }
+
+    /// A 4x4 picture whose first row is a vivid orange and the rest a mid
+    /// gray, graded with more saturation: the orange moves away from its
+    /// own gray, the gray and the alpha stay.
+    #[test]
+    fn the_grade_moves_colors_and_keeps_grays() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let device = &host.device;
+        let compositor = Compositor::new(device).expect("the pass compiles");
+        let run = host.new_list().unwrap();
+        let mut keep = Vec::new();
+        let mut texels = [[128, 128, 128, 77]; 16];
+        texels[..4].fill([200, 100, 50, 77]);
+        let picture = texture(4, 4, &texels, &run, &mut keep);
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let result = result_texture(device, 4, 4, format).unwrap();
+        compositor.record(
+            device,
+            &run,
+            (&picture, format),
+            None,
+            &result,
+            format,
+            Some([1.5, 0.0, 0.0]),
+        );
+        let back = buffer(
+            D3D12_HEAP_TYPE_READBACK,
+            256 * 4,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        run.texture_barrier(
+            &result,
+            TextureState::UNORDERED_ACCESS,
+            TextureState::COPY_SOURCE,
+        );
+        run.copy_texture_region(
+            &TextureCopyLocation::PlacedFootprint {
+                resource: &back,
+                footprint: rgba8_footprint(4, 4),
+            },
+            0,
+            0,
+            0,
+            &TextureCopyLocation::Subresource {
+                resource: &result,
+                index: 0,
+            },
+            None,
+        );
+        run.close();
+        host.execute(&[&run]);
+        let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: a finished readback buffer.
+        unsafe { back.Map(0, None, Some(&mut data)) }.unwrap();
+        // SAFETY: inside the mapped buffer: 4 rows at a 256-byte pitch.
+        let texel = |x: usize, y: usize| unsafe { *data.cast::<[u8; 4]>().add(y * 64 + x) };
+        // Luma 0.4614: each channel goes 1.5 times as far from it.
+        let vivid = texel(1, 0);
+        assert!(vivid.iter().zip([241, 91, 16, 77]).all(|(a, b)| a.abs_diff(b) <= 1),
+            "saturated orange: {vivid:?}");
+        let gray = texel(2, 2);
+        assert!(gray.iter().zip([128, 128, 128, 77]).all(|(a, b)| a.abs_diff(b) <= 1),
+            "a gray stays: {gray:?}");
+    }
+
     /// A 4x4 red picture under a 2x2 overlay whose top-left texel is opaque
     /// green, top-right half-transparent blue and the rest clear.
     #[test]
@@ -528,6 +696,7 @@ mod tests {
             Some((&overlay, format)),
             &result,
             format,
+            None,
         );
         let back = buffer(
             D3D12_HEAP_TYPE_READBACK,

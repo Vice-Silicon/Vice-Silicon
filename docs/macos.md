@@ -304,6 +304,8 @@ The swap chain follows the window's client size as Wine reports it. The composit
 
 Set `VICTORY_PRESENT_MAX=1280x720` to cap the host presentation pass and swap chain at 720p. A smaller window or game texture can reduce that canvas further. The cap applies after the game renders and upscales its image.
 
+Set `VICTORY_GRADE=<saturation>,<vibrance>,<curve>` to grade the picture in that same pass, for example `VICTORY_GRADE=1.1,0.25,0.1`. Saturation scales each color's distance from its own gray, vibrance adds more of it to dull colors than to vivid ones, and curve is the share of a smooth S curve. Unset, `0`, `off` or `1,0,0` leave the picture as the title made it, which is the default. The UI plane is never graded, and a float (HDR) picture is not graded either. The idea and the formula come from a grade written for the Windows fork klbf-lab.
+
 ## Host textures on Macs with 8 or 16 GB
 
 Host textures fed from title memory are given up when the title has not used them for two minutes, or, past 90 % of the card's memory budget, least recently used first (`victory_gpu::resource::evict_unused`). On a Mac that budget does little, as measured under CrossOver 26.3's Wine with D3DMetal 4.0 beta 3 on an M5 Pro with 48 GB:
