@@ -912,3 +912,46 @@ pub(crate) fn static_sampler_table(
         .insert(key, (buffer, va));
     Some((buffer, va))
 }
+
+/// Forgets and lets go of the views made of `texture` and of `buffer` (a
+/// resource's going). A Metal view keeps the texture or buffer it views
+/// alive, so a view left in [`VIEWS`] or [`BUFFER_VIEWS`] kept the memory
+/// of every texture viewed in another format, level or slice, and of every
+/// buffer read through a typed view, after the title let it go, and a new
+/// object at a released one's address could be given a view of the one
+/// before. Views go as their resource does, once the work sent before is
+/// done (`residency::release`). As 1391899b in `fix/d3d12-from-gta-runs-4`.
+pub(crate) fn forget_views(texture: Handle, buffer: Handle) {
+    let Some(gpu) = gpu() else { return };
+    let mut gone: Vec<Handle> = Vec::new();
+    if texture != 0
+        && let Some(views) = VIEWS.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        views.retain(|k, v| {
+            let keep = k.0 != texture;
+            if !keep {
+                gone.push(v.0);
+            }
+            keep
+        });
+    }
+    if buffer != 0
+        && let Some(views) = BUFFER_VIEWS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+    {
+        views.retain(|k, v| {
+            let keep = k.0 != buffer;
+            if !keep {
+                gone.push(v.0);
+            }
+            keep
+        });
+    }
+    for v in gone {
+        if v != 0 && v != texture {
+            residency::release(gpu, v);
+        }
+    }
+}
