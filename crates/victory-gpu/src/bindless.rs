@@ -527,6 +527,55 @@ struct ActiveWord {
     entries: Vec<(u8, u32)>,
 }
 
+impl ActiveWord {
+    fn start(&self, off: u8) -> usize {
+        self.entries.partition_point(|&(o, _)| o < off)
+    }
+
+    fn insert(&mut self, off: u8, hull_idx: u32) {
+        self.mask |= 1u64 << off;
+        let pos = self.start(off);
+        self.entries.insert(pos, (off, hull_idx));
+    }
+
+    fn remove(&mut self, off: u8, hull_idx: u32) {
+        let start = self.start(off);
+        let Some(rel) = self.entries[start..]
+            .iter()
+            .take_while(|&&(o, _)| o == off)
+            .position(|&(_, idx)| idx == hull_idx)
+        else {
+            return;
+        };
+        self.entries.remove(start + rel);
+        if !self.entries.get(start).is_some_and(|&(o, _)| o == off) {
+            self.mask &= !(1u64 << off);
+        }
+    }
+
+    fn rename(&mut self, off: u8, old_idx: u32, new_idx: u32) {
+        let start = self.start(off);
+        for entry in &mut self.entries[start..] {
+            if entry.0 != off {
+                break;
+            }
+            if entry.1 == old_idx {
+                entry.1 = new_idx;
+                break;
+            }
+        }
+    }
+
+    fn entries_at(&self, off: u8) -> &[(u8, u32)] {
+        let start = self.start(off);
+        let len = self.entries[start..]
+            .iter()
+            .take_while(|&&(o, _)| o == off)
+            .count();
+        &self.entries[start..start + len]
+    }
+}
+
 struct Inner {
     slots: HashMap<u32, Seen, Hashing>,
     ranges: RangesMap<Range, (u32, Arc<Shadow>)>,
@@ -552,6 +601,13 @@ struct Inner {
     /// `textures`, flat, with what each submission's walk found of them
     /// (`VICTORY_HEAP_WALK_CACHE=1`, [`Walk`]).
     walk: Option<Walk>,
+    /// With `VICTORY_SLOT_GROUP=check` only (`crate::slot_group`): per slot,
+    /// its changes by who made them: the title's views ([`Viewed::set`] from
+    /// `HostHeap::mirror`), the host's ([`Viewed::set_by_host`]: `make_null`,
+    /// `evict`), and releases ([`Inner::forget`], [`Inner::forget_copy`]).
+    /// Read under this lock, so a slot rewritten between two reads is told
+    /// exactly from an error.
+    slot_writes: Option<HashMap<u32, [u64; 3], Hashing>>,
 }
 
 /// Whether the heaps keep their textures' walk between submissions
@@ -714,7 +770,38 @@ impl Inner {
             unordered: fast.then(UnorderedIndex::new),
             disjoint_spans,
             walk: walk_cache_on().then(Walk::default),
+            slot_writes: crate::slot_group::check()
+                .then(|| HashMap::with_hasher(Hashing::new(quick_maps))),
         }
+    }
+}
+
+impl Inner {
+    /// Slot `index` changed, by `who` ([`Inner::slot_writes`]).
+    fn wrote(&mut self, index: u32, who: usize) {
+        if let Some(writes) = &mut self.slot_writes {
+            writes.entry(index).or_default()[who] += 1;
+        }
+    }
+
+    /// Slot `index` is set (`set`) or cleared, by `who`: counted only if it
+    /// changes. Returns at once while `VICTORY_SLOT_GROUP=check` is off, so
+    /// unset and `=1` pay no lookup in `slots` under this lock.
+    fn wrote_change(&mut self, index: u32, who: usize, set: bool) {
+        if self.slot_writes.is_none() {
+            return;
+        }
+        if set || self.slots.contains_key(&index) {
+            self.wrote(index, who);
+        }
+    }
+
+    /// Slot `index`'s changes so far ([`Inner::slot_writes`]).
+    fn writes(&self, index: u32) -> [u64; 3] {
+        self.slot_writes
+            .as_ref()
+            .and_then(|w| w.get(&index).copied())
+            .unwrap_or_default()
     }
 }
 
@@ -735,20 +822,14 @@ impl Inner {
             Some(bit) => {
                 let word = bit / 64;
                 let off = (bit % 64) as u8;
-                let mask = 1u64 << off;
                 match self.active_words.binary_search_by_key(&word, |w| w.word) {
-                    Ok(i) => {
-                        let aw = &mut self.active_words[i];
-                        aw.mask |= mask;
-                        let pos = aw.entries.partition_point(|&(o, _)| o < off);
-                        aw.entries.insert(pos, (off, hull_idx));
-                    }
+                    Ok(i) => self.active_words[i].insert(off, hull_idx),
                     Err(i) => {
                         self.active_words.insert(
                             i,
                             ActiveWord {
                                 word,
-                                mask,
+                                mask: 1u64 << off,
                                 entries: vec![(off, hull_idx)],
                             },
                         );
@@ -766,16 +847,7 @@ impl Inner {
                 let off = (bit % 64) as u8;
                 if let Ok(i) = self.active_words.binary_search_by_key(&word, |w| w.word) {
                     let aw = &mut self.active_words[i];
-                    if let Some(pos) = aw
-                        .entries
-                        .iter()
-                        .position(|&(o, idx)| o == off && idx == hull_idx)
-                    {
-                        aw.entries.remove(pos);
-                    }
-                    if !aw.entries.iter().any(|&(o, _)| o == off) {
-                        aw.mask &= !(1u64 << off);
-                    }
+                    aw.remove(off, hull_idx);
                     if aw.entries.is_empty() {
                         self.active_words.remove(i);
                     }
@@ -795,17 +867,7 @@ impl Inner {
                 let word = bit / 64;
                 let off = (bit % 64) as u8;
                 if let Ok(i) = self.active_words.binary_search_by_key(&word, |w| w.word) {
-                    let aw = &mut self.active_words[i];
-                    let start = aw.entries.partition_point(|&(o, _)| o < off);
-                    for entry in &mut aw.entries[start..] {
-                        if entry.0 != off {
-                            break;
-                        }
-                        if entry.1 == old_idx {
-                            entry.1 = new_idx;
-                            break;
-                        }
-                    }
+                    self.active_words[i].rename(off, old_idx, new_idx);
                 }
             }
             None => {
@@ -933,6 +995,7 @@ impl Inner {
         let (mut unordered_changed, mut hulls_changed) = (false, false);
         for slot in stale {
             if let Some(old) = self.slots.remove(&slot) {
+                self.wrote(slot, 2);
                 let (u, h) = self.count(Some(slot), &old, false);
                 unordered_changed |= u;
                 hulls_changed |= h;
@@ -953,7 +1016,9 @@ impl Inner {
                 FORGOTTEN[1].fetch_add(slots.len() as u64, Relaxed);
             }
             for index in slots {
-                self.slots.remove(&index);
+                if self.slots.remove(&index).is_some() {
+                    self.wrote(index, 2);
+                }
             }
         }
     }
@@ -963,6 +1028,16 @@ impl Viewed {
     /// Title slot `index` now holds `view` (none: no view), made on the
     /// host (`made`) or left without a host view.
     pub(crate) fn set(&self, index: u32, view: Option<&View>, made: bool) {
+        self.set_from(index, view, made, 0);
+    }
+
+    /// [`Viewed::set`] by the host itself (`make_null`, `evict`), counted
+    /// apart from the title's views (`Inner::slot_writes`).
+    pub(crate) fn set_by_host(&self, index: u32, view: Option<&View>, made: bool) {
+        self.set_from(index, view, made, 1);
+    }
+
+    fn set_from(&self, index: u32, view: Option<&View>, made: bool, who: usize) {
         let seen = view.and_then(|v| if made { seen(v) } else { Some(Seen::Left(left_kind(v))) });
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(next) = &seen
@@ -973,6 +1048,9 @@ impl Viewed {
         {
             return;
         }
+        // Counted only when the slot changes: an unchanged set must not
+        // explain a difference `VICTORY_SLOT_GROUP=check` finds.
+        inner.wrote_change(index, who, seen.is_some());
         let (mut unordered_changed, mut hulls_changed) = (false, false);
         if let Some(old) = inner.slots.remove(&index) {
             let (u, h) = inner.count(Some(index), &old, false);
@@ -1022,14 +1100,18 @@ impl Viewed {
         if updates.is_empty() {
             return;
         }
-        let entries = if self.quick_maps {
-            resolve_updates(updates, Hashing::Fold)
+        use std::borrow::Cow;
+
+        let mut views = if self.quick_maps {
+            resolve_views(updates, Hashing::Fold)
         } else {
-            resolve_updates(updates, std::hash::RandomState::new())
-        };
+            resolve_views(updates, std::hash::RandomState::new())
+        }
+        .into_iter();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (mut unordered_changed, mut hulls_changed) = (false, false);
-        for (&(index, ref update), entry) in updates.iter().zip(entries) {
+        for (index, update) in updates {
+            let index = *index;
             // Unregister changes the epoch before acquiring this lock to evict
             // the old copy. Do not reinsert an entry after its eviction.
             if QUICK
@@ -1039,7 +1121,14 @@ impl Viewed {
                 retry.push(index);
                 continue;
             }
-            if let Some(next) = &entry
+            let entry = match update {
+                BatchUpdate::Clear => None,
+                BatchUpdate::Quick(entry, _) => entry.as_ref().map(Cow::Borrowed),
+                #[cfg(test)]
+                BatchUpdate::TestResolved(entry) => entry.as_ref().map(Cow::Borrowed),
+                BatchUpdate::View(..) => views.next().expect("resolved view").map(Cow::Owned),
+            };
+            if let Some(next) = entry.as_deref()
                 && inner
                     .slots
                     .get(&index)
@@ -1047,6 +1136,9 @@ impl Viewed {
             {
                 continue;
             }
+            // `VICTORY_SLOT_GROUP=check`: a heap sync's change counts as the
+            // host's, like `set_by_host` (`Inner::slot_writes`).
+            inner.wrote_change(index, 1, entry.is_some());
             if let Some(old) = inner.slots.remove(&index) {
                 let (u, h) = inner.count(Some(index), &old, false);
                 unordered_changed |= u;
@@ -1056,7 +1148,7 @@ impl Viewed {
                 let (u, h) = inner.count(Some(index), &entry, true);
                 unordered_changed |= u;
                 hulls_changed |= h;
-                inner.slots.insert(index, entry);
+                inner.slots.insert(index, entry.into_owned());
             }
         }
         if hulls_changed {
@@ -1149,33 +1241,28 @@ impl Viewed {
     }
 }
 
-/// Resolve each unresolved view once. Quick entries borrow the page's
-/// prepared data so each slot needs just one reference for the register.
-fn resolve_updates(
+/// Prepare only the unresolved views, in update order. Clears and quick
+/// entries need no storage between preparation and application.
+fn resolve_views(
     updates: &[(u32, BatchUpdate<'_>)],
     hasher: impl std::hash::BuildHasher,
 ) -> Vec<Option<Seen>> {
     let mut cache = HashMap::with_hasher(hasher);
     updates
         .iter()
-        .map(|(_, update)| match update {
-            BatchUpdate::Clear => None,
-            BatchUpdate::Quick(entry, _) => (*entry).clone(),
-            #[cfg(test)]
-            BatchUpdate::TestResolved(entry) => (*entry).clone(),
+        .filter_map(|(_, update)| match update {
             BatchUpdate::View(v, made) => {
                 let key = (std::ptr::from_ref(*v) as usize, *made);
-                cache
-                    .entry(key)
-                    .or_insert_with(|| {
-                        if *made {
-                            seen(v)
-                        } else {
-                            Some(Seen::Left(left_kind(v)))
-                        }
-                    })
-                    .clone()
+                let entry = cache.entry(key).or_insert_with(|| {
+                    if *made {
+                        seen(v)
+                    } else {
+                        Some(Seen::Left(left_kind(v)))
+                    }
+                });
+                Some(entry.clone())
             }
+            _ => None,
         })
         .collect()
 }
@@ -1185,9 +1272,9 @@ fn seen(view: &View) -> Option<Seen> {
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
     if let View::Shader(resource, _) = view
-        && let Some(texture) = crate::resource::made_copy(*resource as This)
+        && let Some(title_written) = made_title_written(*resource as This)
     {
-        return texture.title_written().then_some(Seen::Texture(*resource));
+        return title_written.then_some(Seen::Texture(*resource));
     }
     // The copy the host view reads.
     let (shadow, address, len) = match *view {
@@ -1203,6 +1290,42 @@ fn seen(view: &View) -> Option<Seen> {
     }
     let len = len.min(shadow.left(address));
     Some(Seen::Buffer(shadow, address, len, uav))
+}
+
+/// Whether `resource`'s host texture, if made, takes its contents from
+/// title memory ([`crate::resource::made_copy`], `title_written`). Asked
+/// for every slot a draw makes: each thread keeps the answers while the
+/// resource's host texture generation stands (`VICTORY_LIST_FAST`), so the
+/// resource's lock and a reference on its host texture are not taken each
+/// time (it makes nothing either way).
+fn made_title_written(resource: This) -> Option<bool> {
+    type Seen = std::collections::HashMap<
+        usize,
+        (u64, Option<bool>),
+        std::hash::BuildHasherDefault<crate::list_copies::PtrHasher>,
+    >;
+    thread_local! {
+        static SEEN: std::cell::RefCell<Seen> = std::cell::RefCell::default();
+    }
+    if !crate::list_copies::on() {
+        return crate::resource::made_copy(resource).map(|t| t.title_written());
+    }
+    let generation = crate::resource::host_gen(resource);
+    if let Some(answer) = SEEN.with_borrow(|m| {
+        m.get(&(resource as usize))
+            .filter(|(g, _)| *g == generation)
+            .map(|&(_, a)| a)
+    }) {
+        return answer;
+    }
+    let answer = crate::resource::made_copy(resource).map(|t| t.title_written());
+    SEEN.with_borrow_mut(|m| {
+        if m.len() >= 16384 {
+            m.clear();
+        }
+        m.insert(resource as usize, (generation, answer));
+    });
+    answer
 }
 
 fn left_kind(view: &View) -> (usize, u64, u64) {
@@ -1240,8 +1363,12 @@ pub(crate) fn uploads_for_slot(
     heaps: &[Arc<Viewed>],
     textures: &[(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)],
 ) -> Option<Uploads> {
+    #[cfg(feature = "diagnostics")]
+    use crate::copystat::{C, time_texture_upload};
     static LIST: [Mutex<Holder>; crate::host::MAX_FLIGHTS_CAP] =
         [const { Mutex::new(Holder(None, false)) }; crate::host::MAX_FLIGHTS_CAP];
+    #[cfg(feature = "diagnostics")]
+    let setup = time_texture_upload(C::UploadSetupUs);
     let slot = slot % crate::host::MAX_FLIGHTS_CAP;
     let pool = &LIST[slot];
     let list = {
@@ -1275,6 +1402,10 @@ pub(crate) fn uploads_for_slot(
         worker: Mutex::new(None),
     };
     let list = uploads.list();
+    #[cfg(feature = "diagnostics")]
+    drop(setup);
+    #[cfg(feature = "diagnostics")]
+    let selecting = time_texture_upload(C::UploadSelectUs);
     // What to bring up: the textures lists read through tables, and those
     // the heaps view that shaders read lately. Collected under the heaps'
     // locks and brought up without them, several at a time: reading title
@@ -1340,7 +1471,16 @@ pub(crate) fn uploads_for_slot(
     let mut recorded = false;
     // The textures copied into stay alive in `work` until recorded.
     let mut readable = Vec::new();
-    for ((staging, copy), upload) in work.iter().zip(crate::texture::refresh_all(&work)) {
+    #[cfg(feature = "diagnostics")]
+    drop(selecting);
+    #[cfg(feature = "diagnostics")]
+    let refreshing = time_texture_upload(C::UploadRefreshUs);
+    let refreshed = crate::texture::refresh_all(&work);
+    #[cfg(feature = "diagnostics")]
+    drop(refreshing);
+    #[cfg(feature = "diagnostics")]
+    let _recording = time_texture_upload(C::UploadRecordUs);
+    for ((staging, copy), upload) in work.iter().zip(refreshed) {
         if let Some(upload) = upload {
             readable.extend(crate::texture::record_upload(list, copy, staging, &upload));
             recorded = true;
@@ -1520,11 +1660,7 @@ pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize, 
             while dirty != 0 {
                 let off = dirty.trailing_zeros() as u8;
                 dirty &= dirty - 1;
-                let start = aw.entries.partition_point(|&(o, _)| o < off);
-                for &(o, idx) in &aw.entries[start..] {
-                    if o != off {
-                        break;
-                    }
+                for &(_, idx) in aw.entries_at(off) {
                     emit(&mut hulls[idx as usize], disjoint, &mut add);
                 }
             }
@@ -1547,8 +1683,47 @@ pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize, 
 pub(crate) fn refresh_slots(
     viewed: &Viewed,
     indices: &[u32],
-    mut add: impl FnMut(&Arc<Shadow>, usize, usize),
+    add: impl FnMut(&Arc<Shadow>, usize, usize),
 ) {
+    refresh_slots_recording(viewed, indices, add, None);
+}
+
+/// What a slot holds for a lookup: its buffer view's copy, address and
+/// bytes, or `None` (no buffer view).
+pub(crate) type SlotKey = Option<(usize, u64, u64)>;
+
+fn slot_key(seen: Option<&Seen>) -> SlotKey {
+    match seen {
+        Some(Seen::Buffer(shadow, address, len, _)) => {
+            Some((Arc::as_ptr(shadow) as usize, *address, *len))
+        }
+        _ => None,
+    }
+}
+
+/// [`refresh_slots`], also recording into `record` each slot's
+/// [`SlotKey`] and its changes so far ([`Inner::slot_writes`]), read under
+/// the same take of the lock (`VICTORY_SLOT_GROUP=check`).
+pub(crate) fn refresh_slots_recording(
+    viewed: &Viewed,
+    indices: &[u32],
+    mut add: impl FnMut(&Arc<Shadow>, usize, usize),
+    record: Option<&mut Vec<(u32, SlotKey, [u64; 3])>>,
+) {
+    if let Some(record) = record {
+        let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for &index in indices {
+            let seen = inner.slots.get(&index);
+            record.push((index, slot_key(seen), inner.writes(index)));
+            let Some(Seen::Buffer(shadow, address, len, _)) = seen else {
+                continue;
+            };
+            if !shadow.clean() && !crate::watch::clean_bit(shadow.dirty_bit()) {
+                add(shadow, *address as usize, *len as usize);
+            }
+        }
+        return;
+    }
     let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
     for index in indices {
         let Some(Seen::Buffer(shadow, address, len, _)) = inner.slots.get(index) else {
@@ -1557,6 +1732,21 @@ pub(crate) fn refresh_slots(
         if !shadow.clean() && !crate::watch::clean_bit(shadow.dirty_bit()) {
             add(shadow, *address as usize, *len as usize);
         }
+    }
+}
+
+/// `VICTORY_SLOT_GROUP=check`: the slots of `recorded` read again under
+/// one take, each compared with what its earlier read saw. For each slot,
+/// `seen` gets whether it differs and the slot's changes
+/// ([`Inner::slot_writes`]) then and now.
+pub(crate) fn compare_slots(
+    viewed: &Viewed,
+    recorded: &[(u32, SlotKey, [u64; 3])],
+    mut seen: impl FnMut(bool, [u64; 3], [u64; 3]),
+) {
+    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
+    for &(index, then, writes) in recorded {
+        seen(slot_key(inner.slots.get(&index)) != then, writes, inner.writes(index));
     }
 }
 
@@ -2217,6 +2407,41 @@ void main(uint3 id : SV_DispatchThreadID) {
         crate::watch::tests::free(p2);
     }
 
+    /// Removing hull entries updates `ActiveWord::mask` via partition-point
+    /// bounds without full linear scans, including shared bit offsets, missing
+    /// entries, renames, and full word retirement.
+    #[test]
+    fn active_word_remove_updates_mask_and_entries_via_partition() {
+        let mut inner = Inner::default();
+        let bit_a = Some(64 + 5);
+        let bit_b = Some(64 + 12);
+        inner.insert_hull_index(10, bit_a);
+        inner.insert_hull_index(20, bit_a);
+        inner.insert_hull_index(30, bit_b);
+        assert_eq!(inner.active_words.len(), 1);
+        assert_eq!(inner.active_words[0].mask, (1u64 << 5) | (1u64 << 12));
+        assert_eq!(inner.active_words[0].entries_at(5), &[(5, 20), (5, 10)]);
+
+        // Removing a non-existent hull at a live bit leaves mask/entries unchanged.
+        inner.remove_hull_index(999, bit_a);
+        assert_eq!(inner.active_words[0].mask, (1u64 << 5) | (1u64 << 12));
+
+        // Rename and remove one of two shared-offset hulls: bit 5 stays active.
+        inner.move_hull_index(bit_a, 20, 21);
+        inner.remove_hull_index(10, bit_a);
+        assert_eq!(inner.active_words[0].mask, (1u64 << 5) | (1u64 << 12));
+        assert_eq!(inner.active_words[0].entries_at(5), &[(5, 21)]);
+
+        // Removing the last entry at bit 5 clears bit 5 while keeping bit 12.
+        inner.remove_hull_index(21, bit_a);
+        assert_eq!(inner.active_words[0].mask, 1u64 << 12);
+        assert!(inner.active_words[0].entries_at(5).is_empty());
+
+        // Removing the final entry retires the ActiveWord completely.
+        inner.remove_hull_index(30, bit_b);
+        assert!(inner.active_words.is_empty());
+    }
+
     /// A released texture takes the slots viewing it, and only those; a
     /// texture no slot views has nothing to take.
     #[test]
@@ -2546,22 +2771,31 @@ void main(uint3 id : SV_DispatchThreadID) {
         };
 
         // Mix pre-resolved SRVs, unresolved views, duplicates, and clears.
+        let missing = View::Constant(0, 0);
         for (idx, v) in variants.iter().enumerate() {
             if idx % 2 == 1 {
                 v.set_batch_resolved::<false>(&[
                     (0, BatchUpdate::TestResolved(&resolved_srv0)),
-                    (1, BatchUpdate::TestResolved(&resolved_srv0)),
+                    (1, BatchUpdate::View(&uav0, true)),
+                    (1, BatchUpdate::Clear),
+                    (2, BatchUpdate::TestResolved(&resolved_srv1)),
+                    (2, BatchUpdate::View(&missing, true)),
                     (2, BatchUpdate::TestResolved(&resolved_srv1)),
                     (3, BatchUpdate::View(&uav0, true)),
+                    (1, BatchUpdate::TestResolved(&resolved_srv0)),
                     (4, BatchUpdate::View(&uav1, true)),
                     (5, BatchUpdate::View(&uav1, false)),
                 ], &mut Vec::new());
             } else {
                 v.set_batch(&[
                     (0, Some(&srv0), true),
-                    (1, Some(&srv0), true),
+                    (1, Some(&uav0), true),
+                    (1, None, false),
+                    (2, Some(&srv1), true),
+                    (2, Some(&missing), true),
                     (2, Some(&srv1), true),
                     (3, Some(&uav0), true),
+                    (1, Some(&srv0), true),
                     (4, Some(&uav1), true),
                     (5, Some(&uav1), false),
                 ]);

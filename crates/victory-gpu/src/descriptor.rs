@@ -200,7 +200,9 @@ fn heap_at(heaps: &[Registration], handle: u64) -> Option<usize> {
 fn mirror(handle: u64) {
     #[cfg(feature = "diagnostics")]
     let waited = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::MirrorWaitUs);
+    let waited_split = crate::title_split::wait(crate::title_split::Wait::Heaps);
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    drop(waited_split);
     #[cfg(feature = "diagnostics")]
     drop(waited);
     let Some(at) = heap_at(&heaps, handle) else {
@@ -859,6 +861,7 @@ impl Drop for Heap {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         unregister_heap(&mut heaps, at);
+        crate::title_split::set_heaps(&heaps);
         // Nothing can find the heap by now. The table's lock is taken
         // inside the heaps' lock (`memory::bind`), never the other way
         // round, so it is taken here after the heaps' lock is let go.
@@ -1081,7 +1084,9 @@ struct Views {
 /// Read by every view written and every slot a draw binds, on the
 /// title's threads at once; written when a view is first seen or its
 /// resource released.
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
+/// Its read lock costs every reading thread a line of its own, not one
+/// they all write (`crate::read_mostly`).
+static VIEWS: crate::read_mostly::ReadMostly<Views> = crate::read_mostly::ReadMostly::new(Views {
     list: Vec::new(),
     address_entries: [0, 0],
     index: std::collections::BTreeMap::new(),
@@ -1347,7 +1352,9 @@ fn record(handle: u64, view: View) {
     // A view seen before, as most are: its entry is found under the shared
     // lock, which keeps `forget` from making it stale while it is written.
     let known = {
+        let waited = crate::title_split::wait(crate::title_split::Wait::ViewsRead);
         let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+        drop(waited);
         let found = views.index.get(&view).map(|&i| (i, views.list[i as usize].1));
         if let Some((i, generation)) = found {
             // SAFETY: the handle is a descriptor slot, at least 16 bytes.
@@ -1360,7 +1367,9 @@ fn record(handle: u64, view: View) {
         mirror(handle);
         return;
     }
+    let waited = crate::title_split::wait(crate::title_split::Wait::ViewsWrite);
     let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
+    drop(waited);
     let (i, generation) = views.entry_kept(view);
     // Before the record names it, as the heap syncs check it without the lock.
     set_view_gen(i, generation);
@@ -1596,6 +1605,19 @@ fn views_current_into(records: &[[u32; 3]], out: &mut Vec<bool>) {
     }));
 }
 
+/// Whether the record at `handle` names a current entry of the view table
+/// (not a view named whole), without the table's lock: the view it names
+/// is then the one it named when the entry was made.
+#[cfg(windows)]
+pub(crate) fn names_current_entry(handle: u64) -> bool {
+    if handle == 0 {
+        return false;
+    }
+    // SAFETY: the handle is a descriptor slot the title passes back.
+    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    tag == VIEW_TAG && generation >> KIND_SHIFT == 0 && view_gen_current(i, generation)
+}
+
 /// The view recorded at `handle`, if one is (and its resource is alive),
 /// pinned until the returned value is dropped.
 #[cfg(any(windows, test))]
@@ -1655,6 +1677,7 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 /// `CreateConstantBufferView` with a null description. Leaving the slot
 /// untouched would keep a stale view active.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::View);
     let view = match words(desc) {
         Some([lo, hi, size, _]) => {
             let address = u64::from(lo) | u64::from(hi) << 32;
@@ -1727,6 +1750,7 @@ pub(crate) extern "system" fn create_srv(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::View);
     record(handle, View::Shader(resource as usize, view_words(desc, false)));
 }
 
@@ -1738,6 +1762,7 @@ pub(crate) extern "system" fn create_uav(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::View);
     let view = View::Unordered(resource as usize, counter as usize, view_words(desc, true));
     record(handle, view);
 }
@@ -1751,6 +1776,7 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::View);
     if let (Some(resource), Some(desc)) =
         (placed_resource_words(resource), placed_view_words(desc, false))
     {
@@ -1764,6 +1790,7 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::View);
     if let (Some(resource), Some(desc)) =
         (placed_resource_words(resource), placed_view_words(desc, true))
     {
@@ -1773,6 +1800,7 @@ pub(crate) extern "system" fn create_placed_uav(
 
 /// Device method.
 pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], handle: u64) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::View);
     if let Some(desc) = words(desc) {
         record(handle, View::Sampler(desc));
     }
@@ -1780,6 +1808,7 @@ pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], ha
 
 /// Device method 0x1e8.
 pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], handle: u64) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::View);
     if let Some(desc) = words(desc) {
         record(handle, View::ConsoleSampler(desc));
     }
@@ -1787,6 +1816,7 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::View);
     let Some(step) = increment(kind).map(u64::from) else {
         return;
     };
@@ -1814,6 +1844,7 @@ pub(crate) extern "system" fn copy(
     src_sizes: *const u32,
     kind: u32,
 ) {
+    let _title_split = crate::title_split::enter(crate::title_split::Kind::View);
     let Some(step) = increment(kind) else {
         return;
     };
@@ -1939,6 +1970,7 @@ pub(crate) extern "system" fn create_heap(
     if visible && result == crate::object::S_OK {
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         register_heap(&mut heaps, (start, start + size), at);
+        crate::title_split::set_heaps(&heaps);
     }
     result
 }

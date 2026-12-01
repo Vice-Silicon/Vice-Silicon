@@ -1,7 +1,9 @@
-//! Compiles the tests' Metal kernel where Apple's Metal compiler is (a Mac
-//! with Xcode). Elsewhere the GPU test is left out (`victory_test_metallib`).
-//! The kernel's source lives here, as a string, so that the repository holds
-//! only file types its asset policy allows.
+//! Compiles the tests' Metal kernel and frame generation's kernels
+//! (`src/framegen_msl.rs`) where Apple's Metal compiler is (a Mac with
+//! Xcode). Elsewhere the GPU test is left out (`victory_test_metallib`) and
+//! frame generation is unavailable (`victory_framegen_kernel`). The sources
+//! live in Rust strings, so that the repository holds only file types its
+//! asset policy allows.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -15,29 +17,28 @@ kernel void double_plus_one(device uint *words [[buffer(0)]], uint i [[thread_po
 }
 "#;
 
-fn main() {
-    println!("cargo::rustc-check-cfg=cfg(victory_test_metallib)");
-    println!("cargo::rerun-if-changed=build.rs");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        return;
-    }
-    let out = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
-    let (air, lib) = (out.join("double.air"), out.join("double.metallib"));
+include!("src/framegen_msl.rs");
+
+/// Compiles `source` into `<name>.metallib` in `out`; whether it was.
+fn metallib(out: &std::path::Path, name: &str, source: &str) -> bool {
+    let (metal, air, lib) = (
+        out.join(format!("{name}.metal")),
+        out.join(format!("{name}.air")),
+        out.join(format!("{name}.metallib")),
+    );
+    std::fs::write(&metal, source).expect("OUT_DIR is writable");
     let ran = |args: &[&std::ffi::OsStr]| {
         Command::new("xcrun")
             .args(args)
             .status()
             .is_ok_and(|s| s.success())
     };
-    let source = out.join("double.metal");
-    std::fs::write(&source, KERNEL).expect("OUT_DIR is writable");
-    let kernel = source.as_os_str();
-    let built = ran(&[
+    ran(&[
         "-sdk".as_ref(),
         "macosx".as_ref(),
         "metal".as_ref(),
         "-c".as_ref(),
-        kernel,
+        metal.as_os_str(),
         "-o".as_ref(),
         air.as_os_str(),
     ]) && ran(&[
@@ -47,12 +48,30 @@ fn main() {
         air.as_os_str(),
         "-o".as_ref(),
         lib.as_os_str(),
-    ]);
-    if built {
+    ])
+}
+
+fn main() {
+    println!("cargo::rustc-check-cfg=cfg(victory_test_metallib)");
+    println!("cargo::rustc-check-cfg=cfg(victory_framegen_kernel)");
+    println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed=src/framegen_msl.rs");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    let out = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
+    if metallib(&out, "double", KERNEL) {
         println!("cargo::rustc-cfg=victory_test_metallib");
     } else {
         println!(
             "cargo::warning=no Metal compiler (xcrun metal): the GPU test of victory-metal is left out"
+        );
+    }
+    if metallib(&out, "framegen", FRAMEGEN_MSL) {
+        println!("cargo::rustc-cfg=victory_framegen_kernel");
+    } else {
+        println!(
+            "cargo::warning=no Metal compiler (xcrun metal) or framegen_msl.rs did not compile: no frame generation"
         );
     }
 }

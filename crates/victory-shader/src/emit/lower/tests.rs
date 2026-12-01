@@ -69,6 +69,8 @@ fn lowers(words: &[u32], rsrc2: u32) -> Result<(), crate::ShaderError> {
     lower(&Parts {
         halves_rendezvous: false,
         halves_first_meet: false,
+        halves_reduce_meet: false,
+        halves_wide_meet: false,
         native: &native,
         p: &p,
         st: &st,
@@ -130,6 +132,8 @@ fn lower_wave(
     lower(&Parts {
         halves_rendezvous: false,
         halves_first_meet: false,
+        halves_reduce_meet: false,
+        halves_wide_meet: false,
         native: &native,
         p: &p,
         st: &st,
@@ -442,6 +446,8 @@ fn perm_features(selector: u32) -> u64 {
     let emitted = lower(&Parts {
         halves_rendezvous: false,
         halves_first_meet: false,
+        halves_reduce_meet: false,
+        halves_wide_meet: false,
         native: &native,
         p: &p,
         st: &st,
@@ -1426,6 +1432,8 @@ fn lowered_result(
     lower(&Parts {
         halves_rendezvous: false,
         halves_first_meet: false,
+        halves_reduce_meet: false,
+        halves_wide_meet: false,
         native: &native,
         p: &p,
         st: &st,
@@ -1670,6 +1678,8 @@ fn lowered_halves_lds(
     lower(&Parts {
         halves_rendezvous: false,
         halves_first_meet: false,
+        halves_reduce_meet: false,
+        halves_wide_meet: false,
         native: &native,
         p: &p,
         st: &st,
@@ -1730,6 +1740,8 @@ fn lowered_literal(words: &[u32]) -> Result<Lowered, crate::ShaderError> {
             host_wave32: true,
             halves_rendezvous: false,
             halves_first_meet: false,
+            halves_reduce_meet: false,
+            halves_wide_meet: false,
             narrow_waves: false,
             uav_size_level0: false,
         },
@@ -2483,6 +2495,8 @@ fn ds_bpermute_wave64_preserves_32_lane_half() {
         let mut lowered = lower(&Parts {
             halves_rendezvous: false,
             halves_first_meet: false,
+            halves_reduce_meet: false,
+            halves_wide_meet: false,
             native: &native,
             p: &p,
             st: &st,
@@ -2585,6 +2599,8 @@ fn lower_ps_for_early_z(
     lower(&Parts {
         halves_rendezvous: false,
         halves_first_meet: false,
+        halves_reduce_meet: false,
+        halves_wide_meet: false,
         native: &native,
         p: &p,
         st: &st,
@@ -3392,6 +3408,8 @@ fn lower_halves_io(
         lower(&Parts {
             halves_rendezvous: false,
             halves_first_meet: false,
+            halves_reduce_meet: false,
+            halves_wide_meet: false,
             native: &native,
             p: &p,
             st: &st,
@@ -4753,6 +4771,28 @@ const HALVES_PROLOGUE: [u32; 5] = [
 #[test]
 fn a_mask_behind_predicated_guards_meets() {
     let words = mask_in_predicated_guards();
+    // Each lowering takes about a second in a debug build, so the six
+    // run on threads of their own: the suite waited about 6 s for them
+    // one after another (#750).
+    std::thread::scope(|s| {
+        let runs: Vec<_> = [64, 128, 256]
+            .into_iter()
+            .flat_map(|threads| [(threads, true), (threads, false)])
+            .map(|(threads, rendezvous)| {
+                let words = &words;
+                s.spawn(move || mask_meets(words, threads, rendezvous))
+            })
+            .collect();
+        for run in runs {
+            if let Err(panic) = run.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+    });
+}
+
+/// One case of [`a_mask_behind_predicated_guards_meets`].
+fn mask_meets(words: &[u32], threads: u32, rendezvous: bool) {
     let range = |kind, table_offset_dwords, dwords| UsedResource {
         kind,
         root: RootType::Table,
@@ -4763,64 +4803,62 @@ fn a_mask_behind_predicated_guards_meets() {
         user_data: 0,
         slot: 0,
     };
-    for threads in [64, 128, 256] {
-        for rendezvous in [true, false] {
-            let native = NativeProgram {
-                stage: HwStage::Cs,
-                wave64: true,
-                vgprs: 32,
-                layout: vec![RootParam {
-                    root: RootType::Table,
-                    table_offset_dwords: 0,
-                    sgprs: 1,
-                    base_register: 0,
-                    user_data: 0,
-                    slot: 0,
-                }],
-                used: vec![
-                    range(ResourceType::Srv, 0, 8),
-                    range(ResourceType::Srv, 8, 4),
-                    range(ResourceType::Uav, 16, 4),
-                ],
-                io: StageIo::Cs(ComputeIo {
-                    rsrc2: 1 << 1,
-                    threads: [threads, 1, 1],
-                }),
-                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-            };
-            let p = ir::build(&native.code, true, 32).unwrap();
-            let st = structure::structure(&p).unwrap();
-            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
-            let io = io::raise(&p, &native).unwrap();
-            let r = lower(&Parts {
-                halves_rendezvous: rendezvous,
-                halves_first_meet: false,
-                native: &native,
-                p: &p,
-                st: &st,
-                io: &io,
-                res: &res,
-                inputs: vec![],
-                outputs: vec![],
-                prims: vec![],
-                mesh_stride: 0,
-                atomic_locks: false,
-                atomic_lock_rounds: false,
-                atomic_umax: false,
-                racy_minmax: false,
-                bias_as_gradients: false,
-                host_wave32: true,
-                narrow_waves: false,
-                uav_size_level0: false,
-                view_marks: false,
-            });
-            match (rendezvous, r) {
-                (true, Ok(l)) => assert_eq!(l.wave_size, Some(32)),
-                (false, Err(crate::ShaderError::Unsupported { what, .. })) => {
-                    assert_eq!(what, super::halves::MASK_ACROSS);
-                }
-                (_, r) => panic!("{threads} rendezvous={rendezvous}: {:?}", r.map(|_| ())),
-            }
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 32,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![
+            range(ResourceType::Srv, 0, 8),
+            range(ResourceType::Srv, 8, 4),
+            range(ResourceType::Uav, 16, 4),
+        ],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 1,
+            threads: [threads, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, true, 32).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let r = lower(&Parts {
+        halves_rendezvous: rendezvous,
+        halves_first_meet: false,
+        halves_reduce_meet: false,
+        halves_wide_meet: false,
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+        atomic_locks: false,
+        atomic_lock_rounds: false,
+        atomic_umax: false,
+        racy_minmax: false,
+        bias_as_gradients: false,
+        host_wave32: true,
+        narrow_waves: false,
+        uav_size_level0: false,
+        view_marks: false,
+    });
+    match (rendezvous, r) {
+        (true, Ok(l)) => assert_eq!(l.wave_size, Some(32)),
+        (false, Err(crate::ShaderError::Unsupported { what, .. })) => {
+            assert_eq!(what, super::halves::MASK_ACROSS);
         }
+        (_, r) => panic!("{threads} rendezvous={rendezvous}: {:?}", r.map(|_| ())),
     }
 }

@@ -23,6 +23,8 @@ use std::sync::atomic::AtomicU64;
 use windows::Win32::Graphics::Direct3D12::*;
 
 #[cfg(windows)]
+use crate::backend::{HostTextures, TextureCopyLocation, TextureFootprint};
+#[cfg(windows)]
 use crate::object::This;
 
 /// Default texture kinds enabled by `VICTORY_TEXTURE_BACK=1`:
@@ -467,11 +469,27 @@ impl Back {
     }
 }
 
-/// Records `CopyTextureRegion` calls from `target.copy` (already transitioned
-/// to `D3D12_RESOURCE_STATE_COPY_SOURCE`) into a pooled or newly allocated
-/// host readback buffer.
+/// Converts a placed D3D12 subresource footprint into a host-independent [`TextureFootprint`].
 #[cfg(windows)]
-pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option<Back> {
+fn to_texture_footprint(footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> TextureFootprint {
+    TextureFootprint {
+        offset: footprint.Offset,
+        format: footprint.Footprint.Format.0 as u32,
+        width: footprint.Footprint.Width,
+        height: footprint.Footprint.Height,
+        depth: footprint.Footprint.Depth,
+        row_pitch: footprint.Footprint.RowPitch,
+    }
+}
+
+/// Records subresource readback copies from `target.copy` (already transitioned
+/// to `D3D12_RESOURCE_STATE_COPY_SOURCE`) into a pooled or newly allocated
+/// host readback buffer through [`HostTextures`].
+#[cfg(windows)]
+pub(crate) fn record<L: HostTextures<Resource = ID3D12Resource>>(
+    list: &L,
+    target: Target,
+) -> Option<Back> {
     if !target.ticket.valid.load(Ordering::Acquire) {
         return None;
     }
@@ -479,26 +497,16 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     let texture = &target.copy.texture;
     let plan = Footprints::for_texture(host, &target.copy)?;
     let buffer = Readback::acquire(host, plan.bytes)?;
-    for (i, footprint) in plan.layouts.iter().enumerate() {
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: borrowed COM pointer; `buffer` outlives the call.
-            pResource: unsafe { std::mem::transmute_copy(buffer.resource()) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: *footprint,
-            },
+    for (i, &footprint) in plan.layouts.iter().enumerate() {
+        let dst = TextureCopyLocation::PlacedFootprint {
+            resource: buffer.resource(),
+            footprint: to_texture_footprint(footprint),
         };
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: borrowed COM pointer; `texture` outlives the call.
-            pResource: unsafe { std::mem::transmute_copy(texture) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: i as u32,
-            },
+        let src = TextureCopyLocation::Subresource {
+            resource: texture,
+            index: i as u32,
         };
-        // SAFETY: open command list; `texture` is in `COPY_SOURCE` and `buffer`
-        // is in `COPY_DEST`.
-        unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        list.copy_texture_region(&dst, 0, 0, 0, &src, None);
     }
     Some(Back {
         buffer,
@@ -875,24 +883,15 @@ mod tests {
             // SAFETY: open list, valid barrier.
             unsafe { list.list.ResourceBarrier(&[barrier]) };
         }
-        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: borrowed COM pointer.
-            pResource: unsafe { std::mem::transmute_copy(&copy.texture) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: 0,
-            },
+        let dst_loc = TextureCopyLocation::Subresource {
+            resource: &copy.texture,
+            index: 0,
         };
-        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: borrowed COM pointer.
-            pResource: unsafe { std::mem::transmute_copy(&upload) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: fp,
-            },
+        let src_loc = TextureCopyLocation::PlacedFootprint {
+            resource: &upload,
+            footprint: to_texture_footprint(fp),
         };
-        // SAFETY: open list; texture is in `COPY_DEST`, upload is in `GENERIC_READ`.
-        unsafe { list.list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None) };
+        list.copy_texture_region(&dst_loc, 0, 0, 0, &src_loc, None);
         list.keep_upload_for_test(upload);
     }
 

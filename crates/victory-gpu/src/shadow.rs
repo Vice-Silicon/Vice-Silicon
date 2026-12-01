@@ -174,29 +174,55 @@ fn merge_writeback(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
     merge_writeback_span(title, host, old).is_some()
 }
 
-/// Returns the tight `[first, last)` byte span where `a` and `b` differ,
-/// scanning 8 bytes at a time.
+/// Returns the tight `[first, last)` byte span where `a` and `b` differ.
+/// Skip equal blocks before locating the first and last changed bytes.
 fn diff_span(a: &[u8], b: &[u8]) -> Option<(usize, usize)> {
+    const BLOCK: usize = 32;
     let n = a.len().min(b.len());
-    let mut off = 0usize;
-    while off + 8 <= n && a[off..off + 8] == b[off..off + 8] {
-        off += 8;
+    let (a, b) = (&a[..n], &b[..n]);
+    let prefix = a
+        .as_chunks::<BLOCK>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<BLOCK>().0)
+        .take_while(|(a, b)| a == b)
+        .count()
+        * BLOCK;
+    let first = prefix + a[prefix..].iter().zip(&b[prefix..]).position(|(a, b)| a != b)?;
+    let suffix = a[first..]
+        .as_rchunks::<BLOCK>()
+        .1
+        .iter()
+        .zip(b[first..].as_rchunks::<BLOCK>().1)
+        .rev()
+        .take_while(|(a, b)| a == b)
+        .count()
+        * BLOCK;
+    let end = n - suffix;
+    let last = a[first..end]
+        .iter()
+        .zip(&b[first..end])
+        .rposition(|(a, b)| a != b)
+        .expect("first changed byte is in the span");
+    Some((first, first + last + 1))
+}
+
+#[test]
+fn writeback_diff_spans_cross_block_boundaries() {
+    let original = [0; 130];
+    for len in [31, 32, 33, 63, 64, 65, 129] {
+        let mut changed = original;
+        changed[len] = 1;
+        assert_eq!(diff_span(&original[..len], &changed), None);
+        for first in [0, len / 2, len - 1] {
+            changed[first] = 1;
+            assert_eq!(diff_span(&changed, &original[..len]), Some((first, first + 1)));
+            changed[len - 1] = 1;
+            assert_eq!(diff_span(&original[..len], &changed), Some((first, len)));
+            changed[first] = 0;
+            changed[len - 1] = 0;
+        }
     }
-    while off < n && a[off] == b[off] {
-        off += 1;
-    }
-    if off == n {
-        return None;
-    }
-    let first = off;
-    let mut end = n;
-    while end >= first + 8 && a[end - 8..end] == b[end - 8..end] {
-        end -= 8;
-    }
-    while end > first && a[end - 1] == b[end - 1] {
-        end -= 1;
-    }
-    Some((first, end))
 }
 
 /// Copies coalesced changed spans `[span_from, span_to)` from `data` back into
@@ -217,11 +243,21 @@ unsafe fn flush_writeback_spans(start: usize, data: *const u8, writes: &[(usize,
         }
         let guard_from = run_first_page * PAGE;
         let guard_len = (run_last_page - run_first_page) * PAGE;
-        let _writing = crate::watch::writing(guard_from, guard_len);
+        let _own = crate::watch::own_write(crate::watch::Own::CopyBack);
+        let writing = {
+            let _timed = crate::back_split::time(crate::back_split::Part::Guard);
+            crate::watch::writing(guard_from, guard_len)
+        };
         for &(span_from, span_to) in &writes[idx..end_idx] {
             // SAFETY: caller guarantees `[span_from, span_to)` is inside the shadow.
             let src = unsafe { data.add(span_from - start) };
+            let _timed = crate::back_split::time(crate::back_split::Part::Write);
+            crate::back_split::count(crate::back_split::Count::WriteCalls, 1);
             crate::host::write_mapped(span_from as *mut u8, src, span_to - span_from);
+        }
+        {
+            let _timed = crate::back_split::time(crate::back_split::Part::Guard);
+            drop(writing);
         }
         idx = end_idx;
     }
@@ -646,6 +682,7 @@ impl Shadow {
                 let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
                 self.refresh_widened(from, to);
             }
+            let _own = crate::watch::own_write(crate::watch::Own::CopyBack);
             crate::watch::notify_written(from, to - from);
             return 0;
         }
@@ -671,16 +708,44 @@ impl Shadow {
         // SAFETY: inside the mapping; only the submitting thread writes it.
         let host = unsafe { std::slice::from_raw_parts(self.data.add(from - start), n) };
         let mut title = vec![0u8; n];
-        if !crate::host::read_into(from as *const u8, &mut title) || title == host {
+        let read = {
+            let _timed = crate::back_split::time(crate::back_split::Part::Read);
+            crate::back_split::read(from, n);
+            crate::host::read_into(from as *const u8, &mut title)
+        };
+        if !read {
             return 0;
         }
+        crate::back_split::count(crate::back_split::Count::Compared, 1);
+        crate::back_split::count(crate::back_split::Count::BytesCompared, n as u64);
+        let same = {
+            let _timed = crate::back_split::time(crate::back_split::Part::Compare);
+            title == host
+        };
+        if same {
+            return 0;
+        }
+        crate::back_split::count(crate::back_split::Count::GpuChanged, 1);
+        crate::back_split::count(crate::back_split::Count::Written, 1);
+        crate::back_split::count(crate::back_split::Count::BytesWritten, n as u64);
         {
-            let _writing = crate::watch::writing(from, n);
-            crate::host::write_mapped(from as *mut u8, host.as_ptr(), n);
+            let _own = crate::watch::own_write(crate::watch::Own::CopyBack);
+            let writing = {
+                let _timed = crate::back_split::time(crate::back_split::Part::Guard);
+                crate::watch::writing(from, n)
+            };
+            {
+                let _timed = crate::back_split::time(crate::back_split::Part::Write);
+                crate::back_split::count(crate::back_split::Count::WriteCalls, 1);
+                crate::host::write_mapped(from as *mut u8, host.as_ptr(), n);
+            }
+            let _timed = crate::back_split::time(crate::back_split::Part::Guard);
+            drop(writing);
         }
         self.sync_sums_from_host(from, to);
         // Our write is not the title's: the copy holds the page as it is.
         if let Some(t) = &self.tracked {
+            let _timed = crate::back_split::time(crate::back_split::Part::Guard);
             t.taken(&[page / PAGE]);
         }
         n
@@ -1040,6 +1105,7 @@ impl Shadow {
                     let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
                     self.refresh_widened(start + from, start + to);
                 }
+                let _own = crate::watch::own_write(crate::watch::Own::CopyBack);
                 crate::watch::notify_written(start + from, to - from);
             }
             return 0;
@@ -1075,12 +1141,31 @@ impl Shadow {
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::CompareBytes, n as u64);
-                if let Some(old) = snapshot.changed_piece(at, host, &mut scratch)
-                    && crate::host::read_into((start + at) as *const u8, title)
+                crate::back_split::count(crate::back_split::Count::Compared, 1);
+                crate::back_split::count(crate::back_split::Count::BytesCompared, n as u64);
+                let old = {
+                    let _timed = crate::back_split::time(crate::back_split::Part::Compare);
+                    snapshot.changed_piece(at, host, &mut scratch)
+                };
+                if old.is_some() {
+                    crate::back_split::count(crate::back_split::Count::GpuChanged, 1);
+                }
+                if let Some(old) = old
+                    && {
+                        let _timed = crate::back_split::time(crate::back_split::Part::Read);
+                        crate::back_split::read(start + at, n);
+                        crate::host::read_into((start + at) as *const u8, title)
+                    }
                 {
                     // Title memory with the GPU's bytes put in; the copy
                     // takes the title's bytes in turn.
-                    if let Some((lo, hi)) = merge_writeback_span(title, host, old) {
+                    let merged = {
+                        let _timed = crate::back_split::time(crate::back_split::Part::Compare);
+                        merge_writeback_span(title, host, old)
+                    };
+                    if let Some((lo, hi)) = merged {
+                        crate::back_split::count(crate::back_split::Count::Written, 1);
+                        crate::back_split::count(crate::back_split::Count::BytesWritten, (hi - lo) as u64);
                         let (span_from, span_to) = (start + at + lo, start + at + hi);
                         match writes.last_mut() {
                             Some((_, end)) if *end == span_from => *end = span_to,
@@ -1110,6 +1195,7 @@ impl Shadow {
             let (first, last) = ((start + from).div_ceil(PAGE), (start + to) / PAGE);
             if let Some(t) = &self.tracked {
                 let whole: Vec<usize> = synced.into_iter().filter(|p| (first..last).contains(p)).collect();
+                let _timed = crate::back_split::time(crate::back_split::Part::Guard);
                 t.taken(&whole);
             }
         }
@@ -1151,6 +1237,7 @@ impl Shadow {
                     let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
                     self.refresh_widened(from, to);
                 }
+                let _own = crate::watch::own_write(crate::watch::Own::CopyBack);
                 crate::watch::notify_written(from, to - from);
             };
             for &page in pages {
@@ -1203,19 +1290,34 @@ impl Shadow {
             // SAFETY: inside the mapping; only the submitting thread writes it.
             let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(from - start), n) };
             title.resize(n, 0);
-            if !crate::host::read_into(from as *const u8, &mut title) {
+            let read = {
+                let _timed = crate::back_split::time(crate::back_split::Part::Read);
+                crate::back_split::read(from, n);
+                crate::host::read_into(from as *const u8, &mut title)
+            };
+            if !read {
                 continue;
             }
-            let changed_span = match &saved {
-                // The title's bytes are the copy's from before: what differs
-                // is the shaders'.
-                None => diff_span(host, &title),
-                Some(before) => {
-                    let before = &before[from - page..to - page];
-                    merge_writeback_span(&mut title, host, before)
+            crate::back_split::count(crate::back_split::Count::Compared, 1);
+            crate::back_split::count(crate::back_split::Count::BytesCompared, n as u64);
+            let changed_span = {
+                let _timed = crate::back_split::time(crate::back_split::Part::Compare);
+                match &saved {
+                    // The title's bytes are the copy's from before: what differs
+                    // is the shaders'.
+                    None => diff_span(host, &title),
+                    Some(before) => {
+                        let before = &before[from - page..to - page];
+                        merge_writeback_span(&mut title, host, before)
+                    }
                 }
             };
             if let Some((lo, hi)) = changed_span {
+                // Marked pages have no "before" of the copy apart from the
+                // title's: what differs is what the GPU changed.
+                crate::back_split::count(crate::back_split::Count::GpuChanged, 1);
+                crate::back_split::count(crate::back_split::Count::Written, 1);
+                crate::back_split::count(crate::back_split::Count::BytesWritten, (hi - lo) as u64);
                 let (span_from, span_to) = (from + lo, from + hi);
                 match writes.last_mut() {
                     Some((_, end)) if *end == span_from => *end = span_to,
@@ -1244,6 +1346,7 @@ impl Shadow {
             unsafe { flush_writeback_spans(start, self.data, &writes) };
         }
         if !taken.is_empty() {
+            let _timed = crate::back_split::time(crate::back_split::Part::Guard);
             t.taken(&taken);
         }
         written
@@ -2067,6 +2170,21 @@ pub(crate) fn copy_back_ranges_disjoint(ranges: &[(u64, u64)]) -> bool {
 #[cfg(test)]
 thread_local! {
     static MARKED_COPY_BACK_PARALLEL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Marks the page of title address `address` of `copy` written, as a
+/// shader's store through a view of the copy does (tests): its bit in the
+/// bitmap of other shaders, read by [`copy_back_marks`] at the landing.
+/// False where writes through the copy are not marked.
+#[cfg(test)]
+pub(crate) fn mark_written_for_test(copy: &Shadow, address: u64) -> bool {
+    let (Some((bit, _)), Some(b)) = (copy.mark_entry(address), bitmap(false)) else {
+        return false;
+    };
+    let bits = b.data as *mut u32;
+    // SAFETY: a dword of the mapped bitmap (`mark_entry` gives bits inside it).
+    unsafe { *bits.add(bit as usize / 32) |= 1 << (bit % 32) };
+    true
 }
 
 pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_withheld: bool) {
@@ -3147,6 +3265,12 @@ pub(crate) fn forget_range(at: usize, len: usize) {
 /// tracked (else copied whole each time).
 type RefreshedBy = std::collections::HashMap<usize, (u64, u64, bool, u64, u64)>;
 static REFRESHED: Mutex<Option<RefreshedBy>> = Mutex::new(None);
+
+/// These counters only feed the INFO report, except in tests that read
+/// them directly to verify which refreshes copied bytes.
+pub(crate) fn refresh_report_enabled() -> bool {
+    cfg!(test) || tracing::event_enabled!(tracing::Level::INFO)
+}
 
 /// A refresh of `copy` copied `bytes` in `us` microseconds.
 pub(crate) fn note_refreshed(copy: &Arc<Shadow>, bytes: usize, us: u64) {

@@ -20,6 +20,8 @@
 mod alias;
 pub mod bench;
 #[cfg(windows)]
+mod back_split;
+#[cfg(windows)]
 mod backend;
 #[cfg(windows)]
 mod ambient;
@@ -34,6 +36,8 @@ mod ambient_set;
 mod batch;
 #[cfg(windows)]
 mod bindless;
+#[cfg(windows)]
+mod slot_group;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 // Plain std, so its tests run everywhere.
@@ -76,10 +80,15 @@ mod hold;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) mod metal;
+#[cfg(windows)]
 mod indirect;
 pub mod list;
 #[cfg(all(windows, test))]
 mod list_bench;
+#[cfg(windows)]
+mod list_copies;
 #[cfg(windows)]
 mod mac_pressure;
 #[cfg(windows)]
@@ -99,6 +108,8 @@ mod ranges;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod ray_skip;
+// Plain std, so its tests run everywhere.
+mod read_mostly;
 #[cfg(any(windows, test))]
 mod recent;
 // The capture format is plain std: read, and tested, everywhere.
@@ -127,6 +138,9 @@ mod texture;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod timing_cuts;
+// Counting only (VICTORY_TITLE_SPLIT=1); its hooks are in Windows-only code.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod title_split;
 #[cfg(windows)]
 mod census;
 #[cfg(windows)]

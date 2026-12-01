@@ -103,7 +103,12 @@ fn build_wave(words: &[u32], wave64: bool) -> Result<HostShader, crate::ShaderEr
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
-    let lowered = lowered(&native)?;
+    host_shader(&native)
+}
+
+/// The host shader of the compute program `native`.
+fn host_shader(native: &NativeProgram) -> Result<HostShader, crate::ShaderError> {
+    let lowered = lowered(native)?;
     Ok(HostShader {
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -137,6 +142,8 @@ fn lowered(native: &NativeProgram) -> Result<lower::Lowered, crate::ShaderError>
     lower::lower(&lower::Parts {
         halves_rendezvous: false,
         halves_first_meet: false,
+        halves_reduce_meet: false,
+        halves_wide_meet: false,
         native,
         p: &p,
         st: &st,
@@ -1029,6 +1036,8 @@ fn pops_wait_loop_exits_immediately_for_inactive_lanes() {
         let l = lower::lower(&lower::Parts {
             halves_rendezvous: false,
             halves_first_meet: false,
+            halves_reduce_meet: false,
+            halves_wide_meet: false,
             native,
             p: &p,
             st: &st,
@@ -1190,4 +1199,317 @@ fn pops_wait_loop_exits_immediately_for_inactive_lanes() {
     // pixels (x >= 2.0) fall through once and exit immediately (1 iteration),
     // never spinning to LOOP_LIMIT (1 << 20).
     assert_eq!(pixels, vec![[0.0; 4], [0.0; 4], [1.0; 4], [1.0; 4]]);
+}
+
+/// A program with an immediate sampler, reached as VIctory's pipelines reach
+/// their resources: root constants (the user data: a table's heap index at
+/// s2), a root CBV (its address at s[0:1]) and views of the heap indexed
+/// directly (SM 6.6). Per lane it reads (u, v) from the root CBV at
+/// lane × 16, samples the 8×4 texture at entry 0 at level 0 with the
+/// culling shaders' sampler (linear filters, transparent black border) and
+/// stores the texel to lane × 16 of the raw UAV at entry 1. Lanes 0-23 sit
+/// halfway between two texels of a row (the mean of the two); lanes 24-31
+/// lie outside (the border).
+///
+/// The sampler is a static one in the root signature. Apple's converter
+/// reaches static samplers through a table it appends to the top-level
+/// argument buffer after the last root parameter (here after the root CBV),
+/// which `victory-d3d12` fills; when nothing pointed to it, every lane read
+/// zeros (GTA's "the converter put a Table at N").
+#[test]
+fn a_static_sampler_filters_beside_root_constants_and_a_root_view() {
+    let words = [
+        0xBE88_0300, // s_mov_b32 s8, s0
+        0xBE89_0301, // s_mov_b32 s9, s1
+        0xBE8A_03C1, // s_mov_b32 s10, -1
+        0xBE8B_03FF,
+        0x2100_0FAC, // s_mov_b32 s11, 0x21000fac
+        0xBE84_0302, // s_mov_b32 s4, s2
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF40C_0302,
+        0xFA00_0000, // s_load_dwordx8 s[12:19], s[4:5], 0x0
+        0xF408_0502,
+        0xFA00_0020, // s_load_dwordx4 s[20:23], s[4:5], 0x20
+        // The culling shaders' sampler (see `program`).
+        0xB018_01B6, // s_movk_i32 s24, 0x1b6
+        0xBE99_03FF,
+        0x00C0_0000, // s_mov_b32 s25, 0xc00000
+        0xBE9A_03FF,
+        0x1850_0000, // s_mov_b32 s26, 0x18500000
+        0xBE9B_0380, // s_mov_b32 s27, 0
+        0x3402_0084, // v_lshlrev_b32 v1, 4, v0
+        0xE038_1000,
+        0x8002_0C01, // buffer_load_dwordx4 v[12:15], v1, s[8:11], 0 offen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF09C_0F08,
+        0x00C3_040D, // image_sample_lz v[4:7], v[13:14], s[12:19], s[24:27] dmask:0xf
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE078_1000,
+        0x8005_0401, // buffer_store_dwordx4 v[4:7], v1, s[20:23], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let in_table = |kind, table_offset_dwords, dwords| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound: 0,
+        stride: 0,
+        dwords,
+        user_data: 2,
+        slot: 2,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 32,
+        layout: vec![
+            RootParam {
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 2,
+                slot: 2,
+            },
+        ],
+        used: vec![
+            UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 2,
+                user_data: 0,
+                slot: 0,
+            },
+            in_table(ResourceType::Srv, 0, 8),
+            in_table(ResourceType::Uav, 8, 4),
+        ],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 3 << 1,
+            threads: [32, 1, 1],
+        }),
+        code: words.iter().flat_map(|w: &u32| w.to_le_bytes()).collect(),
+    };
+    let shader = host_shader(&native).expect("lower");
+    assert_eq!(
+        shader.root_cbvs,
+        [0],
+        "the coordinates come from a root CBV"
+    );
+    assert_eq!(
+        shader.static_samplers.len(),
+        1,
+        "the sampler is a static one"
+    );
+    let texel = |x: u32, y: u32| {
+        [
+            (4 * x + 32 * y) as f32,
+            (100 + 4 * x) as f32,
+            (200 + 32 * y) as f32,
+            1.0,
+        ]
+    };
+    let texels: Vec<[f32; 4]> = (0..4)
+        .flat_map(|y| (0..8).map(move |x| texel(x, y)))
+        .collect();
+    let mut records = Vec::new();
+    let mut want = Vec::new();
+    for lane in 0..32u32 {
+        let (u, v, w) = if lane < 24 {
+            let (x, y) = (lane % 6, lane / 6);
+            let (a, b) = (texel(x, y), texel(x + 1, y));
+            let mean: [f32; 4] = std::array::from_fn(|c| (a[c] + b[c]) / 2.0);
+            ((x + 1) as f32 / 8.0, (y as f32 + 0.5) / 4.0, mean)
+        } else {
+            let u = if lane % 2 == 0 { -0.25 } else { 1.25 };
+            (u, 0.375, [0.0; 4])
+        };
+        records.extend([0, u.to_bits(), v.to_bits(), 0]);
+        want.extend(w.map(f32::to_bits));
+    }
+    let views = [View::Texture(8, 4, &texels), View::RawUav(32 * 4)];
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        // The table at heap index 0.
+        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![
+                        (0, Root::Constants(ud)),
+                        (
+                            1,
+                            Root::View {
+                                srv: false,
+                                data: records.clone(),
+                            },
+                        ),
+                    ],
+                    views: &views,
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        for lane in 0..32 {
+            let got: Vec<f32> = out[0][lane * 4..][..4]
+                .iter()
+                .map(|&b| f32::from_bits(b))
+                .collect();
+            let wanted: Vec<f32> = want[lane * 4..][..4]
+                .iter()
+                .map(|&b| f32::from_bits(b))
+                .collect();
+            assert_eq!(got, wanted, "{label}: lane {lane}");
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "no device");
+}
+
+/// M3 of the Metal host (#221, `docs/backend.md`): a translated compute
+/// program, converted by Apple's Metal Shader Converter (`victorymsc`) with
+/// the root signature the D3D12 host gives it (user data at `b0`, heaps
+/// directly indexed), runs on Metal through `winemetal`. Its views sit in a
+/// descriptor heap in the converter's layout, at the slots its table names
+/// (the user data's table base is 0: entry k is heap slot k). Per lane the
+/// 16-byte record at lane × 16 of the buffer at entry 1 is stored at
+/// lane × 48 of the raw UAV at entry 2. Skipped where winemetal or
+/// victorymsc is not installed (`tools/macos/install-winemetal.sh`,
+/// `tools/macos/build-victorymsc.sh`).
+#[test]
+fn a_translated_program_runs_on_metal_with_its_root_signature() {
+    use victory_metal::{
+        CommandBufferStatus, Compute, DescriptorEntry, Msc, STORAGE_SHARED, USAGE_READ,
+        USAGE_WRITE, Winemetal, bind,
+    };
+    use windows::Win32::Graphics::Direct3D12::*;
+    let (Some(wm), Some(msc)) = (Winemetal::get(), Msc::get()) else {
+        eprintln!("winemetal or victorymsc is not installed: skipped");
+        return;
+    };
+    let words = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0502,
+        0xFA00_0020, // s_load_dwordx4 s[20:23], s[4:5], 0x20
+        0xF408_0A02,
+        0xFA00_0040, // s_load_dwordx4 s[40:43], s[4:5], 0x40
+        0x3420_0084, // v_lshlrev_b32 v16, 4, v0
+        0x1628_00B0, // v_mul_u32_u24 v20, 48, v0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE038_1000,
+        0x8005_0C10, // buffer_load_dwordx4 v[12:15], v16, s[20:23], 0 offen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE078_1000,
+        0x800A_0C14, // buffer_store_dwordx4 v[12:15], v20, s[40:43], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let shader = build(&words).expect("translated");
+    let mut params = [D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: 0,
+                RegisterSpace: super::shader::USER_DATA_SPACE,
+                Num32BitValues: shader.user_data_dwords().max(1),
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }];
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_mut_ptr(),
+                NumStaticSamplers: 0,
+                pStaticSamplers: std::ptr::null_mut(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+            },
+        },
+    };
+    // SAFETY: the description and the parameters it points to outlive the call.
+    let converted = unsafe { msc.convert(&shader.dxil, c"main", (&raw const desc).cast()) }
+        .expect("converted with the root signature");
+    let args = converted.argument_buffer();
+    eprintln!(
+        "metallib {} bytes, argument buffer {args:?}, threads {:?}",
+        converted.metallib.len(),
+        converted.threads()
+    );
+    let device = wm.default_device().expect("a Metal device");
+    // SAFETY: a winemetal call on our device.
+    let queue = unsafe { (wm.MTLDevice_newCommandQueue)(device, 4) };
+    let pso = wm.compute_pipeline(device, &converted.metallib, c"main").expect("pipeline");
+    let shared = |len: u64| wm.new_buffer(device, len, STORAGE_SHARED).expect("buffer");
+    let lanes = 32usize;
+    let (srv, srv_gpu, srv_cpu) = shared(16 * lanes as u64);
+    let (uav, uav_gpu, uav_cpu) = shared(48 * lanes as u64);
+    let records: Vec<[u32; 4]> =
+        (0..lanes as u32).map(|i| [i, i * 3 + 1, i ^ 0x55, 0xdead_0000 | i]).collect();
+    // SAFETY: CPU memory of live shared buffers of these sizes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(records.as_ptr().cast::<u8>(), srv_cpu, 16 * lanes);
+        std::ptr::write_bytes(uav_cpu, 0, 48 * lanes);
+    }
+    let heap_entries = [
+        DescriptorEntry::default(),
+        DescriptorEntry::buffer(srv_gpu, 16 * lanes as u64),
+        DescriptorEntry::buffer(uav_gpu, 48 * lanes as u64),
+    ];
+    let (heap, _, heap_cpu) = shared(size_of_val(&heap_entries) as u64);
+    let args_len = args.iter().map(|(o, s, _)| o + s).max().unwrap_or(16).max(16);
+    let (top, _, top_cpu) = shared(args_len);
+    // SAFETY: as above; the user data is all zeros (the table's base is 0).
+    unsafe {
+        std::ptr::copy_nonoverlapping(heap_entries.as_ptr().cast::<u8>(), heap_cpu, size_of_val(&heap_entries));
+        std::ptr::write_bytes(top_cpu, 0, args_len as usize);
+    }
+    let status = wm.compute(
+        queue,
+        &Compute {
+            pso,
+            threads: converted.threads().unwrap_or([32, 1, 1]),
+            buffers: &[(bind::RESOURCE_HEAP, heap), (bind::ARGUMENT_BUFFER, top)],
+            used: &[(srv, USAGE_READ), (uav, USAGE_READ | USAGE_WRITE)],
+            groups: [1, 1, 1],
+        },
+    );
+    assert_eq!(status, CommandBufferStatus::Completed);
+    // SAFETY: CPU memory of the live UAV buffer; the GPU work has completed.
+    let out = unsafe { std::slice::from_raw_parts(uav_cpu.cast::<u32>(), 12 * lanes) };
+    for (lane, record) in records.iter().enumerate() {
+        assert_eq!(&out[lane * 12..lane * 12 + 4], record, "lane {lane}");
+    }
+    // SAFETY: our objects, released once.
+    unsafe {
+        for h in [pso, srv, uav, heap, top, queue, device] {
+            (wm.NSObject_release)(h);
+        }
+    }
 }

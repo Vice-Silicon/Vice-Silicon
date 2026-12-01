@@ -21,6 +21,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::calls::{LeftOut, Path};
 use super::{Batch, Holding, Host, HostList, Mark, Step as ListStep};
 use crate::object::This;
 
@@ -161,6 +162,12 @@ impl ModeGuard {
     /// Flight-1 with `VICTORY_PREP_AHEAD=ranges`.
     pub(crate) fn with_prep_ranges() -> Self {
         Self::with_mode(true, false, 3)
+    }
+
+    /// [`Self::with_prep_ranges`] with `VICTORY_ASYNC_SUBMIT=1`: the title's
+    /// queues pumped on `victory-submit`.
+    pub(crate) fn with_prep_ranges_async() -> Self {
+        Self::with_mode(true, true, 3)
     }
 
     fn with_mode(flight1: bool, async_submit: bool, ahead: u8) -> Self {
@@ -536,6 +543,11 @@ impl Writes {
     }
 }
 
+/// Whether the current preparation has an in-flight footprint to check.
+pub(crate) fn has_ahead_footprint() -> bool {
+    AHEAD_OF.with(|footprint| footprint.borrow().is_some())
+}
+
 /// Whether refreshing any range in `ranges` of copy `copy` conflicts with the
 /// flight currently in the air (`AHEAD_OF`).
 pub(crate) fn conflicts_refresh(copy: usize, ranges: &[(usize, usize)]) -> bool {
@@ -740,6 +752,7 @@ pub(crate) fn prep_ranges_enabled() -> bool {
 /// The frame report's line for asynchronous submission, per frame over
 /// `frames` frames: nothing unless a flight was launched.
 pub(crate) fn log_frame(frames: f64) {
+    crate::slot_group::log(frames);
     let (flights, us) = take_flight_times();
     let worker = crate::queue::take_worker_us();
     let ahead = AHEAD.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
@@ -747,6 +760,7 @@ pub(crate) fn log_frame(frames: f64) {
     let ahead_wait = AHEAD_WAIT_US
         .each_ref()
         .map(|a| a.swap(0, Ordering::Relaxed));
+    crate::back_split::log(frames);
     if flights == 0 {
         return;
     }
@@ -1170,6 +1184,8 @@ impl Host {
         let mark = self.mark_for_slot(slot);
         // Split marks are shared: kept together behind a flight in the air.
         if mark.is_none() || still_behind {
+            let why = if mark.is_none() { LeftOut::NoMark } else { LeftOut::Behind };
+            super::calls::splits_left_out(why, native_boundaries.len());
             native_boundaries.clear();
         }
         let mut split_pool = (!native_boundaries.is_empty())
@@ -1188,6 +1204,7 @@ impl Host {
                 *pool = None;
             }
             if pool.is_none() {
+                super::calls::splits_left_out(LeftOut::NoMarks, native_boundaries.len());
                 native_boundaries.clear();
             }
         }
@@ -1240,11 +1257,14 @@ impl Host {
                 marked.push(m.list());
                 #[cfg(test)]
                 super::tests::native_call(marked.len());
+                super::calls::call(Path::Flight, marked.len());
                 queue.ExecuteCommandLists(&marked);
                 first = end;
             }
             #[cfg(test)]
             super::tests::native_call(group.len() - first);
+            super::calls::call(Path::Flight, group.len() - first);
+            super::calls::submission(Path::Flight);
             queue.ExecuteCommandLists(&group[first..]);
             match queue.Signal(fence, queue_fence_value).and_then(|()| {
                 fence.SetEventOnCompletion(queue_fence_value, self.event)?;
@@ -1263,6 +1283,7 @@ impl Host {
         add_step(Step::Preparing, launched - landed);
         add_step(Step::Launching, sent - launched);
         FLIGHTS.fetch_add(1, Ordering::Relaxed);
+        crate::watch::causes::flight();
 
         let quiet = prep.uploads.is_none() && segments.iter().all(|s| s.quiet_at_landing());
         let writes = (!quiet && prep_ranges_enabled())
@@ -1554,6 +1575,8 @@ impl Host {
             crate::fence::let_go(fence as This);
         }
         state.landing = false;
+        drop(state);
+        crate::back_split::landing_done(gpu_done);
     }
 }
 
@@ -1624,7 +1647,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::backend::{HostCommands, HostGpu, HostMemory};
+    use crate::backend::{
+        HostCommands, HostCompute, HostExecution, HostGpu, HostGraphicsBindings, HostMemory,
+    };
     use crate::host::host;
     use crate::object::{S_OK, This, slot};
     use crate::queue::Written;
@@ -1994,14 +2019,11 @@ void main(uint3 id : SV_DispatchThreadID) {
             crate::compute::pipeline(SHADER, s!("flight_worker"), 0, &[Param::Table(&[uav(0, 1), srv(0, 1)])])
                 .unwrap();
         let seg = Arc::new(host.new_list().unwrap());
-        // SAFETY: open list, live objects.
-        unsafe {
-            seg.list.SetDescriptorHeaps(&[Some(heap_host.heap.clone())]);
-            seg.list.SetComputeRootSignature(&root);
-            seg.list.SetComputeRootDescriptorTable(0, heap_host.gpu(0));
-            seg.list.SetPipelineState(&pso);
-            seg.list.Dispatch(1, 1, 1);
-        }
+        seg.set_descriptor_heaps(&[&heap_host.heap]);
+        seg.set_compute_root_signature(&root);
+        seg.set_compute_descriptor_table(0, &heap_host.gpu(0));
+        seg.set_pipeline_state(&pso);
+        seg.dispatch(1, 1, 1);
         seg.defer_heap(&heap_host.viewed);
         seg.close();
 
@@ -2641,27 +2663,24 @@ void main() {
         let writer_host = crate::list::host_list(writer).unwrap();
         let reader_host = crate::list::host_list(reader).unwrap();
         let (upload, upload_ptr) = host.upload_buffer(4).expect("write source");
-        // SAFETY: a live upload allocation, and both title lists are open.
-        unsafe {
+        // SAFETY: a live upload allocation, buffer, and shader-visible heap.
+        let (out_va, heap_start) = unsafe {
             upload_ptr.cast::<u32>().write(NEW);
-            writer_host.copy_buffer(
-                &shadow.buffer,
-                shadow.offset(write_address as u64),
-                &upload,
-                0,
-                4,
-            );
-            reader_host.list.SetDescriptorHeaps(&[Some(heap.clone())]);
-            reader_host.list.SetComputeRootSignature(&root);
-            reader_host
-                .list
-                .SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
-            reader_host
-                .list
-                .SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
-            reader_host.list.SetPipelineState(&pso);
-            reader_host.list.Dispatch(1, 1, 1);
-        }
+            (out.GetGPUVirtualAddress(), heap.GetGPUDescriptorHandleForHeapStart())
+        };
+        writer_host.copy_buffer(
+            &shadow.buffer,
+            shadow.offset(write_address as u64),
+            &upload,
+            0,
+            4,
+        );
+        reader_host.set_descriptor_heaps(&[&heap]);
+        reader_host.set_compute_root_signature(&root);
+        reader_host.set_compute_descriptor_table(0, &heap_start);
+        reader_host.set_compute_uav(1, out_va);
+        reader_host.set_pipeline_state(&pso);
+        reader_host.dispatch(1, 1, 1);
         shadow.gpu_writes(writer_host, write_address as u64, 4, false);
         crate::texture::upload(reader_host, texture, &native_texture);
 
@@ -2924,6 +2943,7 @@ void main() {
     static MAPPED: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
 
     mod mapping_tests;
+    mod present_tests;
 
     fn recording_mapper(to: u64, from: u64, len: u64) -> bool {
         let fence = MAPPING_FENCE.load(Ordering::Acquire) as This;
@@ -3116,16 +3136,7 @@ void main() {
             let copy = |dst: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
                         shadow: &crate::shadow::Shadow,
                         addr: u64| {
-                // SAFETY: valid mapped host buffers.
-                unsafe {
-                    seg.list.CopyBufferRegion(
-                        dst,
-                        0,
-                        &shadow.buffer,
-                        shadow.offset(addr),
-                        4,
-                    );
-                }
+                seg.copy_buffer(dst, 0, &shadow.buffer, shadow.offset(addr), 4);
             };
             copy(&out_b, &b_copy, b);
             copy(&out_a, &a_copy, a);

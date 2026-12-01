@@ -78,7 +78,11 @@
 //!   stand-in holds them to a part of its level ([`hold`],
 //!   `VICTORY_AMBIENT_REFLECT`); the fork leaves them alone (`0` here).
 
-use crate::backend::{HostGpu, HostMemory};
+use crate::backend::{
+    DescriptorHeapKind, HostCommands, HostCompute, HostDescriptors, HostExecution, HostGpu,
+    HostGraphicsBindings, HostMemory, HostTextures, SrvDesc, SrvView, TextureState, UavDesc,
+    UavView,
+};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -295,35 +299,26 @@ fn make(host: &Host) -> windows::core::Result<Pass> {
     };
     let (cells, cells_at) = buffer(set::CELL_BYTES, "ambient estimate: cells")?;
     let (points, points_at) = buffer(set::POINT_BYTES, "ambient estimate: points")?;
-    let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     // Under Wine on D3DMetal, lists other threads submit while a view heap
     // is made can lose their views (VIctory-macOS issue #31).
     let _quiet = host.quiet();
-    // SAFETY: plain creations.
-    unsafe {
-        let views = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-            Type: kind,
-            NumDescriptors: SLOTS * VIEWS,
-            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-            NodeMask: 0,
-        })?;
-        Ok(Pass {
-            keep,
-            mean,
-            place,
-            gather,
-            raise,
-            air,
-            hold,
-            cells,
-            cells_at,
-            points,
-            points_at,
-            views,
-            step: host.device.GetDescriptorHandleIncrementSize(kind),
-            next: AtomicU32::new(0),
-        })
-    }
+    let views = host.create_descriptor_heap(DescriptorHeapKind::Resource, SLOTS * VIEWS, true)?;
+    Ok(Pass {
+        keep,
+        mean,
+        place,
+        gather,
+        raise,
+        air,
+        hold,
+        cells,
+        cells_at,
+        points,
+        points_at,
+        views,
+        step: host.descriptor_increment(DescriptorHeapKind::Resource),
+        next: AtomicU32::new(0),
+    })
 }
 
 /// The passes, made on first use; `None` if the host does not take them
@@ -336,20 +331,6 @@ fn pass(host: &Host) -> Option<&'static Pass> {
             .ok()
     })
     .as_ref()
-}
-
-fn uav_barrier(list: &ID3D12GraphicsCommandList) {
-    let barrier = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                pResource: std::mem::ManuallyDrop::new(None),
-            }),
-        },
-    };
-    // SAFETY: an open list; the barrier names no resource.
-    unsafe { list.ResourceBarrier(&[barrier]) };
 }
 
 /// Whether views of `wanted` can be made of the host texture `copy`, whose
@@ -373,70 +354,75 @@ impl Pass {
     /// and sets the passes' view heap in `list`: the table. A null view
     /// where the pass has no image. `sky`: the first slice of the sky dome
     /// (the keeping's, for the floor).
-    ///
-    /// # Safety
-    /// An open list; live textures the list keeps.
-    unsafe fn table(
+    fn table(
         &self,
         host: &Host,
-        list: &ID3D12GraphicsCommandList,
+        list: &HostList,
         written: Option<Image>,
         read: Option<Image>,
         sky: Option<Image>,
     ) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         let slot = self.next.fetch_add(1, Ordering::Relaxed) % SLOTS * VIEWS;
-        // SAFETY: the caller's; the slots are inside the heap.
-        unsafe {
-            let cpu = self.views.GetCPUDescriptorHandleForHeapStart();
-            let gpu = self.views.GetGPUDescriptorHandleForHeapStart();
-            let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + (slot * self.step) as usize };
-            let mut view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: written.map_or(DXGI_FORMAT_R32_UINT, |w| w.format),
-                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-                ..Default::default()
-            };
-            if let Some(slices) = written.map(|w| w.slices).filter(|&slices| slices > 0) {
-                view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
-                view.Anonymous.Texture3D = D3D12_TEX3D_UAV { MipSlice: 0, FirstWSlice: 0, WSize: slices };
-            }
-            host.device.CreateUnorderedAccessView(
-                written.map(|w| w.image),
-                None::<&ID3D12Resource>,
-                Some(&view),
-                at,
-            );
-            let seen = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: read.map_or(DXGI_FORMAT_R32_FLOAT, |r| r.format),
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+        // SAFETY: live view heap created with `SLOTS * VIEWS` descriptors.
+        let (cpu, gpu) = unsafe {
+            (
+                self.views.GetCPUDescriptorHandleForHeapStart(),
+                self.views.GetGPUDescriptorHandleForHeapStart(),
+            )
+        };
+        let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + (slot * self.step) as usize };
+        let uav_view = match written.map(|w| w.slices).filter(|&slices| slices > 0) {
+            Some(slices) => UavView::Texture3D { mip_slice: 0, first_w_slice: 0, w_size: slices },
+            None => UavView::Texture2D { mip_slice: 0, plane_slice: 0 },
+        };
+        host.create_uav(
+            written.map(|w| w.image),
+            Some(&UavDesc {
+                format: written.map_or(DXGI_FORMAT_R32_UINT, |w| w.format).0 as u32,
+                view: uav_view,
+            }),
+            at,
+        );
+        let beside = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at.ptr + self.step as usize };
+        host.create_srv(
+            read.map(|r| r.image),
+            Some(&SrvDesc {
+                format: read.map_or(DXGI_FORMAT_R32_FLOAT, |r| r.format).0 as u32,
+                shader_4_component_mapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                view: SrvView::Texture2D {
+                    most_detailed_mip: 0,
+                    mip_levels: 1,
+                    plane_slice: 0,
+                    resource_min_lod_clamp: 0.0,
                 },
-            };
-            let beside = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at.ptr + self.step as usize };
-            host.device.CreateShaderResourceView(read.map(|r| r.image), Some(&seen), beside);
-            let around = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: sky.map_or(DXGI_FORMAT_R16G16B16A16_FLOAT, |s| s.format),
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: 1, ..Default::default() },
+            }),
+            beside,
+        );
+        let third = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at.ptr + 2 * self.step as usize };
+        host.create_srv(
+            sky.map(|s| s.image),
+            Some(&SrvDesc {
+                format: sky.map_or(DXGI_FORMAT_R16G16B16A16_FLOAT, |s| s.format).0 as u32,
+                shader_4_component_mapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                view: SrvView::Texture2DArray {
+                    most_detailed_mip: 0,
+                    mip_levels: 1,
+                    first_array_slice: 0,
+                    array_size: 1,
+                    plane_slice: 0,
+                    resource_min_lod_clamp: 0.0,
                 },
-            };
-            let third = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at.ptr + 2 * self.step as usize };
-            host.device.CreateShaderResourceView(sky.map(|s| s.image), Some(&around), third);
-            list.SetDescriptorHeaps(&[Some(self.views.clone())]);
-            D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + u64::from(slot * self.step) }
-        }
+            }),
+            third,
+        );
+        list.set_descriptor_heaps(&[&self.views]);
+        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + u64::from(slot * self.step) }
     }
 
     /// Records one pass: its root signature and pipeline, the constants,
     /// the table, the buffers, the dispatch and a barrier for what it
     /// wrote.
-    ///
-    /// # Safety
-    /// An open list with the passes' view heap set (`Pass::table`).
-    unsafe fn run(
+    fn run(
         &self,
         host_list: &HostList,
         name: &str,
@@ -451,19 +437,17 @@ impl Pass {
         host_list.bind_pipeline(&format!("[ambient estimate: {name}]"), &stage.pso, &stage.root);
         #[cfg(feature = "diagnostics")]
         host_list.note_op(|| format!("estimate [ambient estimate: {name}] {}x{}x{}", groups[0], groups[1], groups[2]));
-        let list = &host_list.list;
-        // SAFETY: the caller's; buffers that live as the passes do.
-        unsafe {
-            list.SetComputeRootSignature(&stage.root);
-            list.SetPipelineState(&stage.pso);
-            list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-            list.SetComputeRootDescriptorTable(1, table);
-            for (parameter, buffer) in [&self.cells, &self.cells, &self.points, &self.points].into_iter().enumerate() {
-                list.SetComputeRootUnorderedAccessView(2 + parameter as u32, buffer.GetGPUVirtualAddress());
-            }
-            list.Dispatch(groups[0], groups[1], groups[2]);
+        host_list.set_compute_root_signature(&stage.root);
+        host_list.set_pipeline_state(&stage.pso);
+        host_list.set_compute_constants(0, constants, 0);
+        host_list.set_compute_descriptor_table(1, &table);
+        for (parameter, buffer) in [&self.cells, &self.cells, &self.points, &self.points].into_iter().enumerate() {
+            // SAFETY: live buffers owned by `Pass`.
+            let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+            host_list.set_compute_uav(2 + parameter as u32, gpu_va);
         }
-        uav_barrier(list);
+        host_list.dispatch(groups[0], groups[1], groups[2]);
+        host_list.uav_barrier();
     }
 
     /// The keeping: the cells' light from `radiance` (a shader resource of
@@ -481,16 +465,11 @@ impl Pass {
     ) {
         list.keep(&self.cells);
         list.keep(&self.views);
-        let l = &list.list;
         let constants = set::constants(&set::Pass { size, ..*given });
-        uav_barrier(l);
-        // SAFETY: an open list; a live texture the caller's list keeps, in
-        // a shader-resource state.
-        unsafe {
-            let table = self.table(host, l, None, Some(radiance), sky);
-            self.run(list, "keep", &self.keep, &constants, table, [set::CX / 8, set::CY / 4, 1]);
-            self.run(list, "mean", &self.mean, &constants, table, [1, 1, 1]);
-        }
+        list.uav_barrier();
+        let table = self.table(host, list, None, Some(radiance), sky);
+        self.run(list, "keep", &self.keep, &constants, table, [set::CX / 8, set::CY / 4, 1]);
+        self.run(list, "mean", &self.mean, &constants, table, [1, 1, 1]);
     }
 
     /// The raising: the cells placed by `depth`, the points' light, and the
@@ -509,20 +488,15 @@ impl Pass {
         list.keep(&self.cells);
         list.keep(&self.points);
         list.keep(&self.views);
-        let l = &list.list;
         let constants = set::constants(&set::Pass { size, flat: depth.is_none(), ..*given });
-        uav_barrier(l);
-        // SAFETY: an open list; live textures the caller's list keeps, in
-        // the states named.
-        unsafe {
-            let table = self.table(host, l, Some(light), depth, None);
-            // (The probe may leave the gather out: the points stay.)
-            if depth.is_some() && left_out() & set::NO_GATHER == 0 {
-                self.run(list, "place", &self.place, &constants, table, [set::CX / 8, set::CY / 4, 1]);
-                self.run(list, "gather", &self.gather, &constants, table, [set::PX / 8, set::PY / 2, 1]);
-            }
-            self.run(list, "raise", &self.raise, &constants, table, [size[0].div_ceil(8), size[1].div_ceil(8), 1]);
+        list.uav_barrier();
+        let table = self.table(host, list, Some(light), depth, None);
+        // (The probe may leave the gather out: the points stay.)
+        if depth.is_some() && left_out() & set::NO_GATHER == 0 {
+            self.run(list, "place", &self.place, &constants, table, [set::CX / 8, set::CY / 4, 1]);
+            self.run(list, "gather", &self.gather, &constants, table, [set::PX / 8, set::PY / 2, 1]);
         }
+        self.run(list, "raise", &self.raise, &constants, table, [size[0].div_ceil(8), size[1].div_ceil(8), 1]);
     }
 }
 
@@ -534,16 +508,11 @@ impl Pass {
         list.keep(&self.cells);
         list.keep(&self.points);
         list.keep(&self.views);
-        let l = &list.list;
         let constants = set::constants(&set::Pass { size, slices: scattered.slices, ..*given });
-        uav_barrier(l);
-        // SAFETY: an open list; a live texture the caller's list keeps, in
-        // the unordered-access state.
-        unsafe {
-            let table = self.table(host, l, Some(scattered), None, None);
-            let groups = [size[0].div_ceil(8), size[1].div_ceil(8), scattered.slices.div_ceil(2)];
-            self.run(list, "air", &self.air, &constants, table, groups);
-        }
+        list.uav_barrier();
+        let table = self.table(host, list, Some(scattered), None, None);
+        let groups = [size[0].div_ceil(8), size[1].div_ceil(8), scattered.slices.div_ceil(2)];
+        self.run(list, "air", &self.air, &constants, table, groups);
     }
 
     /// The hold: the reflections in `image` (of `size` texels, in the
@@ -553,15 +522,10 @@ impl Pass {
         list.keep(&self.cells);
         list.keep(&self.points);
         list.keep(&self.views);
-        let l = &list.list;
         let constants = set::constants(&set::Pass { size, ..*given });
-        uav_barrier(l);
-        // SAFETY: an open list; a live texture the caller's list keeps, in
-        // the unordered-access state.
-        unsafe {
-            let table = self.table(host, l, Some(image), None, None);
-            self.run(list, "hold", &self.hold, &constants, table, [size[0].div_ceil(8), size[1].div_ceil(8), 1]);
-        }
+        list.uav_barrier();
+        let table = self.table(host, list, Some(image), None, None);
+        self.run(list, "hold", &self.hold, &constants, table, [size[0].div_ceil(8), size[1].div_ceil(8), 1]);
     }
 }
 
@@ -675,9 +639,11 @@ pub(crate) fn keep(list: &HostList, radiance: This) -> bool {
     list.keep(&copy.texture);
     // The program before wrote it through an unordered view: read as a
     // shader resource here, and moved back by the title's next use.
-    if let Some(barrier) = list.move_texture(&copy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32) {
-        // SAFETY: an open list and a live texture the list keeps.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+    if let Some((before, after)) = list.move_texture_states(
+        &copy,
+        TextureState(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32),
+    ) {
+        list.texture_barrier(&copy.texture, before, after);
     }
     let radiance = Image { image: &copy.texture, format, slices: 0 };
     // The floor: a share of the constant stand-in's light as it is now,
@@ -699,9 +665,8 @@ pub(crate) fn keep(list: &HostList, radiance: This) -> bool {
         sky_size = [d.Width as u32, d.Height];
         list.keep(&dome.texture);
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0;
-        if let Some(barrier) = list.move_texture(dome, read as u32) {
-            // SAFETY: an open list and a live texture the list keeps.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
+        if let Some((before, after)) = list.move_texture_states(dome, TextureState(read as u32)) {
+            list.texture_barrier(&dome.texture, before, after);
         }
         static FOLLOWS: std::sync::Once = std::sync::Once::new();
         FOLLOWS.call_once(|| {
@@ -731,9 +696,11 @@ pub(crate) fn keep(list: &HostList, radiance: This) -> bool {
     // And back to the state its program left it in: whatever comes after
     // us, in this list or the next, finds the image as it does without the
     // estimate.
-    if let Some(barrier) = list.move_texture(&copy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32) {
-        // SAFETY: an open list and a live texture the list keeps.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+    if let Some((before, after)) = list.move_texture_states(
+        &copy,
+        TextureState(D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32),
+    ) {
+        list.texture_barrier(&copy.texture, before, after);
     }
     KEPT.store(true, Ordering::Relaxed);
     RECORDED[0].fetch_add(1, Ordering::Relaxed);
@@ -907,7 +874,7 @@ pub(crate) fn hold(list: &HostList, image: This) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::transition;
+    use crate::backend::{HostTextures, TextureCopyLocation, TextureFootprint, TextureState};
     use set::reference::{self, Scene, V3, V4};
 
     /// The passes compile with the system's compiler and the host takes
@@ -935,60 +902,74 @@ mod tests {
         small_float(c[0], 6) | small_float(c[1], 6) << 11 | small_float(c[2], 5) << 22
     }
 
-    /// A texture of `format` holding `words` (one 32-bit word a texel),
-    /// left in `state`; its upload buffer goes to `keep`.
-    fn texture(
+    fn upload_2d<L: HostTextures<Resource = ID3D12Resource>>(
         host: &Host,
-        list: &ID3D12GraphicsCommandList,
-        format: DXGI_FORMAT,
-        size: [u32; 2],
-        words: &[u32],
-        state: D3D12_RESOURCE_STATES,
+        list: &L,
+        (format, size, pitch): (DXGI_FORMAT, [u32; 2], u32),
+        fill: impl FnOnce(*mut u8),
+        state: TextureState,
         keep: &mut Vec<ID3D12Resource>,
     ) -> ID3D12Resource {
         let texture = crate::composite::result_texture(&host.device, size[0].into(), size[1], format).unwrap();
-        let pitch = (size[0] * 4).next_multiple_of(256);
         let (upload, data) = host.upload_buffer(u64::from(pitch) * u64::from(size[1])).unwrap();
-        // SAFETY: a mapped upload buffer written in bounds; an open list
-        // and copy locations naming live resources.
-        unsafe {
-            for y in 0..size[1] {
-                let row = &words[(y * size[0]) as usize..((y + 1) * size[0]) as usize];
-                std::ptr::copy_nonoverlapping(row.as_ptr().cast::<u8>(), data.add((y * pitch) as usize), row.len() * 4);
-            }
-            list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            list.CopyTextureRegion(&whole(&texture), 0, 0, 0, &rows(&upload, format, size, pitch), None);
-            list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, state)]);
-        }
+        fill(data);
+        list.texture_barrier(&texture, TextureState::UNORDERED_ACCESS, TextureState::COPY_DEST);
+        list.copy_texture_region(&whole(&texture), 0, 0, 0, &rows(&upload, format, size, 1, pitch), None);
+        list.texture_barrier(&texture, TextureState::COPY_DEST, state);
         keep.push(upload);
         texture
     }
 
-    fn whole(texture: &ID3D12Resource) -> D3D12_TEXTURE_COPY_LOCATION {
-        D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(texture) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-        }
+    /// A texture of `format` holding `words` (one 32-bit word a texel),
+    /// left in `state`; its upload buffer goes to `keep`.
+    fn texture<L: HostTextures<Resource = ID3D12Resource>>(
+        host: &Host,
+        list: &L,
+        format: DXGI_FORMAT,
+        size: [u32; 2],
+        words: &[u32],
+        state: TextureState,
+        keep: &mut Vec<ID3D12Resource>,
+    ) -> ID3D12Resource {
+        let pitch = (size[0] * 4).next_multiple_of(256);
+        upload_2d(
+            host,
+            list,
+            (format, size, pitch),
+            |data| {
+                // SAFETY: `data` points to `pitch * size[1]` mapped upload bytes.
+                unsafe {
+                    for y in 0..size[1] {
+                        let row = &words[(y * size[0]) as usize..((y + 1) * size[0]) as usize];
+                        std::ptr::copy_nonoverlapping(row.as_ptr().cast::<u8>(), data.add((y * pitch) as usize), row.len() * 4);
+                    }
+                }
+            },
+            state,
+            keep,
+        )
     }
 
-    fn rows(buffer: &ID3D12Resource, format: DXGI_FORMAT, size: [u32; 2], pitch: u32) -> D3D12_TEXTURE_COPY_LOCATION {
-        D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(buffer) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: 0,
-                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                        Format: format,
-                        Width: size[0],
-                        Height: size[1],
-                        Depth: 1,
-                        RowPitch: pitch,
-                    },
-                },
+    fn whole(resource: &ID3D12Resource) -> TextureCopyLocation<'_, ID3D12Resource> {
+        TextureCopyLocation::Subresource { resource, index: 0 }
+    }
+
+    fn rows(
+        resource: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        size: [u32; 2],
+        depth: u32,
+        row_pitch: u32,
+    ) -> TextureCopyLocation<'_, ID3D12Resource> {
+        TextureCopyLocation::PlacedFootprint {
+            resource,
+            footprint: TextureFootprint {
+                offset: 0,
+                format: format.0 as u32,
+                width: size[0],
+                height: size[1],
+                depth,
+                row_pitch,
             },
         }
     }
@@ -1033,19 +1014,18 @@ mod tests {
     #[allow(clippy::type_complexity)]
     fn run(host: &Host, pass: &Pass, given: &set::Pass, was: V3, depth: bool) -> (Vec<V4>, V4, Vec<V4>, Vec<V4>, Vec<u32>, V4) {
         let run = host.new_list().unwrap();
-        let l = &run.list;
         let mut keep = Vec::new();
         // The sky dome, where the floor follows it.
         let given = &set::Pass { sky_size: SKY, ..*given };
-        let dome = (given.sky[0] > 0.0).then(|| sky_texture(host, l, &mut keep));
+        let dome = (given.sky[0] > 0.0).then(|| sky_texture(host, &run, &mut keep));
         let dome = dome.as_ref().map(|dome| Image { image: dome, format: DXGI_FORMAT_R16G16B16A16_FLOAT, slices: 0 });
-        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let read = TextureState::NON_PIXEL_SHADER_RESOURCE;
         let texels = |size: [u32; 2], at: &dyn Fn(u32, u32) -> u32| -> Vec<u32> {
             (0..size[0] * size[1]).map(|i| at(i % size[0], i / size[0])).collect()
         };
         let radiance = texture(
             host,
-            l,
+            &run,
             DXGI_FORMAT_R11G11B10_FLOAT,
             RADIANCE,
             &texels(RADIANCE, &|x, y| r11g11b10(radiance_at(x, y))),
@@ -1054,7 +1034,7 @@ mod tests {
         );
         let scene_depth = texture(
             host,
-            l,
+            &run,
             DXGI_FORMAT_R32_FLOAT,
             LIGHT,
             &texels(LIGHT, &|x, y| depth_at(x, y).to_bits()),
@@ -1063,11 +1043,11 @@ mod tests {
         );
         let light = texture(
             host,
-            l,
+            &run,
             DXGI_FORMAT_R32_UINT,
             LIGHT,
             &texels(LIGHT, &|_, _| reference::pack(was)),
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            TextureState::UNORDERED_ACCESS,
             &mut keep,
         );
         pass.keep(host, &run, Image { image: &radiance, format: DXGI_FORMAT_R11G11B10_FLOAT, slices: 0 }, RADIANCE, dome, given);
@@ -1081,11 +1061,8 @@ mod tests {
         );
         let pitch = (LIGHT[0] * 4).next_multiple_of(256);
         let (back, data) = host.readback_buffer(u64::from(pitch) * u64::from(LIGHT[1])).unwrap();
-        // SAFETY: an open list and live resources.
-        unsafe {
-            l.ResourceBarrier(&[transition(&light, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            l.CopyTextureRegion(&rows(&back, DXGI_FORMAT_R32_UINT, LIGHT, pitch), 0, 0, 0, &whole(&light), None);
-        }
+        run.texture_barrier(&light, TextureState::UNORDERED_ACCESS, TextureState::COPY_SOURCE);
+        run.copy_texture_region(&rows(&back, DXGI_FORMAT_R32_UINT, LIGHT, 1, pitch), 0, 0, 0, &whole(&light), None);
         run.close();
         host.execute(&[&run]);
         // SAFETY: the copy has run; inside the mapped buffer.
@@ -1136,26 +1113,31 @@ mod tests {
 
     /// The sky dome as an R16G16B16A16_FLOAT texture, left readable by
     /// shaders; its upload buffer goes to `keep`.
-    fn sky_texture(host: &Host, list: &ID3D12GraphicsCommandList, keep: &mut Vec<ID3D12Resource>) -> ID3D12Resource {
+    fn sky_texture<L: HostTextures<Resource = ID3D12Resource>>(
+        host: &Host,
+        list: &L,
+        keep: &mut Vec<ID3D12Resource>,
+    ) -> ID3D12Resource {
         let format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        let texture = crate::composite::result_texture(&host.device, SKY[0].into(), SKY[1], format).unwrap();
         let pitch = (SKY[0] * 8).next_multiple_of(256);
-        let (upload, data) = host.upload_buffer(u64::from(pitch) * u64::from(SKY[1])).unwrap();
-        // SAFETY: a mapped upload buffer written in bounds; an open list
-        // and copy locations naming live resources.
-        unsafe {
-            for y in 0..SKY[1] {
-                for x in 0..SKY[0] {
-                    let [r, g, b] = sky_at(x, y).map(half);
-                    data.add((y * pitch + x * 8) as usize).cast::<[u16; 4]>().write_unaligned([r, g, b, half(1.0)]);
+        upload_2d(
+            host,
+            list,
+            (format, SKY, pitch),
+            |data| {
+                // SAFETY: `data` points to `pitch * SKY[1]` mapped upload bytes.
+                unsafe {
+                    for y in 0..SKY[1] {
+                        for x in 0..SKY[0] {
+                            let [r, g, b] = sky_at(x, y).map(half);
+                            data.add((y * pitch + x * 8) as usize).cast::<[u16; 4]>().write_unaligned([r, g, b, half(1.0)]);
+                        }
+                    }
                 }
-            }
-            list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            list.CopyTextureRegion(&whole(&texture), 0, 0, 0, &rows(&upload, format, SKY, pitch), None);
-            list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
-        }
-        keep.push(upload);
-        texture
+            },
+            TextureState::NON_PIXEL_SHADER_RESOURCE,
+            keep,
+        )
     }
 
     /// The dome's mean as the `MEAN` pass takes it: 8x8 texels, each held
@@ -1303,16 +1285,17 @@ mod tests {
         let (upload, data) = host.upload_buffer(bytes).unwrap();
         let (back, read) = host.readback_buffer(bytes).unwrap();
         let at = |x: u32, y: u32, z: u32| ((z * size[1] + y) * pitch + x * 4) as usize;
-        let slices = |buffer: &ID3D12Resource| {
-            let mut rows = rows(buffer, DXGI_FORMAT_R11G11B10_FLOAT, [size[0], size[1]], pitch);
-            rows.Anonymous.PlacedFootprint.Footprint.Depth = size[2];
-            rows
+        let footprint = TextureFootprint {
+            offset: 0,
+            format: DXGI_FORMAT_R11G11B10_FLOAT.0 as u32,
+            width: size[0],
+            height: size[1],
+            depth: size[2],
+            row_pitch: pitch,
         };
         let list = host.new_list().unwrap();
-        let l = &list.list;
         let given = set::Pass { air: 3.0, ..BASE };
-        // SAFETY: mapped buffers written and read in bounds; an open list
-        // and copy locations naming live resources.
+        // SAFETY: mapped buffers written in bounds.
         unsafe {
             for z in 0..size[2] {
                 for y in 0..size[1] {
@@ -1321,13 +1304,27 @@ mod tests {
                     }
                 }
             }
-            l.CopyTextureRegion(&whole(&volume), 0, 0, 0, &slices(&upload), None);
-            l.ResourceBarrier(&[transition(&volume, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
-            let scattered = Image { image: &volume, format: DXGI_FORMAT_R11G11B10_FLOAT, slices: size[2] };
-            pass.air(host, &list, scattered, [size[0], size[1]], &given);
-            l.ResourceBarrier(&[transition(&volume, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            l.CopyTextureRegion(&slices(&back), 0, 0, 0, &whole(&volume), None);
         }
+        list.copy_texture_region(
+            &whole(&volume),
+            0,
+            0,
+            0,
+            &TextureCopyLocation::PlacedFootprint { resource: &upload, footprint },
+            None,
+        );
+        list.texture_barrier(&volume, TextureState::COPY_DEST, TextureState::UNORDERED_ACCESS);
+        let scattered = Image { image: &volume, format: DXGI_FORMAT_R11G11B10_FLOAT, slices: size[2] };
+        pass.air(host, &list, scattered, [size[0], size[1]], &given);
+        list.texture_barrier(&volume, TextureState::UNORDERED_ACCESS, TextureState::COPY_SOURCE);
+        list.copy_texture_region(
+            &TextureCopyLocation::PlacedFootprint { resource: &back, footprint },
+            0,
+            0,
+            0,
+            &whole(&volume),
+            None,
+        );
         list.close();
         host.execute(&[&list]);
         let part = |word: u32, shift: u32, bits: u32| {
@@ -1377,18 +1374,14 @@ mod tests {
             }
         };
         let list = host.new_list().unwrap();
-        let l = &list.list;
         let mut keep = Vec::new();
         let words: Vec<u32> = (0..size[0] * size[1]).map(|i| reference::pack(there_at(i % size[0], i / size[0]))).collect();
-        let image = texture(host, l, DXGI_FORMAT_R32_UINT, size, &words, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &mut keep);
+        let image = texture(host, &list, DXGI_FORMAT_R32_UINT, size, &words, TextureState::UNORDERED_ACCESS, &mut keep);
         pass.hold(host, &list, Image { image: &image, format: DXGI_FORMAT_R32_UINT, slices: 0 }, size, &BASE);
         let pitch = (size[0] * 4).next_multiple_of(256);
         let (back, data) = host.readback_buffer(u64::from(pitch) * u64::from(size[1])).unwrap();
-        // SAFETY: an open list and live resources.
-        unsafe {
-            l.ResourceBarrier(&[transition(&image, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            l.CopyTextureRegion(&rows(&back, DXGI_FORMAT_R32_UINT, size, pitch), 0, 0, 0, &whole(&image), None);
-        }
+        list.texture_barrier(&image, TextureState::UNORDERED_ACCESS, TextureState::COPY_SOURCE);
+        list.copy_texture_region(&rows(&back, DXGI_FORMAT_R32_UINT, size, 1, pitch), 0, 0, 0, &whole(&image), None);
         list.close();
         host.execute(&[&list]);
         let (mut held, mut kept) = (0, 0);
@@ -1424,7 +1417,7 @@ mod tests {
         const SIZE: [u32; 2] = [2560, 1440];
         const HALF: [u32; 2] = [1280, 720];
         const EACH: u32 = 8;
-        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let read = TextureState::NON_PIXEL_SHADER_RESOURCE;
         let depth_at = |_: u32, y: u32| {
             let down = ((y as f32 + 0.5) / SIZE[1] as f32 * 2.0 - 1.0) * 0.45;
             (0.1 / if down > 0.0 { (0.6 / down).min(3.0) } else { 3.0 }).to_bits()
@@ -1434,10 +1427,10 @@ mod tests {
         };
         let mut keep = Vec::new();
         let setup = host.new_list().unwrap();
-        let depth = texture(host, &setup.list, DXGI_FORMAT_R32_FLOAT, SIZE, &texels(SIZE, &depth_at), read, &mut keep);
-        let light = texture(host, &setup.list, DXGI_FORMAT_R32_UINT, SIZE, &texels(SIZE, &|_, _| 0), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &mut keep);
-        let dark = texture(host, &setup.list, DXGI_FORMAT_R11G11B10_FLOAT, HALF, &texels(HALF, &|_, _| r11g11b10([0.001953125; 3])), read, &mut keep);
-        let bright = texture(host, &setup.list, DXGI_FORMAT_R11G11B10_FLOAT, HALF, &texels(HALF, &|x, y| r11g11b10(radiance_at(x % 128, y % 72))), read, &mut keep);
+        let depth = texture(host, &setup, DXGI_FORMAT_R32_FLOAT, SIZE, &texels(SIZE, &depth_at), read, &mut keep);
+        let light = texture(host, &setup, DXGI_FORMAT_R32_UINT, SIZE, &texels(SIZE, &|_, _| 0), TextureState::UNORDERED_ACCESS, &mut keep);
+        let dark = texture(host, &setup, DXGI_FORMAT_R11G11B10_FLOAT, HALF, &texels(HALF, &|_, _| r11g11b10([0.001953125; 3])), read, &mut keep);
+        let bright = texture(host, &setup, DXGI_FORMAT_R11G11B10_FLOAT, HALF, &texels(HALF, &|x, y| r11g11b10(radiance_at(x % 128, y % 72))), read, &mut keep);
         setup.close();
         host.execute(&[&setup]);
         let light = Image { image: &light, format: DXGI_FORMAT_R32_UINT, slices: 0 };
@@ -1463,22 +1456,17 @@ mod tests {
         for (name, radiance) in [("dark", &dark), ("bright", &bright)] {
             let radiance = Image { image: radiance, format: DXGI_FORMAT_R11G11B10_FLOAT, slices: 0 };
             let keeping = time(&|list| pass.keep(host, list, radiance, HALF, None, &BASE));
-            // SAFETY (the three below): an open list; live textures in the
-            // states the passes need.
-            // SAFETY: as above.
-            let placing = time(&|list| unsafe {
-                let table = pass.table(host, &list.list, None, Some(depth), None);
+            let placing = time(&|list| {
+                let table = pass.table(host, list, None, Some(depth), None);
                 pass.run(list, "place", &pass.place, &constants(&BASE), table, [set::CX / 8, set::CY / 4, 1]);
             });
-            // SAFETY: as above.
-            let gathering = time(&|list| unsafe {
-                let table = pass.table(host, &list.list, None, Some(depth), None);
+            let gathering = time(&|list| {
+                let table = pass.table(host, list, None, Some(depth), None);
                 pass.run(list, "gather", &pass.gather, &constants(&BASE), table, [set::PX / 8, set::PY / 2, 1]);
             });
             let raise = |given: set::Pass| {
-                // SAFETY: as above.
-                time(&|list| unsafe {
-                    let table = pass.table(host, &list.list, Some(light), Some(depth), None);
+                time(&|list| {
+                    let table = pass.table(host, list, Some(light), Some(depth), None);
                     pass.run(list, "raise", &pass.raise, &constants(&given), table, [SIZE[0] / 8, SIZE[1] / 8, 1]);
                 })
             };

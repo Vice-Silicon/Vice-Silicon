@@ -371,10 +371,11 @@ fn thread_cpu_since(then: (u64, u64)) -> (u64, u64) {
 }
 
 /// The translation, and whether it came from the cache. A program refused
-/// for a first-lane read in divergent code is translated again with the
-/// halves meeting ([`crate::shader_cache::host_shader_meeting_first_lanes`]):
-/// a refusal there is no host pipeline, and its draws and indirect
-/// executions are dropped whole.
+/// for a first-lane read, a whole-wave reduction or a lane mask in divergent
+/// code is translated again with the halves meeting
+/// ([`crate::shader_cache::host_shader_meeting_first_lanes`]): a refusal
+/// there is no host pipeline, and its draws and indirect executions are
+/// dropped whole.
 #[cfg(windows)]
 fn translate(container: &[u8]) -> (Result<Translated, String>, bool) {
     let (host, cached) = crate::shader_cache::host_shader_meeting_first_lanes(container);
@@ -1314,12 +1315,28 @@ fn hand_out(
     #[cfg(not(windows))]
     let _ = code;
     #[cfg(windows)]
-    let host = Arc::new(make::Pending::new(
+    let ambient = crate::ambient::role(shaders.iter().map(|s| s.hash.as_str()));
+    // Never a program the stand-in works after (it would not run).
+    #[cfg(windows)]
+    let ray_pass = if ambient == 0 {
+        crate::ray_skip::kind(shaders.iter().map(|s| s.hash.as_str()))
+    } else {
+        0
+    };
+    #[cfg(windows)]
+    let pending = make::Pending::new(
         shaders.clone(),
         graphics,
         #[cfg(feature = "diagnostics")]
         skip_hashes(),
-    ));
+    );
+    #[cfg(windows)]
+    let pending = match make::compile_omission(builder, ambient, ray_pass, builder::asked()) {
+        Some(omission) => pending.with_compile_omission(omission),
+        None => pending,
+    };
+    #[cfg(windows)]
+    let host = Arc::new(pending);
     // Write the pipeline down for `victory warm` (VICTORY_PIPELINE_BOOK=1).
     // Before `make::early`, so that a shader's container is still here: this
     // tree releases containers after translation.
@@ -1333,15 +1350,6 @@ fn hand_out(
     if builder {
         builder::note(&host);
     }
-    #[cfg(windows)]
-    let ambient = crate::ambient::role(shaders.iter().map(|s| s.hash.as_str()));
-    // Never a program the stand-in works after (it would not run).
-    #[cfg(windows)]
-    let ray_pass = if ambient == 0 {
-        crate::ray_skip::kind(shaders.iter().map(|s| s.hash.as_str()))
-    } else {
-        0
-    };
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],

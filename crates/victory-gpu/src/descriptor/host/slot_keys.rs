@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+use crate::read_mostly::{ReadGuard, ReadMostly, WriteGuard};
 
 const STRIPES: usize = 64;
 
@@ -17,7 +19,10 @@ enum PublicationLocks {
 }
 
 struct Stripes {
-    bulk: RwLock<()>,
+    /// Read by every recorder for every slot it publishes, from every title
+    /// thread: a reader count of its own per thread (`crate::read_mostly`),
+    /// not one word they all write.
+    bulk: ReadMostly<()>,
     slots: [Mutex<()>; STRIPES],
 }
 
@@ -26,11 +31,11 @@ pub(super) enum SlotGuard<'a> {
         _lock: MutexGuard<'a, ()>,
     },
     Bulk {
-        _bulk: RwLockWriteGuard<'a, ()>,
+        _bulk: WriteGuard<'a, ()>,
     },
     Striped {
         _stripe: MutexGuard<'a, ()>,
-        _bulk: RwLockReadGuard<'a, ()>,
+        _bulk: ReadGuard<'a, ()>,
     },
 }
 
@@ -49,7 +54,7 @@ impl SlotKeys {
         });
         let locks = if enabled {
             PublicationLocks::Striped(Box::new(Stripes {
-                bulk: RwLock::new(()),
+                bulk: ReadMostly::new(()),
                 slots: [const { Mutex::new(()) }; STRIPES],
             }))
         } else {

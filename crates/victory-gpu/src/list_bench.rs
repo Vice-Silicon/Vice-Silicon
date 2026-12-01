@@ -21,7 +21,11 @@
 //!
 //! `cargo test --release -p victory-gpu --lib list_calls -- --ignored --nocapture`
 //! (`LIST_BENCH_THREADS`, `LIST_BENCH_DRAWS`, `LIST_BENCH_FRAMES` change the
-//! shape). Run it alone: other tests switch the device to the newer layouts,
+//! shape; `LIST_BENCH_TEXTURES` (1-16) is how many textures a draw's pixel
+//! shader reads from its table, `LIST_BENCH_FILLED` how many of their slots
+//! are written, `LIST_BENCH_COPY_EVERY` how many draws apart a material's
+//! views are copied into fresh slots, and `LIST_BENCH_PLACED=1` makes them
+//! views of memory the title placed). Run it alone: other tests switch the device to the newer layouts,
 //! which move list slots.
 
 use std::time::{Duration, Instant};
@@ -380,6 +384,17 @@ struct Shared {
     sampler_gpu: u64,
     /// Non-shader-visible views of the texture, the sources of copies.
     staging_cpu: u64,
+    /// Texture views a draw's pixel shader reads from its table
+    /// (`LIST_BENCH_TEXTURES`, at most 16).
+    textures: u32,
+    /// Of them, how many slots of the table are written
+    /// (`LIST_BENCH_FILLED`, all by default): the others are never written,
+    /// as a title's tables can reach slots it leaves empty.
+    filled: u32,
+    /// A material's views are copied into fresh slots every this many
+    /// draws (`LIST_BENCH_COPY_EVERY`, 32 by default; Grand Theft Auto VI
+    /// makes about four new slots a draw).
+    copy_every: u32,
     graphics: This,
     compute: This,
     vertices: BufferView,
@@ -526,15 +541,17 @@ impl Thread {
                 )
             });
             t.time(M::RootView, || call!(list, 0x150, fn(u32, u64), 5, desc[0]));
-            if d % 32 == 0 {
-                // A material's texture view copied into the heap.
-                let c = base + COPIES_AT + (frame * draws / 32 + d / 32) % COPY_RING;
+            if d % s.copy_every == 0 {
+                // A material's texture views copied into the heap.
+                let n = s.textures;
+                let e = s.copy_every;
+                let c = base + COPIES_AT + (frame * draws / e + d / e) % (COPY_RING / n) * n;
                 t.time(M::CopyDescriptors, || {
                     call!(
                         device,
                         0xc0,
                         fn(u32, u64, u64, u32),
-                        1,
+                        s.filled,
                         view_cpu(c),
                         s.staging_cpu,
                         0
@@ -625,6 +642,7 @@ fn list_calls() {
     let threads = env("LIST_BENCH_THREADS", 5);
     let draws = env("LIST_BENCH_DRAWS", 1600);
     let frames = env("LIST_BENCH_FRAMES", 10);
+    let textures = env("LIST_BENCH_TEXTURES", 1).clamp(1, 16);
     let device = crate::device::device();
 
     let (views_heap, view_cpu, view_gpu) = heap(0, THREAD_VIEWS * (threads + 1), true);
@@ -635,7 +653,7 @@ fn list_calls() {
 
     let shaders = [
         gfx10::vertex_container(),
-        gfx10::pixel_container(),
+        gfx10::pixel_container_reading(textures),
         gfx10::compute_container(),
     ];
     let names = [c"POSITION", c"NORMAL", c"TEXCOORD"];
@@ -732,6 +750,41 @@ fn list_calls() {
         &srv,
         staging_cpu
     );
+    // The material's other textures, one each, for `LIST_BENCH_TEXTURES`.
+    for k in 1..textures {
+        let more = resource(1, texture(RGBA8, 0), PIXEL, None);
+        call!(
+            device,
+            0x90,
+            fn(This, *const [u32; 10], u64),
+            more,
+            &srv,
+            staging_cpu + u64::from(k) * VIEW
+        );
+    }
+    // `LIST_BENCH_PLACED=1`: the material's textures are views of memory
+    // the title placed itself (device 0x230), as most of a title's are:
+    // their records name the memory and its shape, and the textures for
+    // them are found (or made) when a draw reads them.
+    if env("LIST_BENCH_PLACED", 0) != 0 {
+        let words: [u32; 14] = [3, 0, 0, 0, SIZE, 0, SIZE, 1 | 1 << 16, RGBA8, 1, 0, 0, 0, 0];
+        for k in 0..textures {
+            let layout = std::alloc::Layout::from_size_align(1 << 16, 1 << 16).unwrap();
+            // SAFETY: a non-zero size; leaked, as title memory outlives the bench.
+            let va = unsafe { std::alloc::alloc_zeroed(layout) } as u64;
+            let mut view = [0u32; 16];
+            view[..6].copy_from_slice(&[RGBA8, 4, 0x1688, 0, 0, 1]);
+            (view[10], view[11]) = (va as u32, (va >> 32) as u32);
+            call!(
+                device,
+                0x230,
+                fn(*const [u32; 14], *const [u32; 16], u64),
+                &words,
+                &view,
+                staging_cpu + u64::from(k) * VIEW
+            );
+        }
+    }
     let mut sampler = [0x15u32, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, f32::MAX.to_bits()];
     sampler[4] = 0f32.to_bits();
     call!(
@@ -844,6 +897,9 @@ fn list_calls() {
         view_gpu,
         sampler_gpu,
         staging_cpu,
+        textures,
+        filled: env("LIST_BENCH_FILLED", textures).clamp(1, textures),
+        copy_every: env("LIST_BENCH_COPY_EVERY", 32).max(1),
         graphics,
         compute,
         vertices: BufferView {
@@ -887,7 +943,11 @@ fn list_calls() {
     );
     let lists: Vec<This> = workers.iter().map(|w| w.list).collect();
     let mut fence_value = 0;
+    // The time in `ExecuteCommandLists`: with `VICTORY_DEFER_RECORD=1` it
+    // waits for the lists' translations.
+    let executing = std::cell::Cell::new(Duration::ZERO);
     let mut submit = || {
+        let began = Instant::now();
         call!(
             queue,
             0x50,
@@ -895,6 +955,7 @@ fn list_calls() {
             lists.len() as u32,
             lists.as_ptr()
         );
+        executing.set(executing.get() + began.elapsed());
         fence_value += 1;
         call!(queue, 0x70, fn(This, u64) -> i32, fence, fence_value);
         call!(
@@ -925,6 +986,8 @@ fn list_calls() {
     }
     crate::draw::take_dropped();
     let (drawn, dispatched) = (crate::draw::drawn(), crate::draw::dispatched());
+    let _ = crate::list::defer_stats();
+    executing.set(Duration::ZERO);
 
     let start = std::sync::Barrier::new(threads as usize + 1);
     let done = std::sync::Barrier::new(threads as usize + 1);
@@ -958,6 +1021,7 @@ fn list_calls() {
         }
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
+    let executing = executing.get();
 
     let ran = crate::draw::drawn() - drawn;
     let ran_dispatches = crate::draw::dispatched() - dispatched;
@@ -1008,6 +1072,26 @@ fn list_calls() {
         cpu.as_secs_f64() * 1e3 / per_frame,
         wall.as_secs_f64() * 1e3 / f64::from(frames),
     );
+    println!(
+        "ExecuteCommandLists of the {threads} lists: {:.2} ms a frame (with VICTORY_DEFER_RECORD=1 it waits for their translations)",
+        executing.as_secs_f64() * 1e3 / f64::from(frames),
+    );
+    if let Some(line) = crate::list::defer_line(f64::from(frames)) {
+        println!("{line}");
+    }
+    // What the last frame's lists left for their submission, to compare
+    // the two ways of recording: host lists, and the submission-time steps
+    // of each.
+    let steps: Vec<Vec<usize>> = lists
+        .iter()
+        .map(|&l| {
+            crate::list::segments(l)
+                .iter()
+                .map(|h| h.deferred_steps())
+                .collect()
+        })
+        .collect();
+    println!("host lists of the last frame, steps each: {steps:?}");
     assert_eq!(
         ran,
         u64::from(threads * frames * draws),

@@ -37,9 +37,14 @@ use crate::backend::{
     BufferState, HostCommands, HostMemory, HostTextures, TextureBox, TextureCopyLocation,
     TextureFootprint, TextureState,
 };
+#[cfg(feature = "diagnostics")]
+use crate::copystat::{C, add, time_texture_upload};
 use crate::host::{HostList, host};
 use crate::object::This;
 use windows::core::Interface;
+
+#[cfg(target_arch = "x86_64")]
+mod direct_read;
 
 macro_rules! once {
     ($($arg:tt)*) => {{
@@ -86,7 +91,7 @@ pub(crate) struct Staging {
 }
 
 /// What was last detiled for one subresource of tracked memory.
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum TrackedSubresource {
     /// Never uploaded, or last upload failed, or uploaded via the whole-page
     /// bypass without a content digest.
@@ -136,6 +141,137 @@ impl Last {
         self.valid = false;
         std::mem::take(&mut self.read)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SPAN_HASHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Deduplicates byte-span reads and state classification across subresources
+/// that share the same byte range (such as packed mip tails). Consecutive
+/// repeats hit `last` with zero allocation; non-adjacent repeats fall back to
+/// `seen`.
+struct SpanSeen {
+    last: Option<(usize, usize)>,
+    seen: std::collections::HashSet<(usize, usize)>,
+}
+
+impl SpanSeen {
+    fn new() -> Self {
+        Self {
+            last: None,
+            seen: std::collections::HashSet::new(),
+        }
+    }
+
+    fn insert(&mut self, span: (usize, usize)) -> bool {
+        if self.last == Some(span) {
+            return false;
+        }
+        if let Some(prev) = self.last.replace(span) {
+            self.seen.insert(prev);
+        } else {
+            return true;
+        }
+        self.seen.insert(span)
+    }
+}
+
+/// Caches `TrackedSubresource` digests by byte span so shared-block tail mips
+/// only scan zeros and compute `blake3` once per unique `(a, b)` range.
+struct SpanClassifier {
+    last: Option<((usize, usize), TrackedSubresource)>,
+    cache: std::collections::HashMap<(usize, usize), TrackedSubresource>,
+}
+
+impl SpanClassifier {
+    fn new() -> Self {
+        Self {
+            last: None,
+            cache: std::collections::HashMap::new(),
+        }
+    }
+
+    fn classify(
+        &mut self,
+        start: usize,
+        read: &[u8],
+        unmapped: &std::collections::BTreeSet<usize>,
+        span: (usize, usize),
+    ) -> TrackedSubresource {
+        if let Some((cached_span, state)) = self.last
+            && cached_span == span
+        {
+            return state;
+        }
+        if let Some(&state) = self.cache.get(&span) {
+            self.last = Some((span, state));
+            return state;
+        }
+        let (a, b) = span;
+        let state = if all_pages_unmapped(unmapped, start + a, start + b)
+            || read[a..b].iter().all(|&x| x == 0)
+        {
+            TrackedSubresource::AllZero
+        } else {
+            #[cfg(test)]
+            SPAN_HASHES.with(|c| c.set(c.get() + 1));
+            TrackedSubresource::Hashed(blake3::hash(&read[a..b]))
+        };
+        if let Some((prev_span, prev_state)) = self.last.replace((span, state)) {
+            self.cache.insert(prev_span, prev_state);
+            self.cache.insert(span, state);
+        }
+        state
+    }
+}
+
+fn update_unmapped(
+    unmapped: &mut std::collections::BTreeSet<usize>,
+    copy: &[(usize, usize)],
+    zero: &[(usize, usize)],
+) {
+    let page = crate::watch::PAGE;
+    for &(f, e) in copy {
+        for p in f / page..e.div_ceil(page) {
+            unmapped.remove(&p);
+        }
+    }
+    for &(f, e) in zero {
+        for p in f / page..e.div_ceil(page) {
+            unmapped.insert(p);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn touched_subresources(
+    n: usize,
+    spans: &[(usize, usize)],
+    size: usize,
+    start: usize,
+    copy: &[(usize, usize)],
+    zero: &[(usize, usize)],
+    untracked: &[(usize, usize)],
+    last: &mut Last,
+) -> Vec<usize> {
+    last.states.resize(n, TrackedSubresource::Unknown);
+    let overlaps = |runs: &[(usize, usize)], a: usize, b: usize| {
+        runs.iter().any(|&(f, e)| f - start < b && a < e - start)
+    };
+    (0..n)
+        .filter(|&i| {
+            let (a, b) = spans.get(i).copied().unwrap_or((0, size));
+            let dirty_untracked = overlaps(untracked, a, b);
+            if !overlaps(copy, a, b) && !overlaps(zero, a, b) && !dirty_untracked {
+                return false;
+            }
+            dirty_untracked
+                || !(last.states[i] == TrackedSubresource::AllZero
+                    && all_pages_unmapped(&last.unmapped, start + a, start + b))
+        })
+        .collect()
 }
 
 /// Per subresource of `layout` (`mips` per array slice; a 3D texture's
@@ -370,8 +506,8 @@ pub(crate) fn host_writes(list: &HostList, resource: This) {
     }
 }
 
-fn is_host_written(resource: This) -> bool {
-    crate::resource::host_copy(resource)
+fn is_host_written(list: &HostList, resource: This) -> bool {
+    list.host_copy(resource)
         .is_some_and(|c| c.host_written.load(std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -513,7 +649,7 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
     // even if the title later writes its memory too.
     // Once per list for each host texture, however many title textures of
     // its memory the list samples.
-    if is_host_written(resource) {
+    if is_host_written(list, resource) {
         #[cfg(feature = "diagnostics")]
         {
             static SEEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
@@ -907,43 +1043,28 @@ impl Staging {
                 return WorkerRefresh::Unchanged;
             }
             let page = crate::watch::PAGE;
-            for &(f, e) in &copy {
-                for p in f / page..e.div_ceil(page) {
-                    last.unmapped.remove(&p);
-                }
-            }
-            for &(f, e) in &zero {
-                for p in f / page..e.div_ceil(page) {
-                    last.unmapped.insert(p);
-                }
-            }
+            update_unmapped(&mut last.unmapped, &copy, &zero);
             let n = self.footprints.len();
-            last.states.resize(n, TrackedSubresource::Unknown);
             let span = |i: usize| self.spans.get(i).copied().unwrap_or((0, size));
-            let overlaps = |runs: &[(usize, usize)], a: usize, b: usize| {
-                runs.iter().any(|&(f, e)| f - start < b && a < e - start)
-            };
-            let touched: Vec<usize> = (0..n)
-                .filter(|&i| {
-                    let (a, b) = span(i);
-                    let dirty_untracked = overlaps(&untracked, a, b);
-                    if !overlaps(&copy, a, b) && !overlaps(&zero, a, b) && !dirty_untracked {
-                        return false;
-                    }
-                    dirty_untracked
-                        || !(last.states[i] == TrackedSubresource::AllZero
-                            && all_pages_unmapped(&last.unmapped, start + a, start + b))
-                })
-                .collect();
+            let touched = touched_subresources(
+                n,
+                &self.spans,
+                size,
+                start,
+                &copy,
+                &zero,
+                &untracked,
+                last,
+            );
             if touched.is_empty() {
                 return WorkerRefresh::Unchanged;
             }
             let mut scratch = Scratch::take(size);
             let read = &mut scratch.0[..size];
-            let mut done: Vec<(usize, usize)> = Vec::new();
+            let mut seen = SpanSeen::new();
             for &i in &touched {
                 let (a, b) = span(i);
-                if !done.contains(&(a, b)) {
+                if seen.insert((a, b)) {
                     read_span_skipping_unmapped(read, start, a, b, &last.unmapped, |off, dst| {
                         crate::host::copy_mapped(
                             dst.as_mut_ptr(),
@@ -952,9 +1073,9 @@ impl Staging {
                             false,
                         );
                     });
-                    done.push((a, b));
                 }
             }
+            let mut classifier = SpanClassifier::new();
             let fresh: Vec<Sub> = touched
                 .into_iter()
                 .filter(|&i| {
@@ -968,17 +1089,9 @@ impl Staging {
                         last.states[i] = TrackedSubresource::Unknown;
                         return true;
                     }
-                    if all_pages_unmapped(&last.unmapped, a0, b0)
-                        || read[a..b].iter().all(|&x| x == 0)
-                    {
-                        let prev =
-                            std::mem::replace(&mut last.states[i], TrackedSubresource::AllZero);
-                        return forced || prev != TrackedSubresource::AllZero;
-                    }
-                    let hash = blake3::hash(&read[a..b]);
-                    let prev =
-                        std::mem::replace(&mut last.states[i], TrackedSubresource::Hashed(hash));
-                    forced || prev != TrackedSubresource::Hashed(hash)
+                    let state = classifier.classify(start, read, &last.unmapped, (a, b));
+                    let prev = std::mem::replace(&mut last.states[i], state);
+                    forced || prev != state
                 })
                 .map(|i| (i as u32, None))
                 .collect::<Vec<Sub>>();
@@ -1072,6 +1185,8 @@ impl Staging {
             let last = &mut *guard;
             // Most refreshes find nothing: the tracker's dense bit says so
             // without its lock (123,000 refreshes a frame, run evict3).
+            #[cfg(feature = "diagnostics")]
+            let planning = time_texture_upload(C::TexturePlanUs);
             let (copy, zero) = if forced {
                 let _ = t.take_split(start, start + size);
                 (vec![(start, start + size)], Vec::new())
@@ -1086,40 +1201,22 @@ impl Staging {
                 return (0, None);
             }
             let page = crate::watch::PAGE;
-            for &(f, e) in &copy {
-                for p in f / page..e.div_ceil(page) {
-                    last.unmapped.remove(&p);
-                }
-            }
-            for &(f, e) in &zero {
-                for p in f / page..e.div_ceil(page) {
-                    last.unmapped.insert(p);
-                }
-            }
+            update_unmapped(&mut last.unmapped, &copy, &zero);
             // Only the subresources in the pages that changed (streamed
             // textures change page by page; a whole re-read and detile of
             // each cost up to 430 MB a frame, run integ2).
             let n = self.footprints.len();
-            last.states.resize(n, TrackedSubresource::Unknown);
             let span = |i: usize| self.spans.get(i).copied().unwrap_or((0, size));
-            let overlaps = |runs: &[(usize, usize)], a: usize, b: usize| {
-                runs.iter().any(|&(f, e)| f - start < b && a < e - start)
-            };
-            let touched: Vec<usize> = (0..n)
-                .filter(|&i| {
-                    let (a, b) = span(i);
-                    let dirty_untracked = overlaps(&untracked, a, b);
-                    if !overlaps(&copy, a, b) && !overlaps(&zero, a, b) && !dirty_untracked {
-                        return false;
-                    }
-                    // Already uploaded as all-zeros and every page of the
-                    // subresource is currently unmapped: nothing to read,
-                    // hash, detile, or upload.
-                    dirty_untracked
-                        || !(last.states[i] == TrackedSubresource::AllZero
-                            && all_pages_unmapped(&last.unmapped, start + a, start + b))
-                })
-                .collect();
+            let touched = touched_subresources(
+                n,
+                &self.spans,
+                size,
+                start,
+                &copy,
+                &zero,
+                &untracked,
+                last,
+            );
             if touched.is_empty() {
                 #[cfg(feature = "diagnostics")]
                 {
@@ -1177,6 +1274,8 @@ impl Staging {
             {
                 return (0, None);
             }
+            #[cfg(feature = "diagnostics")]
+            drop(planning);
             // Read only mapped spans through `copy_mapped`; pages known to be
             // unmapped from `take_split` are zeroed directly so `copy_mapped`
             // never enters its per-region `VirtualQuery` fallback on streamed
@@ -1184,35 +1283,44 @@ impl Staging {
             // hashed and detiled.
             let mut scratch = Scratch::take(size);
             let read = &mut scratch.0[..size];
-            let mut bytes = 0;
-            let mut zeroed_bytes = 0;
-            let mut done: Vec<(usize, usize)> = Vec::new();
-            for (i, band) in &plan {
-                let (a, b) = match band {
-                    Some((rows, _)) if rows.is_empty() => continue,
-                    Some((_, tiled)) => (tiled.start, tiled.end.min(size)),
-                    None => span(*i),
-                };
-                if a < b && !done.contains(&(a, b)) {
-                    let (mapped, zeroed) = read_span_skipping_unmapped(
-                        read,
-                        start,
-                        a,
-                        b,
-                        &last.unmapped,
-                        |off, dst| {
-                            crate::host::copy_mapped(
-                                dst.as_mut_ptr(),
-                                self.memory.wrapping_add(off),
-                                dst.len(),
-                                false,
-                            );
-                        },
-                    );
-                    bytes += mapped;
-                    zeroed_bytes += zeroed;
-                    done.push((a, b));
+            #[cfg(feature = "diagnostics")]
+            let reading = time_texture_upload(C::TextureReadUs);
+            #[cfg(feature = "diagnostics")]
+            let (mut ranges, mut calls) = (0u64, 0u64);
+            let source = plan.iter().filter_map(|(i, band)| match band {
+                Some((rows, _)) if rows.is_empty() => None,
+                Some((_, tiled)) => Some((tiled.start, tiled.end.min(size))),
+                None => Some(span(*i)),
+            });
+            #[cfg(feature = "diagnostics")]
+            let source = source.inspect(|&(a, b)| {
+                if reading.is_some() && a < b {
+                    ranges += 1;
                 }
+            });
+            let (bytes, zeroed_bytes) = read_tracked_spans(
+                read,
+                start,
+                source,
+                &last.unmapped,
+                coalesce_reads(),
+                |off, dst| {
+                    #[cfg(feature = "diagnostics")]
+                    if reading.is_some() {
+                        calls += 1;
+                    }
+                    let src = self.memory.wrapping_add(off);
+                    #[cfg(target_arch = "x86_64")]
+                    direct_read::copy(dst, src);
+                    #[cfg(not(target_arch = "x86_64"))]
+                    crate::host::copy_tracked_texture(dst, src);
+                },
+            );
+            #[cfg(feature = "diagnostics")]
+            if reading.is_some() {
+                drop(reading);
+                add(C::TextureReadRanges, ranges);
+                add(C::TextureReadCalls, calls);
             }
             #[cfg(feature = "diagnostics")]
             if zeroed_bytes > 0 {
@@ -1220,6 +1328,9 @@ impl Staging {
             }
             #[cfg(not(feature = "diagnostics"))]
             let _ = zeroed_bytes;
+            #[cfg(feature = "diagnostics")]
+            let classifying = time_texture_upload(C::TextureClassifyUs);
+            let mut classifier = SpanClassifier::new();
             let fresh: Vec<Sub> = plan
                 .into_iter()
                 .filter_map(|(i, band)| match band {
@@ -1234,20 +1345,14 @@ impl Staging {
                         Some((i as u32, None))
                     }
                     None => {
-                        let (a, b) = span(i);
-                        let (a0, b0) = (start + a, start + b);
-                        let state = if all_pages_unmapped(&last.unmapped, a0, b0)
-                            || read[a..b].iter().all(|&x| x == 0)
-                        {
-                            TrackedSubresource::AllZero
-                        } else {
-                            TrackedSubresource::Hashed(blake3::hash(&read[a..b]))
-                        };
+                        let state = classifier.classify(start, read, &last.unmapped, span(i));
                         let prev = std::mem::replace(&mut last.states[i], state);
                         (prev != state).then_some((i as u32, None))
                     }
                 })
                 .collect();
+            #[cfg(feature = "diagnostics")]
+            drop(classifying);
             if fresh.is_empty() {
                 return (bytes, None);
             }
@@ -1284,6 +1389,8 @@ impl Staging {
         // A large memory on the workers, a part each: one thread reads and
         // compares at about 14 GB/s under Wine on Rosetta, so a 90 MiB
         // texture held a refresh 6.5 ms on one worker, 2.8 ms on three.
+        #[cfg(feature = "diagnostics")]
+        let comparing = time_texture_upload(C::TextureCompareUs);
         let runs;
         (guard, runs) = if guard.valid
             && size > COMPARE_PART
@@ -1297,6 +1404,8 @@ impl Staging {
             });
             (guard, runs)
         };
+        #[cfg(feature = "diagnostics")]
+        drop(comparing);
         let last = &mut *guard;
         let Some(runs) = runs else {
             #[cfg(feature = "diagnostics")]
@@ -1401,7 +1510,11 @@ impl Staging {
     ) -> Option<(ID3D12Resource, u64)> {
         let packed = self.packed_band(subresources);
         let size = packed.as_ref().map_or(self.size, PackedBand::bytes);
+        #[cfg(feature = "diagnostics")]
+        let allocating = time_texture_upload(C::TextureAllocUs);
         let (buffer, at, data) = alloc(size)?;
+        #[cfg(feature = "diagnostics")]
+        drop(allocating);
         #[cfg(feature = "diagnostics")]
         // Scanned only when its message is wanted: a pass over every
         // texture read, in timing runs too.
@@ -1416,6 +1529,8 @@ impl Staging {
                 tracing::debug!(memory = ?self.memory, desc = ?self.layout.desc, "a sampled texture detiled");
             }
         }
+        #[cfg(feature = "diagnostics")]
+        let _detiling = time_texture_upload(C::TextureDetileUs);
         for (i, band) in subresources {
             let i = *i;
             let (mip, slice) = (i % self.mips, i / self.mips);
@@ -1673,7 +1788,49 @@ fn all_pages_unmapped(
         return false;
     }
     let page = crate::watch::PAGE;
-    (a0 / page..b0.div_ceil(page)).all(|p| unmapped.contains(&p))
+    let pages = a0 / page..b0.div_ceil(page);
+    unmapped.range(pages.clone()).copied().eq(pages)
+}
+
+fn coalesce_reads() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| crate::switch::on("VICTORY_TEXTURE_READ_COALESCE"))
+}
+
+/// Reads the tiled bytes needed by selected subresources, optionally joining
+/// touching and overlapping ranges before splitting around unmapped pages.
+fn read_tracked_spans(
+    read: &mut [u8],
+    start: usize,
+    spans: impl IntoIterator<Item = (usize, usize)>,
+    unmapped: &std::collections::BTreeSet<usize>,
+    coalesce: bool,
+    mut read_mapped: impl FnMut(usize, &mut [u8]),
+) -> (usize, usize) {
+    let (mut mapped, mut zeroed) = (0, 0);
+    let mut read_span = |a, b| {
+        let (bytes, zeros) = read_span_skipping_unmapped(read, start, a, b, unmapped, &mut read_mapped);
+        mapped += bytes;
+        zeroed += zeros;
+    };
+    if coalesce {
+        let mut merged = crate::ranges::Ranges::new();
+        for (a, b) in spans {
+            merged.insert(a, b, 0);
+        }
+        for (a, b) in merged.iter() {
+            read_span(a, b);
+        }
+    } else {
+        let mut done = Vec::new();
+        for (a, b) in spans {
+            if a < b && !done.contains(&(a, b)) {
+                read_span(a, b);
+                done.push((a, b));
+            }
+        }
+    }
+    (mapped, zeroed)
 }
 
 /// Reads `[a, b)` of a texture starting at `start` into `read[a..b]`, filling
@@ -1692,44 +1849,33 @@ fn read_span_skipping_unmapped(
     }
     let page = crate::watch::PAGE;
     let (a0, b0) = (start + a, start + b);
-    if unmapped.is_empty() || unmapped.range(a0 / page..b0.div_ceil(page)).next().is_none() {
+    if unmapped.is_empty() {
         read_mapped(a, &mut read[a..b]);
         return (b - a, 0);
     }
-    let (mut mapped_bytes, mut zeroed_bytes) = (0usize, 0usize);
-    let mut cursor = a0;
-    while cursor < b0 {
-        if unmapped.contains(&(cursor / page)) {
-            let mut end = (cursor / page)
-                .saturating_add(1)
-                .saturating_mul(page)
-                .min(b0);
-            while end < b0 && unmapped.contains(&(end / page)) {
-                end = (end / page)
-                    .saturating_add(1)
-                    .saturating_mul(page)
-                    .min(b0);
-            }
-            read[cursor - start..end - start].fill(0);
-            zeroed_bytes += end - cursor;
-            cursor = end;
-        } else {
-            let mut end = (cursor / page)
-                .saturating_add(1)
-                .saturating_mul(page)
-                .min(b0);
-            while end < b0 && !unmapped.contains(&(end / page)) {
-                end = (end / page)
-                    .saturating_add(1)
-                    .saturating_mul(page)
-                    .min(b0);
-            }
-            read_mapped(cursor - start, &mut read[cursor - start..end - start]);
-            mapped_bytes += end - cursor;
-            cursor = end;
+    // Walk only holes. Everything between consecutive zeroed spans can
+    // be read together without looking up each mapped page in the tree.
+    let mut holes = unmapped.range(a0 / page..b0.div_ceil(page)).peekable();
+    let mut cursor = a;
+    let mut zeroed_bytes = 0;
+    while let Some(&first) = holes.next() {
+        let hole = (first * page).max(a0) - start;
+        if cursor < hole {
+            read_mapped(cursor, &mut read[cursor..hole]);
         }
+        let mut last = first;
+        while holes.next_if(|&&p| p == last + 1).is_some() {
+            last += 1;
+        }
+        let end = (last + 1).saturating_mul(page).min(b0) - start;
+        read[hole..end].fill(0);
+        zeroed_bytes += end - hole;
+        cursor = end;
     }
-    (mapped_bytes, zeroed_bytes)
+    if cursor < b {
+        read_mapped(cursor, &mut read[cursor..b]);
+    }
+    (b - a - zeroed_bytes, zeroed_bytes)
 }
 
 /// Whether any changed run of a texture's memory (offset, length) touches
@@ -2371,6 +2517,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn coalesced_texture_reads_preserve_gaps_and_unmapped_pages() {
+        let page = crate::watch::PAGE;
+        let base = 64 * page;
+        let unmapped = std::collections::BTreeSet::from([base / page + 1]);
+        let spans = [
+            (page - 16, page + 16),
+            (2 * page, 2 * page + 8),
+            (page - 32, page - 16),
+            (page + 16, 2 * page + 16),
+            (2 * page + 64, 2 * page + 80),
+            (page - 32, page - 16),
+            (page / 2, page / 2),
+        ];
+        let backing: Vec<u8> = (0..3 * page).map(|i| (i % 251 + 1) as u8).collect();
+        let read = |coalesce| {
+            let mut out = vec![0xee; backing.len()];
+            let mut calls = Vec::new();
+            let bytes = read_tracked_spans(&mut out, base, spans, &unmapped, coalesce, |off, dst| {
+                calls.push((off, dst.len()));
+                dst.copy_from_slice(&backing[off..off + dst.len()]);
+            });
+            (out, calls, bytes)
+        };
+        let (separate, separate_calls, separate_bytes) = read(false);
+        let (merged, merged_calls, merged_bytes) = read(true);
+        assert_eq!(merged, separate);
+        assert_eq!(separate_calls.len(), 5);
+        assert_eq!(merged_calls, [(page - 32, 32), (2 * page, 16), (2 * page + 64, 16)]);
+        assert_eq!(separate_bytes, (72, page));
+        assert_eq!(merged_bytes, (64, page));
+        assert!(merged[page..2 * page].iter().all(|&b| b == 0));
+        assert!(merged[2 * page + 16..2 * page + 64].iter().all(|&b| b == 0xee));
+    }
+
+    #[test]
     fn read_span_skipping_unmapped_splits_mapped_and_unmapped_pages() {
         let page = crate::watch::PAGE;
         let base = 100 * page;
@@ -2438,6 +2619,34 @@ pub(crate) mod tests {
         assert_eq!((mapped, zeroed), (0, 3 * page - 500));
         assert!(calls.is_empty());
         assert!(out[1000..3 * page + 500].iter().all(|&b| b == 0));
+
+        // An unaligned texture starts in a hole. Holes outside the
+        // requested pages must not affect the read or the all-zero test.
+        let start = base + page / 2;
+        let end = 3 * page + 500;
+        let unmapped = [99, 100, 102, 103, 105].into_iter().collect();
+        assert!(all_pages_unmapped(&unmapped, base + 2 * page + 1, base + 4 * page));
+        assert!(!all_pages_unmapped(&unmapped, start + 1000, start + end));
+        out.fill(0xee);
+        let (mapped, zeroed) = read_span_skipping_unmapped(
+            &mut out,
+            start,
+            1000,
+            end,
+            &unmapped,
+            |off, dst| {
+                calls.push((off, dst.len()));
+                dst.copy_from_slice(&backing[off..off + dst.len()]);
+            },
+        );
+        let (first, last) = (page / 2, 3 * page / 2);
+        assert_eq!(calls, [(first, page)]);
+        assert_eq!((mapped, zeroed), (page, end - 1000 - page));
+        assert!(out[..1000].iter().all(|&b| b == 0xee));
+        assert!(out[1000..first].iter().all(|&b| b == 0));
+        assert_eq!(&out[first..last], &backing[first..last]);
+        assert!(out[last..end].iter().all(|&b| b == 0));
+        assert!(out[end..].iter().all(|&b| b == 0xee));
     }
 
     /// A reservation split into single-page placeholders backed by one section,
@@ -2899,6 +3108,132 @@ pub(crate) mod tests {
             read / n,
             detile / n
         );
+    }
+
+    /// Shared byte spans hash and scan once per unique range across both
+    /// consecutive packed tail mips and non-adjacent repeated spans.
+    #[test]
+    fn span_classifier_and_seen_deduplicate_shared_spans() {
+        let unmapped = std::collections::BTreeSet::new();
+        let data = vec![0x5a_u8; 4096];
+
+        let mut seen = SpanSeen::new();
+        assert!(seen.insert((0, 2048)));
+        assert!(!seen.insert((0, 2048)));
+        assert!(seen.insert((2048, 4096)));
+        assert!(!seen.insert((0, 2048)));
+
+        let before = SPAN_HASHES.with(std::cell::Cell::get);
+        let mut classifier = SpanClassifier::new();
+        let a0 = classifier.classify(0, &data, &unmapped, (0, 2048));
+        let a1 = classifier.classify(0, &data, &unmapped, (0, 2048));
+        let b0 = classifier.classify(0, &data, &unmapped, (2048, 4096));
+        let a2 = classifier.classify(0, &data, &unmapped, (0, 2048));
+        let after = SPAN_HASHES.with(std::cell::Cell::get);
+        assert_eq!(a0, a1);
+        assert_eq!(a0, a2);
+        assert_ne!(a0, TrackedSubresource::AllZero);
+        assert_eq!(a0, b0);
+        assert_eq!(after - before, 2, "two unique non-zero spans hash exactly twice");
+    }
+
+    /// Mips sharing one memory span in a tracked texture are hashed once on
+    /// sync refresh and once on worker refresh instead of once per subresource.
+    #[test]
+    fn tracked_refresh_hashes_shared_span_mips_once() {
+        let Some(_host) = host() else {
+            return; // no host GPU here
+        };
+        let mut mem = PlaceholderPages::new(2);
+        mem.map(0, 0x77);
+        mem.map(1, 0x77);
+        let words: [u32; 14] = [
+            3,
+            0,
+            0,
+            0,
+            16,
+            0,
+            16,
+            1 | (4 << 16), // 4 tiled mips packed into one 64 KiB block
+            28,
+            1,
+            0,
+            0, // tiled
+            0,
+            0,
+        ];
+        let iid = crate::object::guid(
+            0x696442be,
+            0xa72e,
+            0x4059,
+            [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+        );
+        let mut out = std::ptr::null();
+        let address = (mem.base + 4096) as u64;
+        let hr = crate::resource::create_at_address(
+            std::ptr::null(),
+            address,
+            words.as_ptr().cast(),
+            0,
+            std::ptr::null(),
+            &iid,
+            &mut out,
+        );
+        assert_eq!(hr, 0);
+        let tex = crate::resource::host_resource(out).expect("host texture");
+        let s = staging(out, &tex).expect("staging");
+        assert_eq!(s.footprints.len(), 4);
+        assert!(
+            s.spans.windows(2).all(|w| w[0] == w[1]),
+            "expected shared span across tiled tail mips, got {:?}",
+            s.spans
+        );
+
+        let before_sync = SPAN_HASHES.with(std::cell::Cell::get);
+        let (_, upload) = s.refresh_now(Staging::detile);
+        let after_sync = SPAN_HASHES.with(std::cell::Cell::get);
+        let upload = upload.expect("initial mipped upload");
+        assert_eq!(upload.2.iter().map(|u| u.0).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+        assert_eq!(
+            after_sync - before_sync,
+            1,
+            "all 4 shared-span mips should hash once during sync refresh"
+        );
+
+        let (_, second) = s.refresh_now(Staging::detile);
+        assert!(second.is_none());
+
+        // Worker path on shared-span subresources hashes once as well.
+        mem.unmap(0);
+        mem.unmap(1);
+        mem.map(0, 0x88);
+        mem.map(1, 0x88);
+        let mut kept_uploads = Vec::new();
+        let before_worker = SPAN_HASHES.with(std::cell::Cell::get);
+        let worker_up = match s.refresh_for_worker(&mut |bytes| {
+            let host = host()?;
+            let (buf, ptr) = host.upload_buffer(bytes)?;
+            kept_uploads.push(buf.clone());
+            Some((buf, 0, ptr))
+        }) {
+            WorkerRefresh::Uploaded(up) => up,
+            WorkerRefresh::Unchanged | WorkerRefresh::Unreadable => {
+                panic!("worker refresh should upload updated shared-span mips")
+            }
+        };
+        let after_worker = SPAN_HASHES.with(std::cell::Cell::get);
+        assert_eq!(
+            worker_up.2.iter().map(|u| u.0).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(
+            after_worker - before_worker,
+            1,
+            "all 4 shared-span mips should hash once during worker refresh"
+        );
+
+        release_staging(out, s);
     }
 
     mod mip_padding;

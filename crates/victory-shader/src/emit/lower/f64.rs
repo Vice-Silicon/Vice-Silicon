@@ -170,14 +170,22 @@ impl<'a> Lower<'a> {
     /// Lowers `Shape::CountF64Hi(mask)`: the high 32 bits of the IEEE-754
     /// binary64 active-lane count `(double)popcount(mask)` across the whole
     /// wave (counts `0..=64`; the low 32 bits are always zero).
-    pub(super) fn count_f64_hi(&mut self, mask: Value) -> Result<V, Why> {
+    ///
+    /// `w`: the value the section leaves it in, where the halves may meet on
+    /// their counts ([`Lower::reduce_partials`]).
+    pub(super) fn count_f64_hi(&mut self, mask: Value, w: Value) -> Result<V, Why> {
         if self.mask_data == MaskData::None {
             return Err("a wave reduction in a mesh shader");
         }
         let across = self.halves && !self.one_host_wave();
-        if across && !self.across_here() {
-            return Err(halves::REDUCTION_ACROSS);
-        }
+        let how = if across {
+            match self.reduce_partials(Some(w), 1)? {
+                meet::Partials::Later => return Ok(self.s.m.i32(0)),
+                how => Some(how),
+            }
+        } else {
+            None
+        };
         let c = self.cur;
         let &m = self
             .x
@@ -190,8 +198,21 @@ impl<'a> Lower<'a> {
             on = self.s.m.bin(c, Bin::And, on, active);
         }
         self.s.flags |= flags::WAVE_OPS;
-        let n = if across {
-            let (lo, hi) = self.ballot_across_halves(on, c)?;
+        let n = if let Some(how) = how {
+            // Each half's ballot of its own lanes, passed between them.
+            let (lo, hi) = if how == meet::Partials::Exchange {
+                self.ballot_across_halves(on, c)?
+            } else {
+                let i32t = self.s.t.i32;
+                let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                let b = self
+                    .s
+                    .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+                let own = self.s.m.extract(c, b, 0);
+                let zero = self.s.m.i32(0);
+                self.partials(how, 0, own, zero)?
+            };
+            let c = self.cur;
             let c_lo = self.unary_bits(c, 31, lo);
             let c_hi = self.unary_bits(c, 31, hi);
             self.s.m.bin(c, Bin::Add, c_lo, c_hi)
@@ -211,6 +232,7 @@ impl<'a> Lower<'a> {
                 c_lo
             }
         };
+        let c = self.cur;
         Ok(self.u32_small_to_f64_hi(c, n))
     }
 

@@ -10,6 +10,10 @@
 # setup last; only the build needs it.
 # VICTORY_DIAGNOSTICS=1 builds with the diagnostics feature (debug logs,
 # black-frame reports, frame capture and the other debugging switches).
+# VICTORY_HOST=metal (opt-in, #221) runs VIctory on its own D3D12 and DXGI on
+# Metal (crates/victory-d3d12, crates/victory-dxgi) instead of D3DMetal's;
+# the Wine needs winemetal and victorymsc (setup.sh installs both with
+# VICTORY_WINEMETAL=1).
 set -e
 caller="$PWD"
 cd "$(dirname "$0")/../.."
@@ -92,12 +96,56 @@ if [ "${VICTORY_DIAGNOSTICS:-0}" = 1 ]; then
 else
     cargo build --quiet --release -p victory --target "$TARGET"
 fi
+# D3D12 and DXGI: D3DMetal's (builtin), or with VICTORY_HOST=metal ours,
+# built beside victory.exe, where Wine finds native DLLs first.
+host_dlls="d3d12,d3d12core,dxgi=b"
+case "${VICTORY_HOST:-}" in
+    ''|d3d12) ;;
+    metal)
+        wine_dlls="$(dirname "$WINE")/../lib/wine/x86_64-windows"
+        for dll in winemetal victorymsc; do
+            [ -f "$wine_dlls/$dll.dll" ] || {
+                echo "VICTORY_HOST=metal: $dll.dll is not in this Wine ($wine_dlls); run VICTORY_WINEMETAL=1 ./setup.sh" >&2
+                exit 1
+            }
+        done
+        cargo build --quiet --release -p victory-d3d12 -p victory-dxgi --target "$TARGET"
+        host_dlls="d3d12,dxgi=n;d3d12core=b"
+        # The route's own default; the environment and a set win. Indirect
+        # arguments are clamped in group passes: GTA's ~4,600 clamps a world
+        # frame were each a dispatch behind a barrier in a serial encoder
+        # (~22 ms of GPU and ~26 ms in ExecuteCommandLists a frame in
+        # victory-gpu's `a_frame_of_prelude_clamps_timed`, 1.2 and 0.8 in
+        # group passes).
+        export VICTORY_CLAMP_GROUPS="${VICTORY_CLAMP_GROUPS:-1}"
+        # Dispatches keep D3D12's barriers only, in concurrent encoders (a
+        # barrier after every dispatch, in serial encoders, drained the GPU
+        # between GTA's ~4,300 dispatches a world frame); GPU work is not
+        # labelled (VICTORY_D3D12_GPU_DEBUG=1 labels it again, to name the
+        # work that faults); indirect dispatches share their encoder; draws
+        # and dispatches go to Metal in batches. Measured on an M3 Pro with
+        # 18 GB in GTA's world: about 590 to 300 ms a frame.
+        export VICTORY_D3D12_DISPATCH_BARRIERS="${VICTORY_D3D12_DISPATCH_BARRIERS:-d3d12}"
+        export VICTORY_D3D12_GPU_DEBUG="${VICTORY_D3D12_GPU_DEBUG:-0}"
+        export VICTORY_D3D12_INDIRECT_ENCODERS="${VICTORY_D3D12_INDIRECT_ENCODERS:-0}"
+        export VICTORY_D3D12_LEAN="${VICTORY_D3D12_LEAN:-2}"
+        echo "VICTORY_HOST=metal: D3D12 and DXGI are VIctory's own, on Metal (VICTORY_CLAMP_GROUPS=$VICTORY_CLAMP_GROUPS VICTORY_D3D12_DISPATCH_BARRIERS=$VICTORY_D3D12_DISPATCH_BARRIERS VICTORY_D3D12_GPU_DEBUG=$VICTORY_D3D12_GPU_DEBUG VICTORY_D3D12_INDIRECT_ENCODERS=$VICTORY_D3D12_INDIRECT_ENCODERS VICTORY_D3D12_LEAN=$VICTORY_D3D12_LEAN)" >&2
+        ;;
+    *) echo "VICTORY_HOST is metal or d3d12 (the default), not $VICTORY_HOST" >&2; exit 1 ;;
+esac
 # Ask Cargo where it built the executable, including any configured target directory.
 metadata=$(cargo metadata --format-version 1 --no-deps)
 target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directory raw -o - -)
+# The crates build victory_d3d12.dll and victory_dxgi.dll, so that they never
+# stand in for the system's by accident; here they go beside victory.exe
+# under the names Wine loads (D3DMetal's run with d3d12,dxgi=b and ignore them).
+if [ "${VICTORY_HOST:-}" = metal ]; then
+    cp "$target_dir/$TARGET/release/victory_d3d12.dll" "$target_dir/$TARGET/release/d3d12.dll"
+    cp "$target_dir/$TARGET/release/victory_dxgi.dll" "$target_dir/$TARGET/release/dxgi.dll"
+fi
 export WINEPREFIX="${WINEPREFIX:-$ROOT/target/wineprefix-play}"
 export WINEDEBUG="${WINEDEBUG:--all}"
-export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;$host_dlls${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
 # Rosetta tells the game about AVX and AVX2, which it may check for.
 export ROSETTA_ADVERTISE_AVX=1
 # macOS 15's Rosetta runs AVX2 but its CPUID leaves it out, so victory's
@@ -135,8 +183,16 @@ wide_lists() {
     [ "${VICTORY_FAULT_TRACKING:-}" = 1 ] || return 0
     [ "${VICTORY_WIDE_LISTS:-1}" != 0 ] || return 0
     [ -z "${VICTORY_PATCH_WIDE:-}" ] && [ -z "${VICTORY_PATCH_WIDE_DIR:-}" ] || return 0
-    case " $* " in *" --execute "*) ;; *) return 0 ;; esac
-    config="${VICTORY_CONFIG:-$caller/victory.toml}"
+    execute=
+    for arg do
+        case "$arg" in
+            --) break ;;
+            --execute) execute=1; break ;;
+        esac
+    done
+    [ -n "$execute" ] || return 0
+    # Wine launches from ROOT, so its default config is in this checkout.
+    config="${VICTORY_CONFIG:-$ROOT/victory.toml}"
     if [ -n "${VICTORY_CACHE_DIR:-}" ] || { [ -f "$config" ] && grep -Eq '^[[:space:]]*cache_dir[[:space:]]*=' "$config"; }; then
         echo "wide-store lists: the cache is moved; make them with cargo xtask wide-stores --cache <cache_dir as a Mac path>" >&2
         return 0
@@ -153,12 +209,21 @@ wide_lists() {
     }
     if [ -z "$(caches)" ] || ! ls "$(caches | head -n 1)"/images/victory-image-*.dll > /dev/null 2>&1; then
         echo "wide-store lists: binding the title once so the cache holds its images" >&2
-        # The same arguments without --execute: map and bind, then stop.
-        prime=
-        for arg in "$@"; do
-            [ "$arg" = --execute ] || prime="$prime '$(printf '%s' "$arg" | sed "s/'/'\\\\''/g")'"
+        # Append the bind-only arguments and discard the original list.
+        # The for loop iterates over its initial arguments, preserving each
+        # path exactly, including whitespace and quotes.
+        original_count=$#
+        options=1
+        for arg do
+            if [ -n "$options" ]; then
+                case "$arg" in
+                    --execute) continue ;;
+                    --) options= ;;
+                esac
+            fi
+            set -- "$@" "$arg"
         done
-        eval "set -- $prime"
+        shift "$original_count"
         "$WINE" "$target_dir/$TARGET/release/victory.exe" "$@" > /dev/null 2>&1 || true
         "$(dirname "$WINE")/wineserver" -w 2>/dev/null || true
     fi

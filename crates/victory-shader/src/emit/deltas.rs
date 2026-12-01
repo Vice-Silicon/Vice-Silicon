@@ -283,6 +283,8 @@ mod tests {
                 uav_size_level0: false,
                 halves_rendezvous: false,
                 halves_first_meet: false,
+                halves_reduce_meet: false,
+                halves_wide_meet: false,
                 host_wave32: false,
                 view_marks: false,
             },

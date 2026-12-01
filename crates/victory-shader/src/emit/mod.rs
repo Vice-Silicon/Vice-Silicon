@@ -252,6 +252,8 @@ mod crosslane_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
 #[cfg(all(test, windows))]
+mod dual_source_tests;
+#[cfg(all(test, windows))]
 mod first_lane_bench;
 #[cfg(all(test, windows))]
 mod flow_tests;
@@ -284,6 +286,8 @@ mod shader;
 mod stride_tests;
 #[cfg(all(test, windows))]
 mod synthetic_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod msc_tests;
 #[cfg(test)]
 mod typed_buffer_tests;
 #[cfg(windows)]
@@ -569,6 +573,16 @@ pub fn root_bounds() -> bool {
     }
 }
 
+/// Whether dword-or-wider `buffer_load_*`/`buffer_store_*` and scalar
+/// buffer loads clear the two low bits of their byte address, as the console
+/// does in DWORD alignment mode (RDNA2 ISA 7 and 8.1.7). On unless
+/// `VICTORY_VMEM_ALIGN4=0`. Ported from trustno1-coder/VIctory-NVIDIA
+/// 844200e93.
+pub fn vmem_align4() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VMEM_ALIGN4").is_none_or(|v| v != "0"))
+}
+
 /// Runs `f` with [`root_bounds`] answering `on` on this thread.
 #[cfg(test)]
 pub(crate) fn with_root_bounds<R>(on: bool, f: impl FnOnce() -> R) -> R {
@@ -666,6 +680,21 @@ pub struct Options {
     /// half has lanes there, else the upper half's. Without it such a read
     /// is refused. The translation differs, so the shader cache keys on it.
     pub halves_first_meet: bool,
+    /// With [`Options::halves_rendezvous`]: a whole-wave reduction or
+    /// prefix (the console compiler's expansion of a wave operation) over
+    /// both halves, in divergent code, meets the other half too
+    /// (`lower::meet`): each half reduces its own lanes and they pass each
+    /// other the result, a half with no lane there giving the identity.
+    /// Without it such a reduction is refused. The translation differs, so
+    /// the shader cache keys on it.
+    pub halves_reduce_meet: bool,
+    /// With [`Options::halves_rendezvous`]: a divergent region with cycles
+    /// meets in every block on none of them, those downstream of a cycle
+    /// too (`lower::meet`, "Wide meets"), where without it such a region
+    /// meets only before its cycles (with [`Options::halves_first_meet`])
+    /// or not at all. The translation differs, so the shader cache keys on
+    /// it.
+    pub halves_wide_meet: bool,
     /// A compute program of one dimension reads
     /// [`USER_DISPATCH_THREADS_X`]: the console never starts the lanes past
     /// a dispatch's count of threads. They leave at once where no lane
@@ -1187,6 +1216,8 @@ fn emit_pruned(
         uav_size_level0: options.uav_size_level0,
         halves_rendezvous: options.halves_rendezvous,
         halves_first_meet: options.halves_first_meet,
+        halves_reduce_meet: options.halves_reduce_meet,
+        halves_wide_meet: options.halves_wide_meet,
     };
     let (literal, limits) = (!options.disable_literal_halves, options.thread_limits);
     let (l, heap_index_sources) = match lower::lower_limited(
@@ -2977,6 +3008,53 @@ mod tests {
         part
     }
 
+    /// An input read at both center and centroid (perspective, then
+    /// linear; either read first) is declared at center, and its centroid
+    /// reads go through evalCentroid (ported from
+    /// trustno1-coder/VIctory-NVIDIA 9f155ce3d). Read at centroid alone, it
+    /// stays a plain centroid input.
+    #[test]
+    fn mixed_center_and_centroid_reads_evaluate_the_centroid() {
+        let isg1 = rows(&[("TEXCOORD", 0, false)], true);
+        let osg1 = rows(&[("SV_Target", 16, false)], false);
+        for input_addr in [1 << 1 | 1 << 2, 1 << 5 | 1 << 6] {
+            // VGPRs 0-1 hold the first enabled mode's I/J, 2-3 the second's.
+            for [first, second] in [[0u32, 2], [2, 0]] {
+                let words = [
+                    0xC810_0000 | first,       // v_interp_p1_f32 v4, i, attr0.x
+                    0xC811_0000 | (first + 1), // v_interp_p2_f32 v4, j, attr0.x
+                    0xC814_0000 | second,      // v_interp_p1_f32 v5, i, attr0.x
+                    0xC815_0000 | (second + 1), // v_interp_p2_f32 v5, j, attr0.x
+                    0xF800_180F,
+                    0x0504_0504, // exp mrt0, v4, v5, v4, v5 done vm
+                    0xBF81_0000,
+                ];
+                let out = emit_pixel(&words, vec![texcoord(false)], input_addr, &isg1, &osg1)
+                    .unwrap_or_else(|e| panic!("{input_addr:#x} {first}: {e}"));
+                #[cfg(windows)]
+                if let Some(text) = dump_dxil(&out.dxil) {
+                    assert!(text.contains("dx.op.evalCentroid.f32(i32 89"), "{text}");
+                }
+                #[cfg(not(windows))]
+                let _ = out;
+            }
+        }
+        let centroid_only = [
+            0xC808_0000u32, // v_interp_p1_f32 v2, v0, attr0.x
+            0xC809_0001,    // v_interp_p2_f32 v2, v1, attr0.x
+            0xF800_180F,
+            0x0202_0202, // exp mrt0, v2, v2, v2, v2 done vm
+            0xBF81_0000,
+        ];
+        let out = emit_pixel(&centroid_only, vec![texcoord(false)], 1 << 2, &isg1, &osg1).unwrap();
+        #[cfg(windows)]
+        if let Some(text) = dump_dxil(&out.dxil) {
+            assert!(!text.contains("dx.op.evalCentroid.f32"), "{text}");
+        }
+        #[cfg(not(windows))]
+        let _ = out;
+    }
+
     /// Attribute 0 in row 0, 16-bit (one value per dword) or not.
     fn texcoord(fp16: bool) -> crate::native::PsInput {
         crate::native::PsInput {
@@ -3160,7 +3238,10 @@ mod tests {
         if !dxc.exists() {
             return None;
         }
-        let file = std::env::temp_dir().join(format!("victory-interp-{}.dxil", std::process::id()));
+        // One file per call: tests that dump run on parallel threads.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file = std::env::temp_dir().join(format!("victory-interp-{}-{n}.dxil", std::process::id()));
         std::fs::write(&file, container).ok()?;
         let out = std::process::Command::new(dxc)
             .arg("-dumpbin")

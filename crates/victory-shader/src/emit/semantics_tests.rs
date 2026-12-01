@@ -285,6 +285,8 @@ fn lower_program(words: &[u32]) -> Result<HostShader, String> {
     let lowered = lower::lower(&lower::Parts {
         halves_rendezvous: false,
         halves_first_meet: false,
+        halves_reduce_meet: false,
+        halves_wide_meet: false,
         native: &native,
         p: &p,
         st: &st,

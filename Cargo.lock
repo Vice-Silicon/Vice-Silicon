@@ -792,6 +792,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "victory-d3d12"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+ "victory-metal",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
+name = "victory-dxgi"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-core",
+ "windows-sys",
+]
+
+[[package]]
 name = "victory-formats"
 version = "0.1.0"
 
@@ -819,6 +838,7 @@ dependencies = [
  "victory-formats",
  "victory-game",
  "victory-gpu",
+ "victory-metal",
  "victory-pipeline",
  "victory-shader",
  "windows",
@@ -889,8 +909,37 @@ version = "0.1.0"
 dependencies = [
  "miniz_oxide",
  "thiserror",
+ "victory-metal",
  "windows",
  "windows-sys",
+]
+
+[[package]]
+name = "victoryfx"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
+name = "victoryfx-unix"
+version = "0.1.0"
+dependencies = [
+ "victory-metal",
+]
+
+[[package]]
+name = "victorymsc"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
+name = "victorymsc-unix"
+version = "0.1.0"
+dependencies = [
+ "victory-shader",
 ]
 
 [[package]]

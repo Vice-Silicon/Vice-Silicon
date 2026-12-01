@@ -533,6 +533,19 @@ impl Host {
         gs: &[u8],
         ps: &[u8],
     ) -> Result<ID3D12PipelineState, String> {
+        self.pipeline_tweaked(root, vs, gs, ps, |_| {})
+    }
+
+    /// As [`Host::pipeline_gs`], with the description changed by `tweak`
+    /// (blending, say) before the pipeline is made.
+    pub fn pipeline_tweaked(
+        &self,
+        root: &ID3D12RootSignature,
+        vs: &[u8],
+        gs: &[u8],
+        ps: &[u8],
+        tweak: impl FnOnce(&mut D3D12_GRAPHICS_PIPELINE_STATE_DESC),
+    ) -> Result<ID3D12PipelineState, String> {
         let inputs = sig(vs, FourCC::ISG1)?;
         let names: Vec<CString> = inputs
             .iter()
@@ -604,6 +617,7 @@ impl Host {
             desc.DSVFormat = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
             desc.DepthStencilState.StencilEnable = true.into();
         }
+        tweak(&mut desc);
         let _guard = self.lock_warp();
         // SAFETY: the description points at live data.
         let pso = unsafe { self.device.CreateGraphicsPipelineState(&desc) };
@@ -945,6 +959,8 @@ fn fmad_probe() -> Result<HostShader, crate::ShaderError> {
         uav_size_level0: false,
         halves_rendezvous: false,
         halves_first_meet: false,
+        halves_reduce_meet: false,
+        halves_wide_meet: false,
         view_marks: false,
     })?;
     Ok(HostShader {
