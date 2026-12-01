@@ -61,6 +61,15 @@ undocumented_unsafe_blocks = "warn"
 # gigabytes of game data; keep them fast even in debug builds.
 opt-level = 2
 
+# The GPU and shader crates' native tests run CPU reference renders and
+# translations that take tens of seconds unoptimised (#631, #750); level 1
+# brings them to about a second and keeps debug builds quick to compile.
+[profile.dev.package.victory-gpu]
+opt-level = 1
+
+[profile.dev.package.victory-shader]
+opt-level = 1
+
 [profile.release]
 debug = "line-tables-only"
 
