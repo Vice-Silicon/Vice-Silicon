@@ -1436,7 +1436,8 @@ fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], selected: Option<usi
     use std::sync::Mutex;
     /// A resource's width, height and host format.
     type Shown = (u64, u32, i32);
-    static LAST: Mutex<Option<(u32, Vec<Vec<Shown>>, Option<usize>)>> = Mutex::new(None);
+    type PlaneReport = (u32, Vec<Vec<Shown>>, Option<usize>);
+    static LAST: Mutex<Option<PlaneReport>> = Mutex::new(None);
     let sizes: Vec<Vec<Shown>> = found
         .iter()
         .map(|plane| {
