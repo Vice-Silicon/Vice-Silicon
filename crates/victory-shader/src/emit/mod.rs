@@ -2991,6 +2991,53 @@ mod tests {
         part
     }
 
+    /// An input read at both center and centroid (perspective, then
+    /// linear; either read first) is declared at center, and its centroid
+    /// reads go through evalCentroid (ported from
+    /// trustno1-coder/VIctory-NVIDIA 9f155ce3d). Read at centroid alone, it
+    /// stays a plain centroid input.
+    #[test]
+    fn mixed_center_and_centroid_reads_evaluate_the_centroid() {
+        let isg1 = rows(&[("TEXCOORD", 0, false)], true);
+        let osg1 = rows(&[("SV_Target", 16, false)], false);
+        for input_addr in [1 << 1 | 1 << 2, 1 << 5 | 1 << 6] {
+            // VGPRs 0-1 hold the first enabled mode's I/J, 2-3 the second's.
+            for [first, second] in [[0u32, 2], [2, 0]] {
+                let words = [
+                    0xC810_0000 | first,       // v_interp_p1_f32 v4, i, attr0.x
+                    0xC811_0000 | (first + 1), // v_interp_p2_f32 v4, j, attr0.x
+                    0xC814_0000 | second,      // v_interp_p1_f32 v5, i, attr0.x
+                    0xC815_0000 | (second + 1), // v_interp_p2_f32 v5, j, attr0.x
+                    0xF800_180F,
+                    0x0504_0504, // exp mrt0, v4, v5, v4, v5 done vm
+                    0xBF81_0000,
+                ];
+                let out = emit_pixel(&words, vec![texcoord(false)], input_addr, &isg1, &osg1)
+                    .unwrap_or_else(|e| panic!("{input_addr:#x} {first}: {e}"));
+                #[cfg(windows)]
+                if let Some(text) = dump_dxil(&out.dxil) {
+                    assert!(text.contains("dx.op.evalCentroid.f32(i32 89"), "{text}");
+                }
+                #[cfg(not(windows))]
+                let _ = out;
+            }
+        }
+        let centroid_only = [
+            0xC808_0000u32, // v_interp_p1_f32 v2, v0, attr0.x
+            0xC809_0001,    // v_interp_p2_f32 v2, v1, attr0.x
+            0xF800_180F,
+            0x0202_0202, // exp mrt0, v2, v2, v2, v2 done vm
+            0xBF81_0000,
+        ];
+        let out = emit_pixel(&centroid_only, vec![texcoord(false)], 1 << 2, &isg1, &osg1).unwrap();
+        #[cfg(windows)]
+        if let Some(text) = dump_dxil(&out.dxil) {
+            assert!(!text.contains("dx.op.evalCentroid.f32"), "{text}");
+        }
+        #[cfg(not(windows))]
+        let _ = out;
+    }
+
     /// Attribute 0 in row 0, 16-bit (one value per dword) or not.
     fn texcoord(fp16: bool) -> crate::native::PsInput {
         crate::native::PsInput {
