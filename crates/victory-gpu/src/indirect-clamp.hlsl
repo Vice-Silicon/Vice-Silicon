@@ -56,7 +56,12 @@ uint clamped(uint at) {
         // Mesh dispatches: the console's are one-dimensional; unfilled slots
         // (`> 65535`, e.g. `0xffffffff`) run empty instead of clamping to 65535.
         uint3 raw_g = args.Load3(at);
-        uint3 g = uint3(raw_g.x, min(raw_g.y, 1u), min(raw_g.z, 1u));
+        // The console's mesh dispatches are one-dimensional: the counts after the
+        // first mean nothing, as for a direct one (`dispatch_mesh(x, 1, 1)`). The
+        // terrain's tessellation stores (n, 0, 0): multiplied out it drew nothing
+        // and the ground was shaded black (VIctory AMD 803a301, ReVIctory f165475).
+        uint one = raw_g.x > 0u ? 1u : 0u;
+        uint3 g = uint3(raw_g.x, one, one);
         if (raw_g.x > 65535u) {
             g = uint3(0u, 0u, 0u);
         }
