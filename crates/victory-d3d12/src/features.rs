@@ -56,6 +56,15 @@ pub unsafe fn check(
         D3D12_FEATURE_FORMAT_SUPPORT => fill!(D3D12_FEATURE_DATA_FORMAT_SUPPORT, |d| {
             (d.Support1, d.Support2) = format_support(d.Format);
         }),
+        // The first form as well: VIctory asks it to learn whether the
+        // card's memory is the computer's, and only then gives up host
+        // copies and textures when the Mac runs short of memory
+        // (`victory_gpu::resource::unified`).
+        D3D12_FEATURE_ARCHITECTURE => fill!(D3D12_FEATURE_DATA_ARCHITECTURE, |d| {
+            d.TileBasedRenderer = true.into();
+            d.UMA = true.into();
+            d.CacheCoherentUMA = true.into();
+        }),
         D3D12_FEATURE_ARCHITECTURE1 => fill!(D3D12_FEATURE_DATA_ARCHITECTURE1, |d| {
             d.TileBasedRenderer = true.into();
             d.UMA = true.into();
@@ -125,4 +134,38 @@ fn format_support(
             | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX;
     }
     (one, two)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_architecture_queries_say_the_memory_is_unified() {
+        let mut a = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+        // SAFETY: a structure of the type the feature names, of its size.
+        unsafe {
+            check(
+                D3D12_FEATURE_ARCHITECTURE,
+                (&raw mut a).cast(),
+                size_of_val(&a) as u32,
+            )
+        }
+        .unwrap();
+        assert!(a.UMA.as_bool() && a.CacheCoherentUMA.as_bool() && a.TileBasedRenderer.as_bool());
+        let mut a1 = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+        // SAFETY: as above.
+        unsafe {
+            check(
+                D3D12_FEATURE_ARCHITECTURE1,
+                (&raw mut a1).cast(),
+                size_of_val(&a1) as u32,
+            )
+        }
+        .unwrap();
+        assert!(a1.UMA.as_bool() && a1.CacheCoherentUMA.as_bool());
+        // A size that is not the structure's is refused.
+        // SAFETY: the size check refuses before anything is written.
+        assert!(unsafe { check(D3D12_FEATURE_ARCHITECTURE, (&raw mut a).cast(), 4) }.is_err());
+    }
 }
