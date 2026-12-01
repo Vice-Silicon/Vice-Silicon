@@ -441,6 +441,7 @@ mod cmds;
 mod debug;
 mod draw;
 pub mod dxgi;
+mod entry;
 mod exec;
 mod external;
 mod features;
