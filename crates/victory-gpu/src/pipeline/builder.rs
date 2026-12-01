@@ -92,13 +92,16 @@ fn callers() -> Vec<usize> {
 static PIPELINES: Mutex<Vec<Weak<Pending>>> = Mutex::new(Vec::new());
 
 /// The builder created pipeline `p`: it counts towards [`runs`], and is
-/// made at once (no frame's wait budget holds it back).
+/// made at once when the builder is requested (no frame's wait budget holds
+/// it back).
 pub(crate) fn note(p: &Arc<Pending>) {
     PIPELINES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(Arc::downgrade(p));
-    make::begin(p);
+    if asked() && !super::no_draws() {
+        make::begin(p);
+    }
 }
 
 /// The frame [`runs`] last decided for, and its decision.
@@ -106,7 +109,7 @@ static DECIDED: Mutex<(u64, bool)> = Mutex::new((u64::MAX, true));
 
 /// Whether the builder is asked to run (`VICTORY_BVH_BUILDER=1`); read
 /// once.
-fn asked() -> bool {
+pub(crate) fn asked() -> bool {
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| asked_value(std::env::var_os("VICTORY_BVH_BUILDER").as_deref()))
 }
@@ -118,10 +121,10 @@ fn asked_value(value: Option<&std::ffi::OsStr>) -> bool {
 /// Why the builder is held back, if it is: `made` (every pipeline has its
 /// host pipeline) and `asked` ([`asked`]).
 fn held(made: bool, asked: bool) -> Option<&'static str> {
-    if !made {
-        Some("not all its pipelines are made")
-    } else if !asked {
+    if !asked {
         Some("its lists address title memory with no host copy (VICTORY_BVH_BUILDER=1 runs it)")
+    } else if !made {
+        Some("not all its pipelines are made")
     } else {
         None
     }
@@ -211,7 +214,7 @@ mod tests {
         assert_eq!(held(true, true), None);
         assert!(held(true, false).unwrap().contains("no host copy"));
         assert!(held(false, true).unwrap().contains("not all its pipelines"));
-        assert!(held(false, false).unwrap().contains("not all its pipelines"));
+        assert!(held(false, false).unwrap().contains("no host copy"));
     }
 
     /// Pipelines are the builder's by their bytecode in its image, or by

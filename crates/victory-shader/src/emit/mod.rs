@@ -252,6 +252,8 @@ mod crosslane_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
 #[cfg(all(test, windows))]
+mod dual_source_tests;
+#[cfg(all(test, windows))]
 mod first_lane_bench;
 #[cfg(all(test, windows))]
 mod flow_tests;
@@ -284,6 +286,8 @@ mod shader;
 mod stride_tests;
 #[cfg(all(test, windows))]
 mod synthetic_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod msc_tests;
 #[cfg(test)]
 mod typed_buffer_tests;
 #[cfg(windows)]
