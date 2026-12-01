@@ -7437,9 +7437,20 @@ impl Batch {
                 }
                 *results[i].lock().unwrap_or_else(|e| e.into_inner()) = out;
             });
-            for ((shadow, _), done) in work.into_iter().zip(results) {
+            for ((shadow, ranges), done) in work.into_iter().zip(results) {
+                if ranges.as_slice().is_empty() {
+                    continue;
+                }
                 let key = std::sync::Arc::as_ptr(&shadow) as usize;
                 let (start, len) = shadow.range();
+                let (_, have) = match self.current.entry(key) {
+                    std::collections::hash_map::Entry::Vacant(vacant) => {
+                        self.extents
+                            .flushed(key, start as usize, (start + len) as usize);
+                        vacant.insert((shadow.clone(), Default::default()))
+                    }
+                    std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
+                };
                 let done = done.into_inner().unwrap_or_else(|e| e.into_inner());
                 if report_refreshes {
                     crate::shadow::note_refreshed(
@@ -7458,14 +7469,6 @@ impl Batch {
                     total_us = total_us.wrapping_add(us);
                     total += copied;
                     let (from, to) = taken(from, to, (start as usize, (start + len) as usize));
-                    let (_, have) = match self.current.entry(key) {
-                        std::collections::hash_map::Entry::Vacant(vacant) => {
-                            self.extents
-                                .flushed(key, start as usize, (start + len) as usize);
-                            vacant.insert((shadow.clone(), Default::default()))
-                        }
-                        std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
-                    };
                     have.insert(from, to, 0);
                 }
             }
@@ -7474,8 +7477,19 @@ impl Batch {
             return total;
         }
         for (shadow, ranges) in work {
+            if ranges.as_slice().is_empty() {
+                continue;
+            }
             let key = std::sync::Arc::as_ptr(&shadow) as usize;
             let (start, len) = shadow.range();
+            let (_, have) = match self.current.entry(key) {
+                std::collections::hash_map::Entry::Vacant(vacant) => {
+                    self.extents
+                        .flushed(key, start as usize, (start + len) as usize);
+                    vacant.insert((shadow.clone(), Default::default()))
+                }
+                std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
+            };
             let collected = ranges.as_slice();
             let started = std::time::Instant::now();
             let copied = shadow.update_ranges(collected);
@@ -7495,17 +7509,6 @@ impl Batch {
                 total_us = total_us.wrapping_add(us);
                 total += copied;
                 let (from, to) = taken(from, to, (start as usize, (start + len) as usize));
-                // The copy's memory joins the index as its first range
-                // joins `current`: a later title copy reaches it by its
-                // bytes.
-                let (_, have) = match self.current.entry(key) {
-                    std::collections::hash_map::Entry::Vacant(vacant) => {
-                        self.extents
-                            .flushed(key, start as usize, (start + len) as usize);
-                        vacant.insert((shadow.clone(), Default::default()))
-                    }
-                    std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
-                };
                 have.insert(from, to, 0);
             }
         }
