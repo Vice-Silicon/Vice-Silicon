@@ -465,9 +465,12 @@ fn a_section_read_through_a_buffer_over_its_own_view() {
 /// so nothing shaders wrote into it in place reached it; VIctory now
 /// leaves memory that goes in place unwatched and makes no buffer over
 /// memory that is read-only (`victory_gpu::title_memory_in_place`).
+/// With `VICTORY_D3D12_WRITABLE_ALIAS=1` the buffer is made over a
+/// writable alias of the pages (`alias`) and takes them all.
 #[test]
 fn a_wrap_over_read_only_memory_takes_no_gpu_writes() {
     let Some(g) = gpu() else { return };
+    let alias = std::env::var("VICTORY_D3D12_WRITABLE_ALIAS").is_ok_and(|v| v == "1");
     let out = g.mapped(64 * KIB as u64);
     let len = 256 * KIB;
     for (name, kind, written, read_only, takes) in [
@@ -515,7 +518,7 @@ fn a_wrap_over_read_only_memory_takes_no_gpu_writes() {
         eprintln!("{name}: the GPU wrote 0x55550005, the CPU reads {back:#x}");
         assert_eq!(
             back == 0x5555_0005,
-            takes,
+            takes || alias,
             "{name}: whether the GPU's write arrived"
         );
         write(at, 0x1000, 0x7777_0007);
