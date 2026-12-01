@@ -118,7 +118,18 @@ case "${VICTORY_HOST:-}" in
         # victory-gpu's `a_frame_of_prelude_clamps_timed`, 1.2 and 0.8 in
         # group passes).
         export VICTORY_CLAMP_GROUPS="${VICTORY_CLAMP_GROUPS:-1}"
-        echo "VICTORY_HOST=metal: D3D12 and DXGI are VIctory's own, on Metal (VICTORY_CLAMP_GROUPS=$VICTORY_CLAMP_GROUPS)" >&2
+        # Dispatches keep D3D12's barriers only, in concurrent encoders (a
+        # barrier after every dispatch, in serial encoders, drained the GPU
+        # between GTA's ~4,300 dispatches a world frame); GPU work is not
+        # labelled (VICTORY_D3D12_GPU_DEBUG=1 labels it again, to name the
+        # work that faults); indirect dispatches share their encoder; draws
+        # and dispatches go to Metal in batches. Measured on an M3 Pro with
+        # 18 GB in GTA's world: about 590 to 300 ms a frame.
+        export VICTORY_D3D12_DISPATCH_BARRIERS="${VICTORY_D3D12_DISPATCH_BARRIERS:-d3d12}"
+        export VICTORY_D3D12_GPU_DEBUG="${VICTORY_D3D12_GPU_DEBUG:-0}"
+        export VICTORY_D3D12_INDIRECT_ENCODERS="${VICTORY_D3D12_INDIRECT_ENCODERS:-0}"
+        export VICTORY_D3D12_LEAN="${VICTORY_D3D12_LEAN:-2}"
+        echo "VICTORY_HOST=metal: D3D12 and DXGI are VIctory's own, on Metal (VICTORY_CLAMP_GROUPS=$VICTORY_CLAMP_GROUPS VICTORY_D3D12_DISPATCH_BARRIERS=$VICTORY_D3D12_DISPATCH_BARRIERS VICTORY_D3D12_GPU_DEBUG=$VICTORY_D3D12_GPU_DEBUG VICTORY_D3D12_INDIRECT_ENCODERS=$VICTORY_D3D12_INDIRECT_ENCODERS VICTORY_D3D12_LEAN=$VICTORY_D3D12_LEAN)" >&2
         ;;
     *) echo "VICTORY_HOST is metal or d3d12 (the default), not $VICTORY_HOST" >&2; exit 1 ;;
 esac
