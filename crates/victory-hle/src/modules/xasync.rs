@@ -927,12 +927,15 @@ pub fn XAsyncGetResultSize(block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
         return E_INVALIDARG;
     }
     let hr = status(block);
-    // Any nonnegative completion carries a result, not just S_OK: S_FALSE
-    // is a success code too and a provider may return data with it.
-    if hr >= 0 {
-        // SAFETY: checked non-null.
-        unsafe { out.write(words(block).1.load(Ordering::Acquire)) };
-    }
+    // A payload is available only after a successful completion and
+    // before GetResult removes the call. Report zero in all other states.
+    let size = if hr >= 0 && call(block).is_some() {
+        words(block).1.load(Ordering::Acquire)
+    } else {
+        0
+    };
+    // SAFETY: checked non-null.
+    unsafe { out.write(size) };
     hr
 }
 
@@ -1559,6 +1562,8 @@ mod tests {
         );
         assert_eq!((value, used), (42, 8));
         assert!(call(&mut block).is_none(), "the call ends with its result");
+        assert_eq!(XAsyncGetResultSize(&mut block, &mut size), S_OK);
+        assert_eq!(size, 0, "the payload was already retrieved");
         XTaskQueueCloseHandle(q);
     }
 
@@ -1726,6 +1731,9 @@ mod tests {
         XAsyncCancel(&mut block);
         assert!(reuse.next_begun.load(Ordering::SeqCst));
         assert_eq!(XAsyncGetStatus(&mut block, false), E_PENDING);
+        let mut size = usize::MAX;
+        assert_eq!(XAsyncGetResultSize(&mut block, &mut size), E_PENDING);
+        assert_eq!(size, 0, "the pending call has no payload yet");
         // The canceled call's work is still queued; it runs nothing now.
         assert!(XTaskQueueDispatch(q, WORK, 0));
         assert!(!reuse.next_worked.load(Ordering::SeqCst));
@@ -1734,6 +1742,9 @@ mod tests {
 
         XAsyncCancel(&mut block);
         assert_eq!(XAsyncGetStatus(&mut block, false), E_ABORT);
+        size = usize::MAX;
+        assert_eq!(XAsyncGetResultSize(&mut block, &mut size), E_ABORT);
+        assert_eq!(size, 0, "the canceled call has no payload");
         XTaskQueueCloseHandle(q);
     }
 
