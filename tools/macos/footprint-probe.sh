@@ -36,3 +36,7 @@ while kill -0 "$RUN" 2>/dev/null; do
     sleep 0.2
 done
 wait "$RUN"
+if [ "$n" -eq 1 ]; then
+    echo "no footprint samples for footprint_probe::$TEST; check the probe name and Wine output" >&2
+    exit 1
+fi
