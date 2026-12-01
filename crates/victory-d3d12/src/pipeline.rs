@@ -40,11 +40,16 @@ pub(crate) fn compute(
     let started = std::time::Instant::now();
     // The Metal function has the entry point's name: the first of the
     // candidates the library has (`main` for our translations).
-    let mut made: Result<Handle, &'static str> = Err("no entry point");
+    let archived = archive::on(gpu);
+    let mut made: Result<Handle, String> = Err("no entry point".to_string());
     for name in entry::candidates(dxil) {
-        made = gpu
-            .wm
-            .compute_pipeline(gpu.device, &converted.metallib, &name);
+        made = match archived {
+            Some(msc) => archive::compute(msc, gpu, &converted.metallib, &name),
+            None => gpu
+                .wm
+                .compute_pipeline(gpu.device, &converted.metallib, &name)
+                .map_err(str::to_string),
+        };
         if made.is_ok() {
             break;
         }

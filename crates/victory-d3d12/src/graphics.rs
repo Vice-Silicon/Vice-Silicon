@@ -915,7 +915,7 @@ fn geometry_pipeline(
             params.stage_in_library = s;
             params.fragment = f.unwrap_or(0);
             // SAFETY: our device, libraries and function, live.
-            unsafe { msc.render_pipeline(&mut params) }
+            unsafe { archive::render(gpu, msc, &mut params) }
         }
         (_, Err(why)) => Err(why.to_string()),
         _ => Err("a metallib was refused".to_string()),
@@ -1005,7 +1005,7 @@ impl Graphics {
             p.layouts = i as u32 + 1;
         }
         // SAFETY: our device and functions, live.
-        let pso = unsafe { msc.render_pipeline(&mut p) }?;
+        let pso = unsafe { archive::render(gpu, msc, &mut p) }?;
         variants.insert(strides.to_vec(), pso);
         Ok((pso, true))
     }
