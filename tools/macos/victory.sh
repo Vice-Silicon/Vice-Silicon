@@ -173,7 +173,8 @@ wide_lists() {
     [ "${VICTORY_WIDE_LISTS:-1}" != 0 ] || return 0
     [ -z "${VICTORY_PATCH_WIDE:-}" ] && [ -z "${VICTORY_PATCH_WIDE_DIR:-}" ] || return 0
     case " $* " in *" --execute "*) ;; *) return 0 ;; esac
-    config="${VICTORY_CONFIG:-$caller/victory.toml}"
+    # Wine launches from ROOT, so its default config is in this checkout.
+    config="${VICTORY_CONFIG:-$ROOT/victory.toml}"
     if [ -n "${VICTORY_CACHE_DIR:-}" ] || { [ -f "$config" ] && grep -Eq '^[[:space:]]*cache_dir[[:space:]]*=' "$config"; }; then
         echo "wide-store lists: the cache is moved; make them with cargo xtask wide-stores --cache <cache_dir as a Mac path>" >&2
         return 0
