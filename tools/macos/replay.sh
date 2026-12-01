@@ -13,21 +13,25 @@
 set -e
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
+TARGET=x86_64-pc-windows-gnullvm
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 WINE="${WINE:-$HOME/Library/Caches/victory-macos/target/wine-cx/bin/wine}"
 [ -x "$WINE" ] || { echo "no Wine at $WINE: run tools/macos/build-crossover-wine.sh first" >&2; exit 1; }
 [ $# -ge 1 ] || { echo "usage: tools/macos/replay.sh <capture folder> [replay arguments]" >&2; exit 1; }
 if [ "${VICTORY_DIAGNOSTICS:-0}" = 1 ]; then
-    cargo build --quiet --release -p victory --features diagnostics --target x86_64-pc-windows-gnullvm
+    cargo build --quiet --release -p victory --features diagnostics --target "$TARGET"
 else
-    cargo build --quiet --release -p victory --target x86_64-pc-windows-gnullvm
+    cargo build --quiet --release -p victory --target "$TARGET"
 fi
+# Ask Cargo where it built the executable, just as the main launcher does.
+metadata=$(cargo metadata --format-version 1 --no-deps)
+target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directory raw -o - -)
+EXE="$target_dir/$TARGET/release/victory.exe"
 export WINEPREFIX="${WINEPREFIX:-$ROOT/target/wineprefix-replay}"
 export WINEDEBUG="${WINEDEBUG:--all}"
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
 export ROSETTA_ADVERTISE_AVX=1
 # An argument that is an absolute macOS path becomes a Z: path.
-EXE="$ROOT/target/x86_64-pc-windows-gnullvm/release/victory.exe"
 set -- replay "$@"
 n=$#
 while [ "$n" -gt 0 ]; do
