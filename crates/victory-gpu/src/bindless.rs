@@ -1163,6 +1163,37 @@ impl Viewed {
         }
     }
 
+    /// Removes any previous bindless tracking for `slots` without resolving
+    /// views or allocating. Used when GPU heap translation takes over aliased
+    /// constant buffer views that never need CPU-side shadow refreshes.
+    #[cfg(windows)]
+    pub(crate) fn clear_batch(&self, slots: &[u32]) {
+        if slots.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.slots.is_empty() {
+            return;
+        }
+        let (mut unordered_changed, mut hulls_changed) = (false, false);
+        for &index in slots {
+            if let Some(old) = inner.slots.remove(&index) {
+                inner.wrote_change(index, 1, false);
+                let (u, h) = inner.count(Some(index), &old, false);
+                unordered_changed |= u;
+                hulls_changed |= h;
+            }
+        }
+        if hulls_changed {
+            self.hull_generation.fetch_add(1, Release);
+        }
+        if unordered_changed
+            && let Some(fast) = &self.fast
+        {
+            fast.invalidate();
+        }
+    }
+
     /// Active buffer range `(copy_ptr, address, len, uav)` recorded for slot
     /// `index`, if it currently holds a buffer view (tests).
     #[cfg(test)]

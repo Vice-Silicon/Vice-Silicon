@@ -13,6 +13,8 @@ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, T
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
+pub(crate) mod gpu;
+#[cfg(windows)]
 pub(crate) mod host;
 // Also built for tests, which run where `host` cannot.
 #[cfg(any(windows, test))]
@@ -68,6 +70,10 @@ pub(crate) struct Heap {
     /// copies descriptors into it itself, as bytes (`sync_heaps`).
     #[cfg(windows)]
     written: Option<crate::watch::Tracked>,
+    /// GPU-visible backing of this heap's title record memory for
+    /// `VICTORY_GPU_HEAPS=1` (`VictoryTranslateHeapAhead`).
+    #[cfg(windows)]
+    gpu_records: std::sync::OnceLock<Option<gpu::RecordsBacking>>,
 }
 
 #[cfg(windows)]
@@ -143,6 +149,21 @@ impl Heap {
     #[cfg(windows)]
     pub(crate) fn made_host(&self) -> Option<&host::HostHeap> {
         self.host.get()?.as_ref()
+    }
+
+    /// GPU VA of this heap's title descriptor record memory for
+    /// `VICTORY_GPU_HEAPS=1`, lazily wrapped on first sync.
+    #[cfg(windows)]
+    pub(crate) fn gpu_records_va(&self) -> Option<u64> {
+        if self.desc.kind != VIEWS_KIND || !gpu::enabled() {
+            return None;
+        }
+        let step = u64::from(increment(self.desc.kind)?);
+        let size = step.checked_mul(u64::from(self.desc.count))?;
+        self.gpu_records
+            .get_or_init(|| gpu::RecordsBacking::wrap(self.start, size))
+            .as_ref()
+            .map(gpu::RecordsBacking::gpu)
     }
 }
 
@@ -365,6 +386,8 @@ pub(crate) fn log_sync(frames: f64) {
         ms(s[23]),
         ms(s[6].saturating_sub(s[15] + s[16] + s[17] + s[18] + s[19] + s[21] + s[22] + s[23])),
     );
+    #[cfg(windows)]
+    gpu::log_stats(frames);
 }
 
 /// `VICTORY_VIEW_PROBE=1` (off by default): counts views a heap sync
@@ -539,12 +562,15 @@ pub(crate) fn sync_heaps() {
     };
     // Makes what a heap's pages gathered (batched syncs), timed as checking
     // slots, as when each page made its own.
-    let make =
-        |host: &host::HostHeap, gathered: &mut Vec<(u32, [u32; 3])>, start: u64, step: u64| {
-            let making = std::time::Instant::now();
-            host.make_gathered(gathered, start, step);
-            sync_stat(SyncStat::CheckUs, making.elapsed().as_micros() as u64);
-        };
+    let make = |heap: &Heap,
+                host: &host::HostHeap,
+                gathered: &mut Vec<(u32, [u32; 3])>,
+                start: u64,
+                step: u64| {
+        let making = std::time::Instant::now();
+        host.make_gathered_with_gpu(gathered, start, step, heap.gpu_records_va());
+        sync_stat(SyncStat::CheckUs, making.elapsed().as_micros() as u64);
+    };
 
     const SUB_PAGE: usize = 4 << 10;
     let page_size = crate::watch::PAGE;
@@ -617,7 +643,7 @@ pub(crate) fn sync_heaps() {
                 }
                 // A batch's worth made while the heap is held alive here.
                 if gathered.len() >= batch_slots {
-                    make(host, &mut gathered, start, step);
+                    make(heap, host, &mut gathered, start, step);
                 }
             }
         }
@@ -632,7 +658,7 @@ pub(crate) fn sync_heaps() {
             if let Some(heap) = listed
                 && let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind))
             {
-                make(host, &mut gathered, start, u64::from(step));
+                make(heap, host, &mut gathered, start, u64::from(step));
             }
             gathered.clear();
         }
@@ -1960,6 +1986,8 @@ pub(crate) extern "system" fn create_heap(
         written: (placed && visible)
             .then(|| crate::watch::track(start as usize, size as usize, true))
             .flatten(),
+        #[cfg(windows)]
+        gpu_records: std::sync::OnceLock::new(),
     });
     #[cfg(windows)]
     let at = std::ptr::from_ref::<Heap>(&heap) as usize;

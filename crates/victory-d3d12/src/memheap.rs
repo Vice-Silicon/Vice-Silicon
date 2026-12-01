@@ -28,7 +28,8 @@ const PAGE: usize = 4096;
 /// The most a heap opened at an address covers.
 const MOST: usize = 4 << 30;
 
-/// A heap over existing memory, from `cpu`.
+/// A heap over existing memory, from `cpu`, or over a shared Metal buffer
+/// allocated by `CreateHeap` (`owned_wrap != 0`).
 #[implement(ID3D12Heap)]
 pub struct MemHeap {
     pub(crate) device: ID3D12Device2,
@@ -36,6 +37,18 @@ pub struct MemHeap {
     pub(crate) cpu: usize,
     /// Which heap it is: buffers placed in one share its wrapped ranges.
     id: usize,
+    /// Wrap key owned by this heap itself (from `CreateHeap`), released on Drop.
+    owned_wrap: usize,
+}
+
+impl Drop for MemHeap {
+    fn drop(&mut self) {
+        if self.owned_wrap != 0
+            && let Some(g) = gpu()
+        {
+            unwrap(g, self.owned_wrap);
+        }
+    }
 }
 
 /// The next heap's, and wrapped range's, number.
@@ -94,6 +107,72 @@ pub(crate) fn open(
         },
         cpu: a,
         id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        owned_wrap: 0,
+    }
+    .into())
+}
+
+/// A CPU-visible buffer heap created via `ID3D12Device::CreateHeap`, backed by
+/// a shared `MTLBuffer` so `CreatePlacedResource` + `Map` + `mach_vm_remap`
+/// (`VICTORY_PHYSICAL_TILES=1`) work with zero copy on UMA.
+pub(crate) fn create(
+    gpu: &'static Gpu,
+    device: ID3D12Device2,
+    desc: &D3D12_HEAP_DESC,
+) -> windows_core::Result<ID3D12Heap> {
+    let props = desc.Properties;
+    let cpu_visible = match props.Type {
+        D3D12_HEAP_TYPE_UPLOAD | D3D12_HEAP_TYPE_READBACK => true,
+        D3D12_HEAP_TYPE_CUSTOM => matches!(
+            props.CPUPageProperty,
+            D3D12_CPU_PAGE_PROPERTY_WRITE_BACK | D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE
+        ),
+        _ => false,
+    };
+    let allow_buffers = (desc.Flags.0 & D3D12_HEAP_FLAG_DENY_BUFFERS.0) == 0;
+    if !cpu_visible || !allow_buffers || desc.SizeInBytes == 0 {
+        return Err(E_NOTIMPL.into());
+    }
+    let len = (desc.SizeInBytes as usize).next_multiple_of(PAGE);
+    let (buffer, va, cpu) = gpu
+        .wm
+        .new_buffer(gpu.device, len as u64, victory_metal::STORAGE_SHARED)
+        .ok_or(windows_core::Error::from(E_OUTOFMEMORY))?;
+    // SAFETY: newly allocated shared buffer of `len` bytes.
+    unsafe { std::ptr::write_bytes(cpu, 0, len) };
+    let cpu_addr = cpu as usize;
+    BUFFERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(va, (len as u64, buffer));
+    buffers_changed();
+    BUFFER_CPU
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(va, cpu_addr);
+    residency::add(buffer);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let key = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    WRAPS.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        key,
+        Wrap {
+            cpu: cpu_addr,
+            len,
+            heap: id,
+            buffer,
+            gpu: va,
+            refs: 1,
+            alias: 0,
+        },
+    );
+    let mut heap_desc = *desc;
+    heap_desc.SizeInBytes = len as u64;
+    Ok(MemHeap {
+        device,
+        desc: heap_desc,
+        cpu: cpu_addr,
+        id,
+        owned_wrap: key,
     }
     .into())
 }

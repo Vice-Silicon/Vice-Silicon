@@ -489,8 +489,18 @@ impl ID3D12Device_Impl for Device_Impl {
         riid: *const windows_core::GUID,
         ppvheap: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
-        stub("ID3D12Device::CreateHeap");
-        Err(E_NOTIMPL.into())
+        // SAFETY: by the caller.
+        let desc = unsafe { pdesc.as_ref() }
+            .copied()
+            .ok_or(windows_core::Error::from(E_INVALIDARG))?;
+        match memheap::create(self.gpu, self.device2(), &desc) {
+            Ok(heap) => hand_out(heap, riid, ppvheap),
+            Err(e) if e.code() == E_NOTIMPL => {
+                stub("ID3D12Device::CreateHeap");
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
     }
     fn CreatePlacedResource(
         &self,

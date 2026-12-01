@@ -2420,6 +2420,39 @@ pub(crate) fn has_aliased_overlap(start: u64, end: u64) -> bool {
     map.range(start..end).next().is_some()
 }
 
+/// The aliased zero-copy [`Shadow`] wholly covering `[start, end)`, if any.
+pub(crate) fn find_aliased_covering(start: u64, end: u64) -> Option<Arc<Shadow>> {
+    if end <= start || ALIASED_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let map = ALIASED.read().unwrap_or_else(|e| e.into_inner());
+    find_covering_in_map(&map, ALIASED_SPAN.load(Ordering::Relaxed), start, end).cloned()
+}
+
+/// Sorted, disjoint `(start, end, gpu)` tuples for every live zero-copy
+/// `ALIASED` region, ready for `VictoryTranslateHeapAhead` (`HeapRange`).
+pub(crate) fn aliased_heap_ranges() -> Vec<(u64, u64, u64)> {
+    if ALIASED_COUNT.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    let map = ALIASED.read().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<(u64, u64, u64)> = Vec::with_capacity(map.len());
+    for (&start, sh) in map.iter() {
+        let end = start.saturating_add(sh.len);
+        if end <= start || sh.gpu == 0 {
+            continue;
+        }
+        // `ALIASED` regions are non-overlapping; skip any unexpected overlap so
+        // binary search in `heap_translate` stays strictly ordered and disjoint.
+        if let Some(&(_, prev_end, _)) = out.last()
+            && start < prev_end
+        {
+            continue;
+        }
+        out.push((start, end, sh.gpu));
+    }
+    out
+}
 pub(crate) fn register_aliased(shadow: Arc<Shadow>) {
     ALIASED_SPAN.fetch_max(shadow.len, Ordering::Relaxed);
     let mut map = ALIASED.write().unwrap_or_else(|e| e.into_inner());
