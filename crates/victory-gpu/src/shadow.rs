@@ -2977,14 +2977,212 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
 /// culled). Such a view gets a copy of its own bytes, starting at its
 /// address (`true` with it), which lives while a heap slot made from the
 /// view or a list holds it.
+///
+/// What it found is remembered per thread ([`view_copy_cache_on`]).
 pub(crate) fn for_view(address: u64, len: u64, element: u64) -> Option<(Arc<Shadow>, bool)> {
+    let cached = view_copy_cache_on();
+    let epoch = if cached { lookup_epoch() } else { 0 };
+    if cached
+        && let Some(hit) =
+            VIEW_COPIES.with(|c| c.borrow_mut().as_mut()?.get(epoch, address, len, element))
+    {
+        return Some(hit);
+    }
     let shadow = find(address, len)?;
     if element == 0 || shadow.offset(address).is_multiple_of(element) {
+        if cached {
+            remember_view_copy(epoch, address, len, element, &shadow, None);
+        }
         return Some((shadow, false));
     }
     #[cfg(feature = "diagnostics")]
     VIEWS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    exact(address, len, element).map(|s| (s, true))
+    let copy = exact(address, len, element)?;
+    if cached {
+        remember_view_copy(epoch, address, len, element, &copy, Some(&shadow));
+    }
+    Some((copy, true))
+}
+
+/// Whether [`for_view`] remembers what it found per thread
+/// (`VICTORY_VIEW_COPY_CACHE=0` turns it off): a view's copy is the same
+/// while no title buffer came or went ([`lookup_epoch`]) and the copy
+/// lives, and finding it again takes the buffer lookup and, for a view off
+/// its buffer's elements, the lock of the views' own copies ([`EXACT`]),
+/// which every thread translating lists takes for every buffer view a
+/// draw's tables read (`descriptor::host::view_copy`).
+fn view_copy_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on_by_default("VICTORY_VIEW_COPY_CACHE"))
+}
+
+/// A view's copy found by [`for_view`]: its bytes and element, the copy, and
+/// the title buffer's copy the lookup found (and marked used) for one off
+/// its elements, marked used again once a frame ([`Shadow::touch`]).
+#[derive(Default)]
+struct ViewCopySlot {
+    address: u64,
+    len: u64,
+    element: u64,
+    copy: std::sync::Weak<Shadow>,
+    /// Off its buffer's elements: the copy is its own, true for the caller.
+    own: bool,
+    base: std::sync::Weak<Shadow>,
+    /// The frame `base` was last marked used in.
+    touched: u64,
+}
+
+/// [`for_view`]'s finds on this thread: sets of two ways, by view.
+struct ViewCopies {
+    epoch: u64,
+    /// Something was remembered since the slots were last cleared.
+    dirty: bool,
+    slots: Box<[[ViewCopySlot; 2]]>,
+    /// Asks and hits since they were last added to [`VIEW_COPY_COUNTS`].
+    asks: u64,
+    hits: u64,
+}
+
+const VIEW_COPY_SETS: usize = 2048;
+
+/// Asks of [`for_view`]'s per-thread cache and its hits (the bench).
+static VIEW_COPY_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+std::thread_local! {
+    static VIEW_COPIES: std::cell::RefCell<Option<ViewCopies>> = const { std::cell::RefCell::new(None) };
+}
+
+impl ViewCopies {
+    fn new(epoch: u64) -> Self {
+        let slots = std::iter::repeat_with(Default::default)
+            .take(VIEW_COPY_SETS)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            epoch,
+            dirty: false,
+            slots,
+            asks: 0,
+            hits: 0,
+        }
+    }
+
+    fn count(&mut self, hit: bool) {
+        self.asks += 1;
+        self.hits += u64::from(hit);
+        // Added up now and then: a counter every translating thread adds to
+        // at every view would be a line they fight over.
+        if self.asks >= 1024 {
+            VIEW_COPY_COUNTS[0].fetch_add(self.asks, Ordering::Relaxed);
+            VIEW_COPY_COUNTS[1].fetch_add(self.hits, Ordering::Relaxed);
+            (self.asks, self.hits) = (0, 0);
+        }
+    }
+
+    fn get(
+        &mut self,
+        epoch: u64,
+        address: u64,
+        len: u64,
+        element: u64,
+    ) -> Option<(Arc<Shadow>, bool)> {
+        if self.epoch != epoch {
+            // Title buffers came or went: all found again.
+            if self.dirty {
+                for pair in self.slots.iter_mut() {
+                    *pair = Default::default();
+                }
+                self.dirty = false;
+            }
+            self.epoch = epoch;
+            self.count(false);
+            return None;
+        }
+        let set = view_copy_set(address, len, element);
+        let found = (0..2).find_map(|way| {
+            let slot = &mut self.slots[set][way];
+            if (slot.address, slot.len, slot.element) != (address, len, element) {
+                return None;
+            }
+            let found = slot.copy.upgrade().and_then(|copy| {
+                if !slot.own {
+                    // As `find` marks what it finds.
+                    copy.touch();
+                    return Some((copy, false));
+                }
+                let frame = crate::queue::presented();
+                if slot.touched != frame {
+                    slot.base.upgrade()?.touch();
+                    slot.touched = frame;
+                }
+                Some((copy, true))
+            });
+            if found.is_none() {
+                *slot = ViewCopySlot::default();
+            }
+            found.map(|f| (f, way))
+        });
+        if let Some((_, 1)) = found {
+            self.slots[set].swap(0, 1);
+        }
+        self.count(found.is_some());
+        found.map(|(f, _)| f)
+    }
+}
+
+fn view_copy_set(address: u64, len: u64, element: u64) -> usize {
+    let mut h = address ^ len.rotate_left(23) ^ element.rotate_left(47);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    (h as usize) & (VIEW_COPY_SETS - 1)
+}
+
+/// Remembers `copy` as what [`for_view`] found for the view in this thread's
+/// cache; `base`: the title buffer's copy, for one off its elements.
+fn remember_view_copy(
+    epoch: u64,
+    address: u64,
+    len: u64,
+    element: u64,
+    copy: &Arc<Shadow>,
+    base: Option<&Arc<Shadow>>,
+) {
+    VIEW_COPIES.with(|c| {
+        let mut c = c.borrow_mut();
+        let cache = c.get_or_insert_with(|| ViewCopies::new(epoch));
+        if cache.epoch != epoch {
+            // Found under another epoch than the cache's: not kept.
+            return;
+        }
+        let slot = ViewCopySlot {
+            address,
+            len,
+            element,
+            copy: Arc::downgrade(copy),
+            own: base.is_some(),
+            base: base.map(Arc::downgrade).unwrap_or_default(),
+            touched: crate::queue::presented(),
+        };
+        let pair = &mut cache.slots[view_copy_set(address, len, element)];
+        if (pair[0].address, pair[0].len, pair[0].element) == (address, len, element) {
+            pair[0] = slot;
+        } else {
+            pair[1] = std::mem::replace(&mut pair[0], slot);
+        }
+        cache.dirty = true;
+    });
+}
+
+/// [`for_view`]'s per-thread cache since the last call: hits and asks
+/// (counted in batches of a thousand a thread).
+#[cfg(test)]
+fn take_view_copy_cache() -> (u64, u64) {
+    let asks = VIEW_COPY_COUNTS[0].swap(0, Ordering::Relaxed);
+    let hits = VIEW_COPY_COUNTS[1].swap(0, Ordering::Relaxed);
+    (hits, asks)
 }
 
 /// Asks for, and copies made of, views off their copy's elements, the
@@ -3803,6 +4001,8 @@ pub(crate) fn near(va: u64) -> String {
 mod arena_tests;
 #[cfg(test)]
 mod parallel_copy_tests;
+#[cfg(test)]
+mod view_copy_tests;
 #[cfg(test)]
 mod snapshot_bench;
 #[cfg(test)]
