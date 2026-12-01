@@ -930,7 +930,8 @@ unsafe fn thrown(p: &[usize]) -> String {
 }
 
 /// What a breakpoint at `at` is, if it is the title's allocators'
-/// out-of-memory stop ([`crate::target_pool::describe_stop`]).
+/// out-of-memory stop or its render targets' layout out of shared pages
+/// ([`crate::target_pool::describe_stop`], `describe_pages_stop`).
 fn out_of_memory(at: usize, context: &CONTEXT) -> Option<String> {
     use std::sync::atomic::Ordering::Relaxed;
     let (base, end) = IMAGE_BASES
@@ -939,7 +940,12 @@ fn out_of_memory(at: usize, context: &CONTEXT) -> Option<String> {
         .map(|(b, e)| (b.load(Relaxed), e.load(Relaxed)))
         .find(|&(b, e)| b != 0 && (b..e).contains(&at))?;
     // SAFETY: a title image noted when it was mapped, mapped for the run.
-    unsafe { crate::target_pool::describe_stop(at, base, end, context.Rbx, context.Rdi, context.Rsi) }
+    unsafe {
+        crate::target_pool::describe_stop(at, base, end, context.Rbx, context.Rdi, context.Rsi)
+            .or_else(|| {
+                crate::target_pool::describe_pages_stop(at, base, end, context.Rax, context.Rcx)
+            })
+    }
 }
 
 /// # Safety

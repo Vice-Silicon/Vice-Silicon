@@ -203,7 +203,12 @@ pub fn asked_upscaler() -> Option<u32> {
 /// FidelityFX (7) at 1.0 on Series X and 2/3 on Series S. Without
 /// `upscaler` Series X picks its own; Series S picks by a flag of the
 /// title's, so the larger of the two is given.
-pub fn render_size(output: Asked, upscaler: Option<u32>, own: Option<f32>, series_s: bool) -> (u32, u32) {
+pub fn render_size(
+    output: Asked,
+    upscaler: Option<u32>,
+    own: Option<f32>,
+    series_s: bool,
+) -> (u32, u32) {
     let (w, h) = match output {
         Asked::Size(size) => size,
         Asked::Title => MODES[MODES.len() - 1],
@@ -568,7 +573,10 @@ mod tests {
         assert_eq!(render_size(four_k, None, Some(1.0), true), (3840, 2160));
         // The title's own output size: at most its largest mode.
         assert_eq!(render_size(Asked::Title, None, None, false), (2560, 1440));
-        assert_eq!(render_size(Asked::Size((1280, 720)), None, None, false), (853, 480));
+        assert_eq!(
+            render_size(Asked::Size((1280, 720)), None, None, false),
+            (853, 480)
+        );
     }
 
     /// Without the switch, the output size is 1280x720 on a Mac and the

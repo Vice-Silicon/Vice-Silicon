@@ -176,7 +176,11 @@ pub fn run(
         // The render target pool follows the render size, on the console the
         // title is told it runs on (victory_loader::target_pool).
         unsafe {
-            victory_loader::resolution::apply_asked(image.base(), size, matches!(console, Console::SeriesS))
+            victory_loader::resolution::apply_asked(
+                image.base(),
+                size,
+                matches!(console, Console::SeriesS),
+            )
         };
         // Independent opt-in graphics experiments. These patch the live
         // image only, after build/signature checks and before any title TLS

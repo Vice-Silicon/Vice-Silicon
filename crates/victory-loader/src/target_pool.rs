@@ -10,12 +10,12 @@
 //! creates itself are placed in: render targets, depth, the upscaler's
 //! inputs. The sizes are the console's and do not follow the render size:
 //! Series X ships rendering 2560x1440 for a 3840x2160 output. Rendering
-//! 3840x2160 (`VICTORY_UPSCALER=7 VICTORY_FFX_SCALE=1.0`, or
-//! `VICTORY_RENDER_SCALE=1.0`) makes every render-size target 2.25 times
-//! as large, the pool runs out while the targets are made, and the title
-//! stops at its allocators' out-of-memory breakpoint (+0x2219650; run
-//! mt376: 33,423,360 bytes asked, a 3840x2176 target of four bytes a
-//! pixel).
+//! 3840x2160 (`VICTORY_UPSCALER=7` on Series X, whose FidelityFX renders at
+//! the output size, or `VICTORY_RENDER_SCALE=1.0`) makes every render-size
+//! target 2.25 times as large, the pool runs out while the targets are
+//! made, and the title stops at its allocators' out-of-memory breakpoint
+//! (+0x2219650; in one run 33,423,360 bytes were asked, a 3840x2176 target
+//! of four bytes a pixel).
 //!
 //! Here the pool's size in that table grows with the pixels rendered,
 //! before the title reads it. The allocator keeps offsets and sizes in 32
@@ -24,8 +24,23 @@
 //! `XMemVirtualAlloc`, which VIctory does not budget; untouched pages cost
 //! no memory on the host.
 //!
-//! Only offsets and the sizes compared are stored here
-//! (docs/asset-policy.md).
+//! **The targets' shared pages.** Behind that stop is a second one
+//! (+0x2473e88). The render targets of a frame that are not alive at
+//! the same time share physical pages: the title lays them out by their
+//! lifetimes (+0x2473e20) over a set of 64 KiB pages it allocates once
+//! (`XMemAllocatePhysicalPages`, +0x5eb2780, the count from +0x1d488a0:
+//! 0x2c60 pages, 710 MiB, on Series X; 0x1290, 297 MiB, on Series S), and
+//! traps when the layout needs more than there are: 1,294 MiB for
+//! 3840x2160 on Series X. The page numbers go into an array in the title's
+//! data (+0x75eaee0) with room for 0x4000 of them (1,024 MiB; the next
+//! variable follows). So the count grows with the pixels rendered like the
+//! pool, and past 0x4000 pages the four places that name the array
+//! (+0x2473fa1, +0x2474079, +0x24740ec, +0x5eb278d) are pointed at an array
+//! of ours near the image. The count is shifted to bytes in 32 bits, so
+//! 0xffff pages is the most (`VICTORY_TARGET_PAGES_MB`).
+//!
+//! Only offsets, the sizes and the short byte patterns compared are stored
+//! here (docs/asset-policy.md).
 
 use crate::resolution::Site;
 
@@ -87,7 +102,9 @@ pub fn asked(value: Option<&str>) -> Result<Asked, &'static str> {
     match value.trim().parse::<u64>() {
         Ok(0) => Ok(Asked::Console),
         Ok(mb) if mb * MIB <= LARGEST => Ok(Asked::Size(mb * MIB)),
-        _ => Err("expected MiB, 1 to 4095 (the title's allocator counts in 32 bits), or 0 for the console's size"),
+        _ => Err(
+            "expected MiB, 1 to 4095 (the title's allocator counts in 32 bits), or 0 for the console's size",
+        ),
     }
 }
 
@@ -137,6 +154,8 @@ pub unsafe fn apply_asked(base: usize, size: usize, series_s: bool, render: (u32
         );
         Asked::Auto
     });
+    // SAFETY: the caller's promise.
+    unsafe { apply_pages(base, size, series_s, render) };
     let pool = if series_s { &SERIES_S } else { &SERIES_X };
     let Some(bytes) = wanted(pool, asked, render) else {
         return;
@@ -148,7 +167,9 @@ pub unsafe fn apply_asked(base: usize, size: usize, series_s: bool, render: (u32
     let (cw, ch) = pool.renders;
     let why = match asked {
         Asked::Size(_) => "VICTORY_TARGET_POOL_MB".to_owned(),
-        _ => format!("rendering {w}x{h}, the console {cw}x{ch}; VICTORY_TARGET_POOL_MB=<MiB> sets it, 0 leaves it"),
+        _ => format!(
+            "rendering {w}x{h}, the console {cw}x{ch}; VICTORY_TARGET_POOL_MB=<MiB> sets it, 0 leaves it"
+        ),
     };
     match done {
         Patched::Done => {
@@ -162,6 +183,230 @@ pub unsafe fn apply_asked(base: usize, size: usize, series_s: bool, render: (u32
         "target pool    {mb} MiB for the console's {console_mb} ({why}) at title+{:#x}: {done:?}",
         pool.site.at
     );
+}
+
+/// 64 KiB, the size of one of the title's physical pages.
+const PAGE: u64 = 1 << 16;
+
+/// +0x1d488a0 from +0x1d488ac: the count of the targets' shared pages,
+/// 0x1290 on Series S and 0x2c60 on Series X, and its shift to bytes for the
+/// allocation.
+pub const PAGES: Site = Site {
+    at: 0x1d488ac,
+    what: "render targets' shared pages",
+    bytes: &[
+        0xb8, 0x90, 0x12, 0x00, 0x00, // mov eax, 1290h (Series S)
+        0xbe, 0x60, 0x2c, 0x00, 0x00, // mov esi, 2C60h (Series X)
+        0x48, 0x0f, 0x45, 0xf0, // cmovne rsi, rax
+        0x89, 0xf1, 0xc1, 0xe1, 0x10, // mov ecx, esi ; shl ecx, 16
+    ],
+};
+
+/// The consoles' counts in [`PAGES`]: (Series X, Series S).
+pub const CONSOLE_PAGES: (u32, u32) = (0x2c60, 0x1290);
+
+/// The most pages: their bytes are counted in 32 bits.
+pub const MOST_PAGES: u32 = 0xffff;
+
+/// The title's array of the pages' numbers and the room it has.
+pub const PAGE_ARRAY: usize = 0x75eaee0;
+pub const PAGE_ARRAY_ROOM: u32 = 0x4000;
+
+/// The places that name [`PAGE_ARRAY`]: `lea r11, [array]` three times in
+/// the layout (+0x2473e20) and `lea r8, [array]` where the pages are
+/// allocated.
+pub const PAGE_ARRAY_SITES: [Site; 4] = [
+    Site {
+        at: 0x2473fa1,
+        what: "render targets' page array (layout)",
+        bytes: &[0x4c, 0x8d, 0x1d, 0x38, 0x6f, 0x17, 0x05],
+    },
+    Site {
+        at: 0x2474079,
+        what: "render targets' page array (layout, after a mapping)",
+        bytes: &[0x4c, 0x8d, 0x1d, 0x60, 0x6e, 0x17, 0x05],
+    },
+    Site {
+        at: 0x24740ec,
+        what: "render targets' page array (layout, next target)",
+        bytes: &[0x4c, 0x8d, 0x1d, 0xed, 0x6d, 0x17, 0x05],
+    },
+    Site {
+        at: 0x5eb278d,
+        what: "render targets' page array (allocation)",
+        bytes: &[0x4c, 0x8d, 0x05, 0x4c, 0x87, 0x73, 0x01],
+    },
+];
+
+/// `VICTORY_TARGET_PAGES_MB=<MiB>`: 1 to 4095, or `0` for the console's
+/// count; as [`asked`], in pages of 64 KiB.
+pub fn asked_pages(value: Option<&str>) -> Result<Asked, &'static str> {
+    asked(value).map_err(|_| "expected MiB, 1 to 4095 (the title counts their bytes in 32 bits), or 0 for the console's")
+}
+
+/// The pages for rendering `render` where the console has `console` pages
+/// for rendering `renders`: in proportion to the pixels, at most
+/// [`MOST_PAGES`]; `None` when that is not more than the console renders.
+/// A 3840x2160 render on Series X needed 1.82 times the console's pages
+/// for 2.25 times the pixels.
+pub fn grown_pages(console: u32, renders: (u32, u32), render: (u32, u32)) -> Option<u32> {
+    let pixels = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+    let (now, was) = (pixels(render), pixels(renders));
+    if now <= was {
+        return None;
+    }
+    let pages = (u64::from(console) * now).div_ceil(was);
+    Some(pages.min(u64::from(MOST_PAGES)) as u32)
+}
+
+/// The count to write for `asked`, if any ([`wanted`], for the pages).
+pub fn wanted_pages(
+    console: u32,
+    renders: (u32, u32),
+    asked: Asked,
+    render: (u32, u32),
+) -> Option<u32> {
+    match asked {
+        Asked::Auto => grown_pages(console, renders, render),
+        Asked::Console => None,
+        Asked::Size(bytes) => {
+            let pages = bytes.div_ceil(PAGE).min(u64::from(MOST_PAGES)) as u32;
+            (pages != console).then_some(pages)
+        }
+    }
+}
+
+/// What goes at [`PAGES`] for `pages` on the console told: its count
+/// replaced, the other's and the rest as they are.
+pub fn pages_code(series_s: bool, pages: u32) -> Vec<u8> {
+    let mut c = PAGES.bytes.to_vec();
+    let at = if series_s { 1 } else { 6 };
+    c[at..at + 4].copy_from_slice(&pages.to_le_bytes());
+    c
+}
+
+/// What goes at `site` (one of [`PAGE_ARRAY_SITES`], in the image at
+/// `base`) to name the array at `array` instead: the same `lea` with its
+/// displacement, or `None` when `array` is out of its reach.
+pub fn array_code(site: &Site, base: usize, array: usize) -> Option<Vec<u8>> {
+    let next = (base + site.at + site.bytes.len()) as i64;
+    let rel = i32::try_from(array as i64 - next).ok()?;
+    let mut c = site.bytes[..3].to_vec();
+    c.extend(rel.to_le_bytes());
+    Some(c)
+}
+
+/// Memory of ours for `pages` page numbers within reach of the image at
+/// `base` (below it, as the loader's other pools are), zeroed; `None` if
+/// there is none.
+#[cfg(windows)]
+fn array_near(base: usize, pages: u32) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+    };
+    let len = (pages as usize * 8).next_multiple_of(PAGE as usize);
+    (1..1900usize).find_map(|step| {
+        let want = base.checked_sub(len.next_multiple_of(1 << 20) + (step << 20))?;
+        // SAFETY: a plain allocation at a hint; failure returns null.
+        let at = unsafe {
+            VirtualAlloc(
+                want as *const _,
+                len,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        (!at.is_null()).then_some(at as usize)
+    })
+}
+
+/// Applies `VICTORY_TARGET_PAGES_MB`, or the growth the render size asks
+/// for, to the targets' shared pages; a line when the count changes or
+/// could not.
+///
+/// # Safety
+/// As [`apply_asked`].
+#[cfg(windows)]
+unsafe fn apply_pages(base: usize, size: usize, series_s: bool, render: (u32, u32)) {
+    use crate::resolution::Patched;
+    let spec = std::env::var("VICTORY_TARGET_PAGES_MB").ok();
+    let asked = asked_pages(spec.as_deref()).unwrap_or_else(|why| {
+        eprintln!(
+            "VIctory: VICTORY_TARGET_PAGES_MB={}: {why}",
+            spec.as_deref().unwrap_or_default()
+        );
+        Asked::Auto
+    });
+    let (console, renders) = if series_s {
+        (CONSOLE_PAGES.1, SERIES_S.renders)
+    } else {
+        (CONSOLE_PAGES.0, SERIES_X.renders)
+    };
+    let Some(mut pages) = wanted_pages(console, renders, asked, render) else {
+        return;
+    };
+    // More than the title's array holds: an array of ours, named in the
+    // array's place; without one, as many as the title's holds.
+    let mut moved = Vec::new();
+    let mut array = None;
+    if pages > PAGE_ARRAY_ROOM {
+        array = array_near(base, pages).filter(|&at| {
+            moved = PAGE_ARRAY_SITES
+                .iter()
+                .filter_map(|s| array_code(s, base, at))
+                .collect();
+            moved.len() == PAGE_ARRAY_SITES.len()
+        });
+        if array.is_none() {
+            moved.clear();
+            pages = PAGE_ARRAY_ROOM;
+        }
+    }
+    let count = pages_code(series_s, pages);
+    let mut parts: Vec<(&Site, &[u8])> = vec![(&PAGES, count.as_slice())];
+    parts.extend(
+        PAGE_ARRAY_SITES
+            .iter()
+            .zip(&moved)
+            .map(|(s, c)| (s, c.as_slice())),
+    );
+    // SAFETY: the caller's promise.
+    let done = unsafe { crate::resolution::write_together(base, size, &parts) };
+    let (mb, console_mb) = (
+        u64::from(pages) * PAGE / MIB,
+        u64::from(console) * PAGE / MIB,
+    );
+    let place = match array {
+        Some(at) => format!("their numbers in an array of ours at {at:#x}"),
+        None if pages == PAGE_ARRAY_ROOM => "as many as the title's array holds".to_owned(),
+        None => "in the title's array".to_owned(),
+    };
+    match done {
+        Patched::Done => {
+            tracing::info!(pages, mb, console_mb, array = ?array, "target pool: the title's render targets share more pages")
+        }
+        _ => {
+            tracing::warn!(pages, done = ?done, "target pool: shared pages not changed (another build?)")
+        }
+    }
+    println!(
+        "target pages   {mb} MiB for the console's {console_mb} ({pages} pages of 64 KiB, {place}; VICTORY_TARGET_PAGES_MB=<MiB> sets it, 0 leaves it) at title+{:#x}: {done:?}",
+        PAGES.at
+    );
+}
+
+/// The layout's stop: the targets alive at once need more bytes (`rax`)
+/// than the shared pages have (`rcx`), `cmp rax, rcx ; jbe +1 ; int3`.
+pub const OUT_OF_PAGES: usize = 0x2473e88;
+pub const OUT_OF_PAGES_BYTES: [u8; 6] = [0x48, 0x39, 0xc8, 0x76, 0x01, 0xcc];
+
+/// What to say about a breakpoint at [`OUT_OF_PAGES`].
+pub fn out_of_pages_note(needed: u64, there: u64) -> String {
+    format!(
+        "  the title's render targets need {} MiB of shared pages at once, {} MiB are there: render fewer pixels (VICTORY_RENDER_SCALE, VICTORY_OUTPUT, VICTORY_UPSCALER) or give them more (VICTORY_TARGET_PAGES_MB=<MiB>)",
+        needed.div_ceil(MIB),
+        there / MIB
+    )
 }
 
 /// The title's allocators' out-of-memory stop: +0x2219620 takes a lock,
@@ -183,7 +428,12 @@ pub const TARGET_ALLOCATOR: usize = 0x71c2808;
 /// What to say about a breakpoint at [`OUT_OF_MEMORY`]: the allocator (its
 /// image offset), what was asked of it, and for a pool what it holds
 /// (bytes in use, size).
-pub fn out_of_memory_note(allocator: usize, asked: u64, alignment: u64, pool: Option<(u64, u64)>) -> String {
+pub fn out_of_memory_note(
+    allocator: usize,
+    asked: u64,
+    alignment: u64,
+    pool: Option<(u64, u64)>,
+) -> String {
     let mut note = format!(
         "  the title's allocator at +{allocator:#x} is out of memory: {asked} bytes asked (aligned {alignment:#x})"
     );
@@ -196,7 +446,7 @@ pub fn out_of_memory_note(allocator: usize, asked: u64, alignment: u64, pool: Op
     }
     if allocator == TARGET_ALLOCATOR {
         note.push_str(
-            "; this is the render targets' pool: render fewer pixels (VICTORY_FFX_SCALE, VICTORY_RENDER_SCALE, VICTORY_OUTPUT) or give it more (VICTORY_TARGET_POOL_MB=<MiB>, 4095 at most)",
+            "; this is the render targets' pool: render fewer pixels (VICTORY_RENDER_SCALE, VICTORY_OUTPUT, VICTORY_UPSCALER) or give it more (VICTORY_TARGET_POOL_MB=<MiB>, 4095 at most)",
         );
     }
     note
@@ -208,8 +458,18 @@ pub fn out_of_memory_note(allocator: usize, asked: u64, alignment: u64, pool: Op
 ///
 /// # Safety
 /// `base..end` is a mapped title image.
-pub unsafe fn describe_stop(at: usize, base: usize, end: usize, rbx: u64, rdi: u64, rsi: u64) -> Option<String> {
-    if at != base + OUT_OF_MEMORY || at + 1 > end {
+pub unsafe fn describe_stop(
+    at: usize,
+    base: usize,
+    end: usize,
+    rbx: u64,
+    rdi: u64,
+    rsi: u64,
+) -> Option<String> {
+    if at + 1 > end || at < base + 8 {
+        return None;
+    }
+    if at != base + OUT_OF_MEMORY {
         return None;
     }
     // SAFETY: the image's code, mapped (the caller's promise).
@@ -233,9 +493,146 @@ pub unsafe fn describe_stop(at: usize, base: usize, end: usize, rbx: u64, rdi: u
     Some(out_of_memory_note(named, rdi, rsi, pool))
 }
 
+/// [`out_of_pages_note`] for a breakpoint at `at` in the title image at
+/// `base..end`, with the trapping thread's `rax` and `rcx`; `None` if it is
+/// not that stop.
+///
+/// # Safety
+/// `base..end` is a mapped title image.
+pub unsafe fn describe_pages_stop(
+    at: usize,
+    base: usize,
+    end: usize,
+    rax: u64,
+    rcx: u64,
+) -> Option<String> {
+    if at != base + OUT_OF_PAGES || at + 1 > end {
+        return None;
+    }
+    // SAFETY: the image's code, mapped (the caller's promise).
+    let code = unsafe { std::slice::from_raw_parts((at - 5) as *const u8, 6) };
+    (code == OUT_OF_PAGES_BYTES).then(|| out_of_pages_note(rax, rcx))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The counts compared are the consoles', and the one told is the one
+    /// replaced.
+    #[test]
+    fn the_page_count_of_the_console_told_is_replaced() {
+        let b = PAGES.bytes;
+        assert_eq!(
+            u32::from_le_bytes(b[6..10].try_into().unwrap()),
+            CONSOLE_PAGES.0
+        );
+        assert_eq!(
+            u32::from_le_bytes(b[1..5].try_into().unwrap()),
+            CONSOLE_PAGES.1
+        );
+        assert_eq!(u64::from(CONSOLE_PAGES.0) * PAGE / MIB, 710);
+        assert_eq!(u64::from(CONSOLE_PAGES.1) * PAGE / MIB, 297);
+        let x = pages_code(false, 0x63d8);
+        assert_eq!(x.len(), b.len());
+        assert_eq!(x[6..10], 0x63d8u32.to_le_bytes());
+        assert_eq!((&x[..6], &x[10..]), (&b[..6], &b[10..]));
+        let s = pages_code(true, 0x4000);
+        assert_eq!(s[1..5], 0x4000u32.to_le_bytes());
+        assert_eq!(&s[5..], &b[5..]);
+        // The bytes of the most pages still fit the title's 32 bits.
+        assert!(u64::from(MOST_PAGES) * PAGE <= u64::from(u32::MAX));
+    }
+
+    /// 3840x2160 on Series X needed 1,294 MiB (0x50d40000) where 710
+    /// are; the growth gives 1,597, more than the title's array holds.
+    #[test]
+    fn the_pages_grow_with_the_pixels_rendered() {
+        let (console, renders) = (CONSOLE_PAGES.0, SERIES_X.renders);
+        assert_eq!(grown_pages(console, renders, (2560, 1440)), None);
+        assert_eq!(grown_pages(console, renders, (1280, 720)), None);
+        let native = grown_pages(console, renders, (3840, 2160)).unwrap();
+        assert_eq!(native, 25560);
+        assert!(u64::from(native) * PAGE >= 0x50d4_0000);
+        assert!(native > PAGE_ARRAY_ROOM);
+        // 3456x1944 (0.9) is past the title's array too; 3072x1728 (0.8) is not.
+        assert!(grown_pages(console, renders, (3456, 1944)).unwrap() > PAGE_ARRAY_ROOM);
+        assert!(grown_pages(console, renders, (3072, 1728)).unwrap() < PAGE_ARRAY_ROOM);
+        assert_eq!(
+            grown_pages(CONSOLE_PAGES.1, SERIES_S.renders, (3840, 2160)),
+            Some(42768)
+        );
+        assert_eq!(
+            grown_pages(console, renders, (7680, 4320)),
+            Some(MOST_PAGES)
+        );
+        assert_eq!(
+            wanted_pages(console, renders, Asked::Console, (3840, 2160)),
+            None
+        );
+        assert_eq!(
+            wanted_pages(console, renders, Asked::Size(1024 * MIB), (1280, 720)),
+            Some(0x4000)
+        );
+        assert_eq!(
+            wanted_pages(console, renders, Asked::Size(710 * MIB), (3840, 2160)),
+            None
+        );
+        assert!(asked_pages(Some("5000")).is_err());
+    }
+
+    /// Each place that names the title's array does, and names ours after.
+    #[test]
+    fn the_places_name_the_array() {
+        let base = 0x6fff_ed12_0000usize;
+        for site in &PAGE_ARRAY_SITES {
+            let b = site.bytes;
+            assert_eq!(b.len(), 7);
+            let rel = i32::from_le_bytes(b[3..].try_into().unwrap());
+            assert_eq!(
+                (site.at + 7) as i64 + i64::from(rel),
+                PAGE_ARRAY as i64,
+                "{}",
+                site.what
+            );
+            let ours = base - (64 << 20);
+            let c = array_code(site, base, ours).unwrap();
+            assert_eq!(c[..3], b[..3]);
+            let rel = i32::from_le_bytes(c[3..].try_into().unwrap());
+            assert_eq!((base + site.at + 7) as i64 + i64::from(rel), ours as i64);
+            assert_eq!(
+                array_code(site, base, base - (3 << 30)),
+                None,
+                "out of reach"
+            );
+        }
+        // The title's array ends where its next variable begins.
+        assert_eq!(PAGE_ARRAY + PAGE_ARRAY_ROOM as usize * 8, 0x760aee0);
+    }
+
+    #[test]
+    fn the_layouts_stop_is_named_with_what_it_needs() {
+        let note = out_of_pages_note(0x50d4_0000, 0x2c60_0000);
+        assert!(
+            note.contains("need 1294 MiB of shared pages at once, 710 MiB are there"),
+            "{note}"
+        );
+        let mut image = vec![0u8; OUT_OF_PAGES + 16];
+        let base = image.as_mut_ptr() as usize;
+        let at = base + OUT_OF_PAGES;
+        image[OUT_OF_PAGES - 5..=OUT_OF_PAGES].copy_from_slice(&OUT_OF_PAGES_BYTES);
+        // SAFETY: `image` is the memory named.
+        unsafe {
+            assert!(
+                describe_pages_stop(at, base, base + image.len(), 0x50d4_0000, 0x2c60_0000)
+                    .is_some()
+            );
+            assert_eq!(
+                describe_pages_stop(at + 1, base, base + image.len(), 1, 1),
+                None
+            );
+        }
+    }
 
     #[test]
     fn the_switch_takes_mebibytes_below_four_gib() {
@@ -253,7 +650,10 @@ mod tests {
     #[test]
     fn the_sizes_compared_are_the_consoles() {
         for pool in [&SERIES_X, &SERIES_S] {
-            assert_eq!(u64::from_le_bytes(pool.site.bytes.try_into().unwrap()), pool.size);
+            assert_eq!(
+                u64::from_le_bytes(pool.site.bytes.try_into().unwrap()),
+                pool.size
+            );
             assert!(pool.size < LARGEST);
         }
         assert_eq!(SERIES_X.size / MIB, 2199);
@@ -264,8 +664,8 @@ mod tests {
         assert_eq!(SERIES_X.site.at - SERIES_S.site.at, 0x50);
     }
 
-    /// What the console renders, or less, leaves the pool alone: the runs
-    /// at 1280x720 (mt370) and 2560x1440 (mt379) for a 3840x2160 output.
+    /// What the console renders, or less, leaves the pool alone: 1280x720
+    /// and 2560x1440 for a 3840x2160 output.
     #[test]
     fn the_pool_stays_for_what_the_console_renders() {
         assert_eq!(grown(&SERIES_X, (2560, 1440)), None);
@@ -284,7 +684,10 @@ mod tests {
         // Series S at the Series X render size: 4 times, capped too.
         assert_eq!(grown(&SERIES_S, (1920, 1080)), Some(2874 * MIB));
         assert_eq!(grown(&SERIES_S, (2560, 1440)), Some(LARGEST));
-        for size in [grown(&SERIES_X, (3072, 1728)), grown(&SERIES_X, (2562, 1440))] {
+        for size in [
+            grown(&SERIES_X, (3072, 1728)),
+            grown(&SERIES_X, (2562, 1440)),
+        ] {
             let size = size.unwrap();
             assert!(size > SERIES_X.size && size.is_multiple_of(MIB));
         }
@@ -294,16 +697,29 @@ mod tests {
     fn the_switch_overrides_the_growth() {
         let native = (3840, 2160);
         assert_eq!(wanted(&SERIES_X, Asked::Console, native), None);
-        assert_eq!(wanted(&SERIES_X, Asked::Size(3000 * MIB), native), Some(3000 * MIB));
-        assert_eq!(wanted(&SERIES_X, Asked::Size(3000 * MIB), (1280, 720)), Some(3000 * MIB));
+        assert_eq!(
+            wanted(&SERIES_X, Asked::Size(3000 * MIB), native),
+            Some(3000 * MIB)
+        );
+        assert_eq!(
+            wanted(&SERIES_X, Asked::Size(3000 * MIB), (1280, 720)),
+            Some(3000 * MIB)
+        );
         assert_eq!(wanted(&SERIES_X, Asked::Size(SERIES_X.size), native), None);
     }
 
-    /// Run mt376's stop, as the report names it.
+    /// The stop a 3840x2160 render met, as the report names it.
     #[test]
     fn the_stop_is_named_with_what_was_asked() {
-        let note = out_of_memory_note(TARGET_ALLOCATOR, 0x1fe_0000, 0x1_0000, Some((2190 * MIB, 2199 * MIB)));
-        assert!(note.contains("+0x71c2808 is out of memory: 33423360 bytes asked (aligned 0x10000)"));
+        let note = out_of_memory_note(
+            TARGET_ALLOCATOR,
+            0x1fe_0000,
+            0x1_0000,
+            Some((2190 * MIB, 2199 * MIB)),
+        );
+        assert!(
+            note.contains("+0x71c2808 is out of memory: 33423360 bytes asked (aligned 0x10000)")
+        );
         assert!(note.contains("2190 of its 2199 MiB in use"));
         assert!(note.contains("VICTORY_TARGET_POOL_MB"));
         let other = out_of_memory_note(0x71c1560, 64, 16, None);
