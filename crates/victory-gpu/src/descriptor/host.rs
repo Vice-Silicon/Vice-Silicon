@@ -630,6 +630,11 @@ pub(crate) struct HostHeap {
     /// the title views through a fraction of the slots, and a dense table
     /// of them all was 37.7 MB, written when the heap was made.
     kept: Mutex<Holds>,
+    /// The host resource each slot of [`HostHeap::kept`] holds (raw
+    /// pointer, 0 for none), written with it under its lock: a draw asks
+    /// it for every texture slot it reads ([`HostHeap::needs_remake`]),
+    /// from every title thread, and needs no lock for that.
+    kept_raw: RawHolds,
     /// Unordered views of textures left null by [`HostHeap::evict`]
     /// (`VICTORY_EVICT_HEAP_UAV`), made again by
     /// [`HostHeap::remake_unordered`] once shaders write through heaps.
@@ -835,6 +840,7 @@ impl HostHeap {
             ready: (0..count).map(|_| AtomicU64::new(0)).collect(),
             staging: std::sync::OnceLock::new(),
             kept: Mutex::new(Holds::new((count + extra) as usize, evict_index())),
+            kept_raw: RawHolds::new((count + extra) as usize),
             nulled_unordered: Mutex::new(Vec::new()),
             next: Mutex::new((0, vec![0; (extra as usize).div_ceil(64)])),
             pairs: Mutex::new((count + extra, Vec::new())),
@@ -1189,7 +1195,7 @@ impl HostHeap {
         self.set_mark(index, None);
         self.note_address(index, None);
         if index < self.count {
-            self.viewed.set(index, None, false);
+            self.viewed.set_by_host(index, None, false);
         }
     }
 
@@ -1254,6 +1260,7 @@ impl HostHeap {
             let old = std::mem::replace(slot, resource);
             let new = slot.as_ref().map(|(r, _)| windows::core::Interface::as_raw(r) as usize);
             kept.moved(index, old.as_ref().map(|(r, _)| windows::core::Interface::as_raw(r) as usize), new);
+            self.kept_raw.set(index as usize, new.unwrap_or(0));
             #[cfg(feature = "diagnostics")]
             let slot = kept.slot(index as usize, false).expect("the slot just written");
             self.note_widened(old_widened.as_ref(), false);
@@ -1330,6 +1337,7 @@ impl HostHeap {
                 let old = std::mem::replace(slot, resource);
                 let new = slot.as_ref().map(|(r, _)| windows::core::Interface::as_raw(r) as usize);
                 kept.moved(index, old.as_ref().map(|(r, _)| windows::core::Interface::as_raw(r) as usize), new);
+                self.kept_raw.set(index as usize, new.unwrap_or(0));
                 #[cfg(feature = "diagnostics")]
                 if let Some((old, _)) = &old
                     && !self.sampler
@@ -2436,12 +2444,16 @@ impl HostHeap {
         if self.ready[index as usize].load(Ordering::Acquire) == 0 {
             return true;
         }
-        let held = self
-            .kept
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(index as usize)
-            .map(|(res, _)| windows::core::Interface::as_raw(res));
+        let held = if crate::list_copies::on() {
+            Some(self.kept_raw.get(index as usize) as *mut std::ffi::c_void)
+                .filter(|p| !p.is_null())
+        } else {
+            self.kept
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(index as usize)
+                .map(|(res, _)| windows::core::Interface::as_raw(res))
+        };
         let Some(held) = held else {
             return true;
         };
@@ -2450,14 +2462,7 @@ impl HostHeap {
                 let (View::Shader(r, _) | View::Unordered(r, ..)) = p else {
                     return false;
                 };
-                !crate::resource::host_copy(r as crate::object::This).is_some_and(|copy| {
-                    windows::core::Interface::as_raw(&copy.texture) == held
-                        || copy.twin.get().and_then(Option::as_ref).is_some_and(|t| {
-                            t.planes
-                                .iter()
-                                .any(|p| windows::core::Interface::as_raw(&p.texture) == held)
-                        })
-                })
+                !copy_holds(r as crate::object::This, held as usize)
             })
     }
 
@@ -2506,6 +2511,17 @@ impl HostHeap {
             && !self.needs_remake(index, &view, for_draw)
         {
             return Some(view);
+        }
+        // No view there (never written, another kind of record, or the view
+        // of a resource the title released) over a slot already made empty:
+        // the lock below would find nothing to read and nothing to change.
+        // Tables reach such slots at every draw, and that lock is the
+        // heap's one (`VICTORY_LIST_FAST`).
+        if crate::list_copies::on()
+            && self.made.get(index) == Some(0)
+            && (tag != VIEW_TAG || view_at(i, generation).is_none())
+        {
+            return None;
         }
         let waited = crate::title_split::wait(crate::title_split::Wait::Made);
         let mut slot = self.made.one(index);
@@ -2563,12 +2579,22 @@ impl HostHeap {
         // ran the host out of memory (run b2).
         let at_once = placed_at_once();
         let later = !for_draw && defer_placed(&view, at_once);
+        // `VICTORY_LIST_FAST`: the host view is made before the slot lock
+        // is taken again, in a descriptor of this thread's, and copied into
+        // the slot under it. Making it (the texture's host copy asked, its
+        // description read, the view written) is most of what a draw did
+        // under the heap's one slot lock, which every title thread making
+        // slots waits for.
+        let mut premade = None;
         if !later {
             // What the view needs (the texture it views, the copy of the
             // memory) is made without the slot lock, which title threads
             // binding and writing views wait on (run evict5).
             drop(slot);
             prepare(&view);
+            if !self.sampler && crate::list_copies::on() {
+                premade = scratch_view().map(|at| (make_marked(&view, at), at));
+            }
             let waited = crate::title_split::wait(crate::title_split::Wait::Made);
             slot = self.made.one(index);
             drop(waited);
@@ -2605,6 +2631,22 @@ impl HostHeap {
             self.set_made_nonzero(index, true);
             let (kept, mark) = if later {
                 (None, None)
+            } else if let Some(((kept, mark), at)) = premade {
+                if kept.is_some()
+                    && let Some(host) = host()
+                {
+                    // SAFETY: a slot of our heap and a descriptor of this
+                    // thread's, both of views.
+                    unsafe {
+                        host.device.CopyDescriptorsSimple(
+                            1,
+                            self.cpu(index),
+                            at,
+                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        )
+                    };
+                }
+                (kept, mark)
             } else {
                 make_marked(&view, self.cpu(index))
             };
@@ -2857,7 +2899,7 @@ impl HostHeap {
             }
             self.keep(index, None);
             if index < self.count {
-                self.viewed.set(index, view.as_deref(), false);
+                self.viewed.set_by_host(index, view.as_deref(), false);
                 crate::shadow::forget_read(index);
                 if view.as_deref().is_some_and(is_unordered_texture) {
                     self.nulled_unordered.lock().unwrap_or_else(|e| e.into_inner()).push(index);
@@ -3617,6 +3659,113 @@ struct Holds {
     by: Option<SlotIndex>,
 }
 
+/// The host textures (raw pointers) a title texture's host copy is: the
+/// copy and its twin's planes, if the twin is settled.
+type CopyRaws = (u64, usize, Vec<usize>);
+
+thread_local! {
+    /// [`copy_holds`]'s answers on this thread, by title texture, with the
+    /// resource's host texture generation read before asking.
+    static COPY_RAWS: std::cell::RefCell<
+        std::collections::HashMap<usize, CopyRaws, std::hash::BuildHasherDefault<crate::list_copies::PtrHasher>>,
+    > = std::cell::RefCell::default();
+}
+
+/// Whether host resource `held` (a raw pointer) is title texture `r`'s
+/// host copy or a plane of its twin. Asked for every placed texture slot a
+/// draw reads ([`HostHeap::needs_remake`]): each thread keeps the answers
+/// while the resource's host texture generation stays, so the resource's
+/// lock and a reference on its shared host texture are not taken each time.
+fn copy_holds(r: crate::object::This, held: usize) -> bool {
+    if !crate::list_copies::on() {
+        return crate::resource::host_copy(r).is_some_and(|copy| {
+            windows::core::Interface::as_raw(&copy.texture) as usize == held
+                || copy.twin.get().and_then(Option::as_ref).is_some_and(|t| {
+                    t.planes
+                        .iter()
+                        .any(|p| windows::core::Interface::as_raw(&p.texture) as usize == held)
+                })
+        });
+    }
+    let raws = |copy: &crate::resource::HostTexture| -> (usize, Option<Vec<usize>>) {
+        let own = windows::core::Interface::as_raw(&copy.texture) as usize;
+        let twin = copy.twin.get().map(|t| {
+            t.as_ref().map_or_else(Vec::new, |t| {
+                t.planes
+                    .iter()
+                    .map(|p| windows::core::Interface::as_raw(&p.texture) as usize)
+                    .collect()
+            })
+        });
+        (own, twin)
+    };
+    let holds = |own: usize, twin: &[usize]| own == held || twin.contains(&held);
+    let generation = crate::resource::host_gen(r);
+    let seen = COPY_RAWS.with_borrow(|m| {
+        m.get(&(r as usize))
+            .filter(|(g, ..)| *g == generation)
+            .map(|(_, own, twin)| holds(*own, twin))
+    });
+    if let Some(answer) = seen {
+        return answer;
+    }
+    let Some(copy) = crate::resource::host_copy(r) else {
+        return false;
+    };
+    let (own, twin) = raws(&copy);
+    let answer = holds(own, twin.as_deref().unwrap_or(&[]));
+    // A twin not settled yet may still come: asked again next time.
+    if let Some(twin) = twin {
+        COPY_RAWS.with_borrow_mut(|m| {
+            if m.len() >= 16384 {
+                m.clear();
+            }
+            m.insert(r as usize, (generation, own, twin));
+        });
+    }
+    answer
+}
+
+/// Slots to a page of [`RawHolds`].
+const RAW_PAGE: usize = 256;
+
+/// [`HostHeap::kept_raw`]: a word per slot, read without a lock; pages
+/// made when a slot of theirs first holds something.
+struct RawHolds(Box<[std::sync::OnceLock<Box<[std::sync::atomic::AtomicUsize]>>]>);
+
+impl RawHolds {
+    fn new(len: usize) -> Self {
+        Self(
+            (0..len.div_ceil(RAW_PAGE))
+                .map(|_| std::sync::OnceLock::new())
+                .collect(),
+        )
+    }
+
+    /// Under [`HostHeap::kept`]'s lock.
+    fn set(&self, index: usize, raw: usize) {
+        let Some(page) = self.0.get(index / RAW_PAGE) else {
+            return;
+        };
+        if raw == 0 && page.get().is_none() {
+            return;
+        }
+        let words = page.get_or_init(|| {
+            (0..RAW_PAGE)
+                .map(|_| std::sync::atomic::AtomicUsize::new(0))
+                .collect()
+        });
+        words[index % RAW_PAGE].store(raw, Ordering::Release);
+    }
+
+    fn get(&self, index: usize) -> usize {
+        self.0
+            .get(index / RAW_PAGE)
+            .and_then(std::sync::OnceLock::get)
+            .map_or(0, |words| words[index % RAW_PAGE].load(Ordering::Acquire))
+    }
+}
+
 impl Holds {
     fn new(len: usize, indexed: bool) -> Self {
         Self { slots: Paged::new(len), by: indexed.then(SlotIndex::default) }
@@ -4003,6 +4152,35 @@ thread_local! {
     /// The view-mark entry of the unordered buffer view [`make`] last made
     /// on this thread ([`make_marked`]).
     static MARK: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// [`scratch_view`]'s heap.
+    static SCRATCH: std::cell::OnceCell<Option<(ID3D12DescriptorHeap, D3D12_CPU_DESCRIPTOR_HANDLE)>> =
+        const { std::cell::OnceCell::new() };
+}
+
+/// A view descriptor of this thread's, outside any shader-visible heap: a
+/// view is made there without a lock, then copied into its slot under it.
+fn scratch_view() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    SCRATCH.with(|s| {
+        s.get_or_init(|| {
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            };
+            // SAFETY: plain creation and a query of the heap made.
+            let heap: ID3D12DescriptorHeap =
+                unsafe { host()?.device.CreateDescriptorHeap(&desc) }.ok()?;
+            // SAFETY: a live heap.
+            let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+            Some((heap, at))
+        })
+        .as_ref()
+        .map(|(_, at)| *at)
+    })
 }
 
 /// [`make`], and the view-mark entry of the view if it is an unordered

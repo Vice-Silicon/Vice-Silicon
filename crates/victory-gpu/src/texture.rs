@@ -375,8 +375,8 @@ pub(crate) fn host_writes(list: &HostList, resource: This) {
     }
 }
 
-fn is_host_written(resource: This) -> bool {
-    crate::resource::host_copy(resource)
+fn is_host_written(list: &HostList, resource: This) -> bool {
+    list.host_copy(resource)
         .is_some_and(|c| c.host_written.load(std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -518,7 +518,7 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
     // even if the title later writes its memory too.
     // Once per list for each host texture, however many title textures of
     // its memory the list samples.
-    if is_host_written(resource) {
+    if is_host_written(list, resource) {
         #[cfg(feature = "diagnostics")]
         {
             static SEEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);

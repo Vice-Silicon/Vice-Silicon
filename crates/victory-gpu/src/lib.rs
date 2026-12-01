@@ -36,6 +36,8 @@ mod ambient_set;
 mod batch;
 #[cfg(windows)]
 mod bindless;
+#[cfg(windows)]
+mod slot_group;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 // Plain std, so its tests run everywhere.
@@ -83,6 +85,8 @@ pub mod list;
 #[cfg(all(windows, test))]
 mod list_bench;
 #[cfg(windows)]
+mod list_copies;
+#[cfg(windows)]
 mod mac_pressure;
 #[cfg(windows)]
 mod memory;
@@ -101,6 +105,8 @@ mod ranges;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod ray_skip;
+// Plain std, so its tests run everywhere.
+mod read_mostly;
 #[cfg(any(windows, test))]
 mod recent;
 // The capture format is plain std: read, and tested, everywhere.
