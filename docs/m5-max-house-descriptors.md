@@ -16,3 +16,18 @@ Each launch began muted from a private copy of the same house save and warm shad
 **Depth textures.** The opt-in Ahmet patch skips a secondary lookup once the full texture is available, no alias replaces it and the resource’s original flags rule out a depth twin. It avoided 36,531,191 of 48,635,091 treatment lookups. Four regressions passed with the shortcut off and on. Matched 1% lows changed from 4.94 to 5.62 FPS in one order and 5.68 to 5.38 in the other. Separate fixed-mode launches reached different house angles and could not establish a packaged-player gain. The upstream renderer already checks whether the twin exists in its transition path. [Tested fork commit and regressions](https://github.com/gdemontalivet/VIctory-macOS/commit/60be3ef1c696d82bde650a795f03570b4ff17ff9) · [Upstream transition](https://github.com/pragyaangaur/VIctory-macOS/blob/2ccca966d46243c988b05939ff9aaddf8482926d/crates/victory-gpu/src/host.rs#L4521)
 
 **Submission worker.** The fixed packaged player averaged 7.384 FPS with the worker continuously enabled. It handled a median 42 submissions per present and spent 32.15 ms per frame on that thread. The alternating build counted completed submissions and presents by executing thread. Its faster two-minute launch averaged 10.07 FPS, with successive 30-second averages of 11.30, 10.50, 9.77 and 8.70. These measurements cover the stationary house interior. Driving performance remains unmeasured.
+
+## Combined depth lookup and descriptor retirement
+
+The Ahmet player gained **1.54% rendered FPS, from 9.26 to 9.40**, across four launches from the house save. The change skips redundant depth lookups when the original resource flags exclude a depth twin, and puts up to 16 retired descriptor owners on the fence queue under one lock. Each owner keeps the fence value captured when it was replaced. One-in-64 sampling estimated 49,600–57,400 depth lookups and 42,400–53,200 queue locks avoided per treated frame. Thirty Windows/CrossOver regression test executions passed across six switch configurations. [Fork implementation and tests](https://github.com/gdemontalivet/VIctory-macOS/compare/624b000b...9e2e7b6e20dbba93a06d7bbee1646c01787d8879)
+
+| First setting | Matched pairs | Median draws per frame | Stock FPS | Patched FPS | Change |
+|---|---:|---:|---:|---:|---:|
+| Stock | 20 | 5,767 | 10.75 | 11.05 | +2.83% |
+| Patched | 12 | 8,046 | 6.88 | 6.89 | +0.15% |
+| Patched, repeat | 22 | 5,805 | 11.59 | 11.99 | +3.46% |
+| Stock, repeat | 14 | 5,886 | 7.63 | 7.60 | −0.32% |
+
+These figures exclude each screenshot and its two neighboring intervals on either side from the same positions in both arms. That left 1,606 rendered intervals per setting. The ordinary draw-matched scorer retained 1,768 per setting and measured +1.76%. Resampling 34 complete four-block cycles within their respective launches gave +1.65%, with a conditional 95% interval of +0.10% to +2.96%. Only the third launch held at least 10 FPS in all four mixed-setting half-minute windows. [Per-run timings and capture sensitivity](m5-house-depth-retire.json)
+
+With the same packaged executable and both changes continuously enabled, the 8,042-draw house view averaged **8.68 FPS** with a **6.73 FPS 1% low**. Successive 30-second averages were 8.83, 8.77, 8.67 and 8.47. In the fourth alternating run, the screenshot-excluded treatment 1% low fell to 2.56 FPS versus 5.96 for stock. Two consecutive frames took 584 and 407 ms while the renderer translated shaders and created a pipeline. The logs do not isolate the cause of the stall.
