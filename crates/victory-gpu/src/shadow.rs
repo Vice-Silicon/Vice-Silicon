@@ -174,29 +174,55 @@ fn merge_writeback(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
     merge_writeback_span(title, host, old).is_some()
 }
 
-/// Returns the tight `[first, last)` byte span where `a` and `b` differ,
-/// scanning 8 bytes at a time.
+/// Returns the tight `[first, last)` byte span where `a` and `b` differ.
+/// Skip equal blocks before locating the first and last changed bytes.
 fn diff_span(a: &[u8], b: &[u8]) -> Option<(usize, usize)> {
+    const BLOCK: usize = 32;
     let n = a.len().min(b.len());
-    let mut off = 0usize;
-    while off + 8 <= n && a[off..off + 8] == b[off..off + 8] {
-        off += 8;
+    let (a, b) = (&a[..n], &b[..n]);
+    let prefix = a
+        .as_chunks::<BLOCK>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<BLOCK>().0)
+        .take_while(|(a, b)| a == b)
+        .count()
+        * BLOCK;
+    let first = prefix + a[prefix..].iter().zip(&b[prefix..]).position(|(a, b)| a != b)?;
+    let suffix = a[first..]
+        .as_rchunks::<BLOCK>()
+        .1
+        .iter()
+        .zip(b[first..].as_rchunks::<BLOCK>().1)
+        .rev()
+        .take_while(|(a, b)| a == b)
+        .count()
+        * BLOCK;
+    let end = n - suffix;
+    let last = a[first..end]
+        .iter()
+        .zip(&b[first..end])
+        .rposition(|(a, b)| a != b)
+        .expect("first changed byte is in the span");
+    Some((first, first + last + 1))
+}
+
+#[test]
+fn writeback_diff_spans_cross_block_boundaries() {
+    let original = [0; 130];
+    for len in [31, 32, 33, 63, 64, 65, 129] {
+        let mut changed = original;
+        changed[len] = 1;
+        assert_eq!(diff_span(&original[..len], &changed), None);
+        for first in [0, len / 2, len - 1] {
+            changed[first] = 1;
+            assert_eq!(diff_span(&changed, &original[..len]), Some((first, first + 1)));
+            changed[len - 1] = 1;
+            assert_eq!(diff_span(&original[..len], &changed), Some((first, len)));
+            changed[first] = 0;
+            changed[len - 1] = 0;
+        }
     }
-    while off < n && a[off] == b[off] {
-        off += 1;
-    }
-    if off == n {
-        return None;
-    }
-    let first = off;
-    let mut end = n;
-    while end >= first + 8 && a[end - 8..end] == b[end - 8..end] {
-        end -= 8;
-    }
-    while end > first && a[end - 1] == b[end - 1] {
-        end -= 1;
-    }
-    Some((first, end))
 }
 
 /// Copies coalesced changed spans `[span_from, span_to)` from `data` back into

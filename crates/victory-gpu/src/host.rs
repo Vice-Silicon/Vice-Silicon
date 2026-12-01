@@ -6206,7 +6206,7 @@ impl HostList {
         // its lock (`bindless::refresh_slots`); done before any other step,
         // so the batch sees them in list order.
         let mut slot_run: Option<&std::sync::Arc<crate::bindless::Viewed>> = None;
-        let mut slot_indices: Vec<u32> = Vec::new();
+        let mut slot_indices = std::mem::take(&mut batch.slot_indices);
         let mut locks_saved = 0;
         let mut flush_slots = |run: &mut Option<&std::sync::Arc<crate::bindless::Viewed>>,
                                indices: &mut Vec<u32>,
@@ -6423,6 +6423,7 @@ impl HostList {
             }
         }
         flush_slots(&mut slot_run, &mut slot_indices, batch);
+        batch.slot_indices = slot_indices;
         if locks_saved > 0 {
             SLOT_LOCKS_SAVED.fetch_add(locks_saved, Ordering::Relaxed);
         }
@@ -6590,6 +6591,7 @@ struct BatchBuffers {
     heaps_seen: Vec<(usize, u64)>,
     memories_seen: Vec<(usize, u64)>,
     slots_seen: SlotSet,
+    slot_indices: Vec<u32>,
     deferred_gpu_writes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool)>,
 }
 
@@ -6625,6 +6627,8 @@ struct Batch {
     /// Table slots (`(viewed_ptr, index)`) already asked since the last
     /// title write or copy ([`slot_once`]).
     slots_seen: SlotSet,
+    /// Scratch reused by the consecutive table-slot runs of each list.
+    slot_indices: Vec<u32>,
     /// The constant ranges the submission's passes read through tables so
     /// far: a title copy into one reaches passes recorded before it.
     constants: crate::rewritten::Reads,
@@ -6654,6 +6658,7 @@ impl Drop for Batch {
             && self.pending.capacity() == 0
             && self.heaps_seen.capacity() == 0
             && self.memories_seen.capacity() == 0
+            && self.slot_indices.capacity() == 0
         {
             return;
         }
@@ -6668,6 +6673,7 @@ impl Drop for Batch {
                 heaps_seen: std::mem::take(&mut self.heaps_seen),
                 memories_seen: std::mem::take(&mut self.memories_seen),
                 slots_seen: std::mem::take(&mut self.slots_seen),
+                slot_indices: std::mem::take(&mut self.slot_indices),
                 deferred_gpu_writes: std::mem::take(&mut self.deferred_gpu_writes),
             });
         }
@@ -6690,6 +6696,7 @@ impl Batch {
             heaps_seen: buffers.heaps_seen,
             memories_seen: buffers.memories_seen,
             slots_seen: buffers.slots_seen,
+            slot_indices: buffers.slot_indices,
             constants: Default::default(),
             deferred_gpu_writes: buffers.deferred_gpu_writes,
         }
@@ -10462,6 +10469,13 @@ mod batch {
         batch.pending.insert(0x1234_5678, 0);
         batch.extents.flushed(0x1234_5678, 0x1000, 0x2000);
         let cap = batch.pending.capacity();
+        let viewed = Arc::new(crate::bindless::Viewed::new(false));
+        super::HostList::run_steps(&mut batch, &[super::Step::Slot(viewed.clone(), 0)]);
+        assert!(batch.slot_indices.capacity() > 0);
+        let slots = batch.slot_indices.as_ptr();
+        super::HostList::run_steps(&mut batch, &[super::Step::Slot(viewed, 1)]);
+        assert_eq!(batch.slot_indices.as_ptr(), slots);
+        assert!(batch.slot_indices.is_empty());
         drop(batch);
 
         let recycled = Batch::take();
@@ -10469,6 +10483,7 @@ mod batch {
         assert!(recycled.current.is_empty());
         assert!(recycled.refreshes.is_empty());
         assert!(recycled.pending.capacity() >= cap);
+        assert!(recycled.slot_indices.is_empty());
     }
 }
 

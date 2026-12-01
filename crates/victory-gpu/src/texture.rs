@@ -1184,31 +1184,21 @@ impl Staging {
             // hashed and detiled.
             let mut scratch = Scratch::take(size);
             let read = &mut scratch.0[..size];
-            let mut bytes = 0;
-            let mut zeroed_bytes = 0;
-            let mut done: Vec<(usize, usize)> = Vec::new();
-            for (i, band) in &plan {
-                let (a, b) = match band {
-                    Some((rows, _)) if rows.is_empty() => continue,
-                    Some((_, tiled)) => (tiled.start, tiled.end.min(size)),
-                    None => span(*i),
-                };
-                if a < b && !done.contains(&(a, b)) {
-                    let (mapped, zeroed) = read_span_skipping_unmapped(
-                        read,
-                        start,
-                        a,
-                        b,
-                        &last.unmapped,
-                        |off, dst| {
-                            crate::host::copy_tracked_texture(dst, self.memory.wrapping_add(off));
-                        },
-                    );
-                    bytes += mapped;
-                    zeroed_bytes += zeroed;
-                    done.push((a, b));
-                }
-            }
+            let source = plan.iter().filter_map(|(i, band)| match band {
+                Some((rows, _)) if rows.is_empty() => None,
+                Some((_, tiled)) => Some((tiled.start, tiled.end.min(size))),
+                None => Some(span(*i)),
+            });
+            let (bytes, zeroed_bytes) = read_tracked_spans(
+                read,
+                start,
+                source,
+                &last.unmapped,
+                coalesce_reads(),
+                |off, dst| {
+                    crate::host::copy_tracked_texture(dst, self.memory.wrapping_add(off));
+                },
+            );
             #[cfg(feature = "diagnostics")]
             if zeroed_bytes > 0 {
                 crate::copystat::add(crate::copystat::C::Unmapped, zeroed_bytes as u64);
@@ -1668,7 +1658,49 @@ fn all_pages_unmapped(
         return false;
     }
     let page = crate::watch::PAGE;
-    (a0 / page..b0.div_ceil(page)).all(|p| unmapped.contains(&p))
+    let pages = a0 / page..b0.div_ceil(page);
+    unmapped.range(pages.clone()).copied().eq(pages)
+}
+
+fn coalesce_reads() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| crate::switch::on("VICTORY_TEXTURE_READ_COALESCE"))
+}
+
+/// Reads the tiled bytes needed by selected subresources, optionally joining
+/// touching and overlapping ranges before splitting around unmapped pages.
+fn read_tracked_spans(
+    read: &mut [u8],
+    start: usize,
+    spans: impl IntoIterator<Item = (usize, usize)>,
+    unmapped: &std::collections::BTreeSet<usize>,
+    coalesce: bool,
+    mut read_mapped: impl FnMut(usize, &mut [u8]),
+) -> (usize, usize) {
+    let (mut mapped, mut zeroed) = (0, 0);
+    let mut read_span = |a, b| {
+        let (bytes, zeros) = read_span_skipping_unmapped(read, start, a, b, unmapped, &mut read_mapped);
+        mapped += bytes;
+        zeroed += zeros;
+    };
+    if coalesce {
+        let mut merged = crate::ranges::Ranges::new();
+        for (a, b) in spans {
+            merged.insert(a, b, 0);
+        }
+        for (a, b) in merged.iter() {
+            read_span(a, b);
+        }
+    } else {
+        let mut done = Vec::new();
+        for (a, b) in spans {
+            if a < b && !done.contains(&(a, b)) {
+                read_span(a, b);
+                done.push((a, b));
+            }
+        }
+    }
+    (mapped, zeroed)
 }
 
 /// Reads `[a, b)` of a texture starting at `start` into `read[a..b]`, filling
@@ -1687,44 +1719,33 @@ fn read_span_skipping_unmapped(
     }
     let page = crate::watch::PAGE;
     let (a0, b0) = (start + a, start + b);
-    if unmapped.is_empty() || unmapped.range(a0 / page..b0.div_ceil(page)).next().is_none() {
+    if unmapped.is_empty() {
         read_mapped(a, &mut read[a..b]);
         return (b - a, 0);
     }
-    let (mut mapped_bytes, mut zeroed_bytes) = (0usize, 0usize);
-    let mut cursor = a0;
-    while cursor < b0 {
-        if unmapped.contains(&(cursor / page)) {
-            let mut end = (cursor / page)
-                .saturating_add(1)
-                .saturating_mul(page)
-                .min(b0);
-            while end < b0 && unmapped.contains(&(end / page)) {
-                end = (end / page)
-                    .saturating_add(1)
-                    .saturating_mul(page)
-                    .min(b0);
-            }
-            read[cursor - start..end - start].fill(0);
-            zeroed_bytes += end - cursor;
-            cursor = end;
-        } else {
-            let mut end = (cursor / page)
-                .saturating_add(1)
-                .saturating_mul(page)
-                .min(b0);
-            while end < b0 && !unmapped.contains(&(end / page)) {
-                end = (end / page)
-                    .saturating_add(1)
-                    .saturating_mul(page)
-                    .min(b0);
-            }
-            read_mapped(cursor - start, &mut read[cursor - start..end - start]);
-            mapped_bytes += end - cursor;
-            cursor = end;
+    // Walk only holes. Everything between consecutive zeroed spans can
+    // be read together without looking up each mapped page in the tree.
+    let mut holes = unmapped.range(a0 / page..b0.div_ceil(page)).peekable();
+    let mut cursor = a;
+    let mut zeroed_bytes = 0;
+    while let Some(&first) = holes.next() {
+        let hole = (first * page).max(a0) - start;
+        if cursor < hole {
+            read_mapped(cursor, &mut read[cursor..hole]);
         }
+        let mut last = first;
+        while holes.next_if(|&&p| p == last + 1).is_some() {
+            last += 1;
+        }
+        let end = (last + 1).saturating_mul(page).min(b0) - start;
+        read[hole..end].fill(0);
+        zeroed_bytes += end - hole;
+        cursor = end;
     }
-    (mapped_bytes, zeroed_bytes)
+    if cursor < b {
+        read_mapped(cursor, &mut read[cursor..b]);
+    }
+    (b - a - zeroed_bytes, zeroed_bytes)
 }
 
 /// Whether any changed run of a texture's memory (offset, length) touches
@@ -2366,6 +2387,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn coalesced_texture_reads_preserve_gaps_and_unmapped_pages() {
+        let page = crate::watch::PAGE;
+        let base = 64 * page;
+        let unmapped = std::collections::BTreeSet::from([base / page + 1]);
+        let spans = [
+            (page - 16, page + 16),
+            (2 * page, 2 * page + 8),
+            (page - 32, page - 16),
+            (page + 16, 2 * page + 16),
+            (2 * page + 64, 2 * page + 80),
+            (page - 32, page - 16),
+            (page / 2, page / 2),
+        ];
+        let backing: Vec<u8> = (0..3 * page).map(|i| (i % 251 + 1) as u8).collect();
+        let read = |coalesce| {
+            let mut out = vec![0xee; backing.len()];
+            let mut calls = Vec::new();
+            let bytes = read_tracked_spans(&mut out, base, spans, &unmapped, coalesce, |off, dst| {
+                calls.push((off, dst.len()));
+                dst.copy_from_slice(&backing[off..off + dst.len()]);
+            });
+            (out, calls, bytes)
+        };
+        let (separate, separate_calls, separate_bytes) = read(false);
+        let (merged, merged_calls, merged_bytes) = read(true);
+        assert_eq!(merged, separate);
+        assert_eq!(separate_calls.len(), 5);
+        assert_eq!(merged_calls, [(page - 32, 32), (2 * page, 16), (2 * page + 64, 16)]);
+        assert_eq!(separate_bytes, (72, page));
+        assert_eq!(merged_bytes, (64, page));
+        assert!(merged[page..2 * page].iter().all(|&b| b == 0));
+        assert!(merged[2 * page + 16..2 * page + 64].iter().all(|&b| b == 0xee));
+    }
+
+    #[test]
     fn read_span_skipping_unmapped_splits_mapped_and_unmapped_pages() {
         let page = crate::watch::PAGE;
         let base = 100 * page;
@@ -2433,6 +2489,34 @@ pub(crate) mod tests {
         assert_eq!((mapped, zeroed), (0, 3 * page - 500));
         assert!(calls.is_empty());
         assert!(out[1000..3 * page + 500].iter().all(|&b| b == 0));
+
+        // An unaligned texture starts in a hole. Holes outside the
+        // requested pages must not affect the read or the all-zero test.
+        let start = base + page / 2;
+        let end = 3 * page + 500;
+        let unmapped = [99, 100, 102, 103, 105].into_iter().collect();
+        assert!(all_pages_unmapped(&unmapped, base + 2 * page + 1, base + 4 * page));
+        assert!(!all_pages_unmapped(&unmapped, start + 1000, start + end));
+        out.fill(0xee);
+        let (mapped, zeroed) = read_span_skipping_unmapped(
+            &mut out,
+            start,
+            1000,
+            end,
+            &unmapped,
+            |off, dst| {
+                calls.push((off, dst.len()));
+                dst.copy_from_slice(&backing[off..off + dst.len()]);
+            },
+        );
+        let (first, last) = (page / 2, 3 * page / 2);
+        assert_eq!(calls, [(first, page)]);
+        assert_eq!((mapped, zeroed), (page, end - 1000 - page));
+        assert!(out[..1000].iter().all(|&b| b == 0xee));
+        assert!(out[1000..first].iter().all(|&b| b == 0));
+        assert_eq!(&out[first..last], &backing[first..last]);
+        assert!(out[last..end].iter().all(|&b| b == 0));
+        assert!(out[end..].iter().all(|&b| b == 0xee));
     }
 
     /// A reservation split into single-page placeholders backed by one section,

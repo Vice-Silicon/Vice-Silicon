@@ -50,6 +50,9 @@ pub(crate) struct Pending {
     now: AtomicBool,
     taken: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    /// A runtime policy that permanently omits this title pipeline before
+    /// any early or first-use queue can start it.
+    compile_omission: Option<CompileOmission>,
     refusal: OnceLock<(&'static str, Option<i32>)>,
     #[cfg(feature = "diagnostics")]
     pub(super) skipped_shader: Option<String>,
@@ -64,6 +67,52 @@ pub(crate) struct Pending {
     /// ([`for_formats`]): a chain from the title's pipeline, one link per
     /// set of formats met, never shortened.
     variant: OnceLock<Arc<Pending>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompileOmission {
+    BuilderDisabled,
+    RayPassSkipped,
+}
+
+static LOGGED_COMPILE_OMISSION: AtomicU64 = AtomicU64::new(0);
+
+fn log_compile_omission(omission: CompileOmission) {
+    let bit = match omission {
+        CompileOmission::BuilderDisabled => 1,
+        CompileOmission::RayPassSkipped => 2,
+    };
+    if LOGGED_COMPILE_OMISSION.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        tracing::info!(reason = omission.label(), "runtime pipeline compile omission enabled");
+    }
+}
+
+impl CompileOmission {
+    fn label(self) -> &'static str {
+        match self {
+            Self::BuilderDisabled => "BVH builder disabled",
+            Self::RayPassSkipped => "selected ray pass skipped while BVH builder disabled",
+        }
+    }
+}
+
+/// The ray skip is permanent only when the process-immutable builder switch
+/// is off. A per-frame `builder::runs()` result is not sufficient here.
+pub(crate) fn compile_omission(
+    builder_pipeline: bool,
+    ambient_role: u8,
+    ray_pass: u8,
+    builder_asked: bool,
+) -> Option<CompileOmission> {
+    if builder_asked {
+        None
+    } else if builder_pipeline {
+        Some(CompileOmission::BuilderDisabled)
+    } else if ambient_role == 0 && ray_pass != 0 {
+        Some(CompileOmission::RayPassSkipped)
+    } else {
+        None
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -120,11 +169,21 @@ impl Pending {
             now: AtomicBool::new(false),
             taken: AtomicBool::new(false),
             made,
+            compile_omission: None,
             refusal: OnceLock::new(),
             #[cfg(feature = "diagnostics")]
             skipped_shader,
             used: AtomicBool::new(false),
         }
+    }
+
+    /// Marks this not-yet-published pipeline as permanently omitted before
+    /// any caller can queue it.
+    pub(crate) fn with_compile_omission(mut self, omission: CompileOmission) -> Self {
+        let _ = self.made.set(None);
+        self.compile_omission = Some(omission);
+        log_compile_omission(omission);
+        self
     }
 
     fn make(&self) {
@@ -249,6 +308,9 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if p.compile_omission.is_some() {
+        return None;
+    }
     // Listed for an early start in later runs from its first use, made or
     // not: one a run never got made is the one it should start early.
     if !p.used.swap(true, Ordering::Relaxed) {
@@ -291,6 +353,9 @@ pub(crate) fn for_formats<'a>(
 }
 
 fn variant<'a>(p: &'a Arc<Pending>, g: &GraphicsState, bound: &TargetFormats) -> &'a Arc<Pending> {
+    if p.compile_omission.is_some() {
+        return p;
+    }
     let mut at = p;
     for _ in 0..64 {
         let next = at.variant.get_or_init(|| {
@@ -319,7 +384,7 @@ fn variant<'a>(p: &'a Arc<Pending>, g: &GraphicsState, bound: &TargetFormats) ->
 
 /// Starts making `p` now, without waiting for it.
 pub(crate) fn begin(p: &Arc<Pending>) {
-    if !p.shaders.is_empty() {
+    if p.compile_omission.is_none() && !p.shaders.is_empty() {
         start(p, false);
     }
 }
@@ -333,6 +398,9 @@ pub(crate) fn state(p: &Pending) -> Option<bool> {
 /// Queues `p` for the workers: once, and once more ahead of the early
 /// starts if a draw or dispatch waits for it (`now`) while it is still queued.
 fn start(p: &Arc<Pending>, now: bool) {
+    if p.compile_omission.is_some() {
+        return;
+    }
     if let Some(lane) = enqueue(p, now) {
         queue(p.clone(), lane);
     }
@@ -351,6 +419,9 @@ fn enqueue(p: &Pending, now: bool) -> Option<Lane> {
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
+    if p.compile_omission.is_some() {
+        return;
+    }
     super::library::note_created(&p.key);
     if p.made.get().is_none() && !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
@@ -501,6 +572,22 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compile_omission_requires_builder_to_be_permanently_disabled() {
+        use CompileOmission::*;
+        let cases = [
+            (true, 0, 0, false, Some(BuilderDisabled)),
+            (false, 0, 1, false, Some(RayPassSkipped)),
+            (false, 0, 0, false, None),
+            (false, 1, 1, false, None),
+            (false, 0, 1, true, None),
+            (true, 0, 0, true, None),
+        ];
+        for (builder, ambient, ray, asked, expected) in cases {
+            assert_eq!(compile_omission(builder, ambient, ray, asked), expected);
+        }
+    }
 
     /// An early start is queued once; a draw or compute dispatch waiting for
     /// it puts it ahead in its lane, once, unless a worker has taken it.
@@ -732,5 +819,41 @@ mod tests {
         );
         assert!(shader.translated.get().is_none());
         assert_eq!(crate::pipeline_filter::reason(&full_hash), Some("TEST_PIPELINE_FILTER"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn compile_omission_never_queues_first_use_early_or_format_variant() {
+        let shader = Arc::new(Shader {
+            stage: "compute",
+            hash: "1234567890abcdef".into(),
+            full_hash: *blake3::hash(b"synthetic permanently omitted pipeline").as_bytes(),
+            size: 4,
+            container: std::sync::Mutex::new(vec![0; 4]),
+            translated: OnceLock::new(),
+            spilled: OnceLock::new(),
+        });
+        let p = Arc::new(
+            Pending::new(
+                vec![shader.clone()],
+                Some(Box::new(GraphicsState::declaring(24))),
+                #[cfg(feature = "diagnostics")]
+                &[],
+            )
+            .with_compile_omission(CompileOmission::BuilderDisabled),
+        );
+
+        begin(&p);
+        early(&p);
+        assert!(ready(&p).is_none());
+        let g = p.graphics.as_deref().unwrap();
+        let formats = [26, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(Arc::ptr_eq(&p, variant(&p, g, &formats)));
+        p.make();
+
+        assert!(!p.queued.load(Ordering::Relaxed));
+        assert!(matches!(p.made.get(), Some(None)));
+        assert!(p.variant.get().is_none());
+        assert!(shader.translated.get().is_none());
     }
 }

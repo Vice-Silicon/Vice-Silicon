@@ -30,9 +30,14 @@
 //! With a part on (unset is the two above), in a frame where the builder is
 //! held back, its dispatches are left out: not bound, not clamped, not run,
 //! and not counted as dropped; [`log`] counts them with the frame line. In a
-//! frame where the builder runs they run as before. Their pipelines are made
-//! as before (the early list starts them at creation), so that the A/B runs
-//! make the same pipelines and a frame the builder runs in has them.
+//! frame where the builder runs they run as before. When the builder is not
+//! requested (`VICTORY_BVH_BUILDER` unset or `0`), selected ray-pass
+//! pipelines not handled by the ambient stand-in are marked omitted before
+//! the early-start path, so the title run does not request their translation
+//! or queue host pipeline compilation. When the builder is requested,
+//! ray-pass pipelines remain available to be made and kept ready. This
+//! compile omission is limited to the selected passes; it does not change
+//! offline prebuild commands or cache-key formats.
 //!
 //! Programs are known by name: the bytes of the name in the shader
 //! container, as `crate::ambient` knows its programs. Only compute
@@ -193,7 +198,7 @@ fn start_line(parts: u8) -> Option<String> {
     what(parts).map(|what| {
         format!(
             "VICTORY_RAY_SKIP: in frames where the BVH builder is held back, dispatches of {what} \
-             are left out (their pipelines are still made)"
+             are left out; their pipelines are not compiled unless VICTORY_BVH_BUILDER=1"
         )
     })
 }
@@ -204,7 +209,8 @@ fn default_line(parts: u8) -> Option<String> {
     what(parts).map(|what| {
         format!(
             "VICTORY_RAY_SKIP: by default, in frames where the BVH builder is held back, \
-             dispatches of {what} are left out (their pipelines are still made); \
+             dispatches of {what} are left out (their pipelines are not compiled unless \
+             VICTORY_BVH_BUILDER=1); \
              VICTORY_RAY_SKIP=0 runs them"
         )
     })
@@ -380,6 +386,7 @@ mod tests {
             line.contains("shadow rays") && line.contains("VICTORY_RAY_SKIP=0"),
             "{line}"
         );
+        assert!(line.contains("pipelines are not compiled unless VICTORY_BVH_BUILDER=1"), "{line}");
         assert_eq!(default_line(0), None);
     }
 
@@ -445,7 +452,8 @@ mod tests {
         assert!(
             both.starts_with("VICTORY_RAY_SKIP: ")
                 && both.contains("CS_RaytracingResolve")
-                && both.contains("ActivateRays"),
+                && both.contains("ActivateRays")
+                && both.contains("pipelines are not compiled unless VICTORY_BVH_BUILDER=1"),
             "{both}"
         );
         assert!(!start_line(RESOLVE).unwrap().contains("ActivateRays"));
