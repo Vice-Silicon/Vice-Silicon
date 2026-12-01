@@ -521,6 +521,80 @@ static LEAN: LazyLock<AtomicBool> = LazyLock::new(|| {
 /// remapping a single 64 KiB page inside a coalesced multi-page host view has
 /// to `UnmapViewOfFile2` the whole view before re-mapping its outer halves,
 /// briefly unmapping sibling pages that streaming threads may be reading.
+/// `VICTORY_XMEM_MAP_COUNT=1` (off by default): how often the title changes
+/// its physical-page mappings, for the direct-memory decision (piece 0: a
+/// GPU page table over title memory pays per update). Every 5 s it logs,
+/// per presented frame: the API calls (`XMemMapPhysicalPages`, `…Scatter`,
+/// the GPU's page-mapping copies) with their pages, and the address-space
+/// updates they make (views mapped and views unmapped, with their 64 KiB
+/// pages), which is what a sparse arena would have to mirror.
+mod map_count {
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Instant;
+
+    pub(super) static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = matches!(
+            std::env::var("VICTORY_XMEM_MAP_COUNT").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        if on {
+            tracing::info!("physical-page mapping counts every 5 s (VICTORY_XMEM_MAP_COUNT=1)");
+        }
+        on
+    });
+
+    /// calls, pages for: map, scatter, alias; views mapped, pages; views unmapped, pages.
+    pub(super) static N: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+    pub(super) const MAP: usize = 0;
+    pub(super) const SCATTER: usize = 2;
+    pub(super) const ALIAS: usize = 4;
+    pub(super) const MAPPED: usize = 6;
+    pub(super) const UNMAPPED: usize = 8;
+
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static LAST_FRAMES: AtomicU64 = AtomicU64::new(0);
+    static LOGGING: AtomicBool = AtomicBool::new(false);
+
+    #[inline]
+    pub(super) fn add(which: usize, pages: usize) {
+        if !*ON {
+            return;
+        }
+        N[which].fetch_add(1, Ordering::Relaxed);
+        N[which + 1].fetch_add(pages as u64, Ordering::Relaxed);
+        let now = START.elapsed().as_millis() as u64;
+        let last = LAST.load(Ordering::Relaxed);
+        if now < last + 5000 || LOGGING.swap(true, Ordering::Acquire) {
+            return;
+        }
+        LAST.store(now, Ordering::Relaxed);
+        let frames_now = victory_gpu::queue::frames_presented();
+        let frames = frames_now
+            .saturating_sub(LAST_FRAMES.swap(frames_now, Ordering::Relaxed))
+            .max(1) as f64;
+        let n: Vec<f64> = N
+            .iter()
+            .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames)
+            .collect();
+        tracing::info!(
+            "physical mappings per frame ({frames} frames): XMemMapPhysicalPages {:.1} calls {:.1} pages, Scatter {:.1} calls {:.1} pages, GPU page-mapping copies {:.1} calls {:.1} pages; views mapped {:.1} ({:.1} pages), views unmapped {:.1} ({:.1} pages)",
+            n[0],
+            n[1],
+            n[2],
+            n[3],
+            n[4],
+            n[5],
+            n[6],
+            n[7],
+            n[8],
+            n[9]
+        );
+        LOGGING.store(false, Ordering::Release);
+    }
+}
+
 fn map_runs() -> bool {
     #[cfg(test)]
     if let Some(on) = tests::TEST_MAP_RUNS.with(std::cell::Cell::get) {
@@ -1234,6 +1308,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     if n == 0 {
         return address;
     }
+    map_count::add(map_count::MAP, n);
     let base = address as usize;
     // Read title memory and resolve slices before taking `PHYSICAL`: a fault
     // in title memory may wait for a mapping call on another thread.
@@ -1302,6 +1377,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
+    map_count::add(map_count::SCATTER, n);
     if !map_runs() {
         for i in 0..n {
             // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
@@ -1366,6 +1442,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
+    map_count::add(map_count::ALIAS, len / PAGE);
     let mut physical = physical();
     if map_runs() {
         alias_in_runs(&mut physical, to, from, len)
@@ -1575,6 +1652,7 @@ fn finish_map(
 ) -> bool {
     #[cfg(test)]
     tests::MAPS.with(|m| m.set(m.get() + 1));
+    map_count::add(map_count::MAPPED, len / PAGE);
     let mapped = slice.section.commit_shown(slice.index, base, len);
     let mapped = mapped
         && slice.section.shared.as_ref().is_none_or(|shared| {
@@ -1754,6 +1832,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
+        map_count::add(map_count::UNMAPPED, size / PAGE);
         shown_mut().forget(at, size, &slice);
         if victory_gpu::physical_tiles() {
             victory_gpu::physical_retiled(at, size, &vec![None; size / PAGE]);
