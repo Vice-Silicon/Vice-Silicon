@@ -1036,3 +1036,57 @@ fn pixel_quad_swizzle_and_dpp_validate_and_create_pipeline() {
             .unwrap_or_else(|e| panic!("{label}: graphics pipeline creation failed: {e}"));
     }
 }
+
+/// DS `ds_permute_b32 vdst, vaddr, vdata offset:offset` (forward permute).
+const fn ds_permute_b32(vdst: u8, vaddr: u8, vdata: u8, offset: u16) -> [u32; 2] {
+    [
+        (0x36 << 26) | (0xB2 << 18) | offset as u32,
+        (vdst as u32) << 24 | (vdata as u32) << 8 | vaddr as u32,
+    ]
+}
+
+/// RDNA2 `ds_permute_b32` with each lane's address `4 * lane` and an offset
+/// of 4: an active lane sends v1 to lane `(lane + 1) % 32`; an active lane
+/// that no active lane sends to gets 0, and an inactive one keeps v2.
+fn ref_permute_next(exec: u32) -> [u32; 32] {
+    let mut out = [0u32; 32];
+    for lane in 0..32u32 {
+        let from = (lane + 31) % 32;
+        out[lane as usize] = if (exec >> lane) & 1 == 0 {
+            lane_v2_old(lane)
+        } else if (exec >> from) & 1 != 0 {
+            lane_v1(from)
+        } else {
+            0
+        };
+    }
+    out
+}
+
+/// `ds_permute_b32` (ported from trustno1-coder/VIctory-NVIDIA 63e485876)
+/// sends each active lane's value forward and leaves 0 where no active lane
+/// sends, under each of the suite's lane masks.
+#[test]
+fn ds_permute_b32_sends_forward_on_gpu() {
+    let specs: &[(&str, MaskPattern, Divergence)] = &[
+        ("ds_permute_b32 (all lanes)", MaskPattern::All, Divergence::Full),
+        ("ds_permute_b32 (guarded, 0x55555555)", MaskPattern::Even, Divergence::Guarded),
+        ("ds_permute_b32 (branched, 0x55555555)", MaskPattern::Even, Divergence::Branched),
+        ("ds_permute_b32 (guarded, 0x77777777)", MaskPattern::ThreeOfFour, Divergence::Guarded),
+        ("ds_permute_b32 (branched, 0x77777777)", MaskPattern::ThreeOfFour, Divergence::Branched),
+        (
+            "ds_permute_b32 (nested branch+guard, 0x07070707)",
+            MaskPattern::Nested0707,
+            Divergence::NestedBranchAndGuard,
+        ),
+    ];
+    let mut words = vec![v_lshlrev_b32_imm(5, 2, 0)]; // v5 = 4 * lane
+    words.extend_from_slice(&ds_permute_b32(2, 5, 1, 4));
+    let items: Vec<_> = specs
+        .iter()
+        .map(|&(label, pattern, div)| {
+            (label, build_wave32_cs(pattern, div, &words), ref_permute_next(pattern.mask()))
+        })
+        .collect();
+    check_cases("ds_permute_b32", &items);
+}
