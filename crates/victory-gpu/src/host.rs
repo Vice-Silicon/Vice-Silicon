@@ -7408,6 +7408,8 @@ impl Batch {
             .map(|(from, to)| to - from)
             .sum();
         let mut total = 0;
+        // Charge the frame counters when the batch finishes, not per range.
+        let mut total_us: u64 = 0;
         #[cfg(feature = "diagnostics")]
         let mut counted = crate::copystat::hold();
         if crate::shadow::parallel_copies_enabled()
@@ -7447,8 +7449,7 @@ impl Batch {
                         self.summary
                             .record(from as u64, (to - from) as u64, shadow.gpu(from as u64));
                     }
-                    PREPARING[0].fetch_add(us, Ordering::Relaxed);
-                    PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+                    total_us = total_us.wrapping_add(us);
                     total += copied;
                     let (from, to) = taken(from, to, (start as usize, (start + len) as usize));
                     let (_, have) = match self.current.entry(key) {
@@ -7462,6 +7463,8 @@ impl Batch {
                     have.insert(from, to, 0);
                 }
             }
+            PREPARING[0].fetch_add(total_us, Ordering::Relaxed);
+            PREPARING[1].fetch_add(total as u64, Ordering::Relaxed);
             return total;
         }
         for (shadow, ranges) in work {
@@ -7481,8 +7484,7 @@ impl Batch {
                     self.summary
                         .record(from as u64, (to - from) as u64, shadow.gpu(from as u64));
                 }
-                PREPARING[0].fetch_add(us, Ordering::Relaxed);
-                PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+                total_us = total_us.wrapping_add(us);
                 total += copied;
                 let (from, to) = taken(from, to, (start as usize, (start + len) as usize));
                 // The copy's memory joins the index as its first range
@@ -7499,6 +7501,8 @@ impl Batch {
                 have.insert(from, to, 0);
             }
         }
+        PREPARING[0].fetch_add(total_us, Ordering::Relaxed);
+        PREPARING[1].fetch_add(total as u64, Ordering::Relaxed);
         total
     }
 
