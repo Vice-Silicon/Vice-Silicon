@@ -1705,19 +1705,29 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         .state
         .files;
     let started = std::time::Instant::now();
-    let mut done = 0;
-    let result = loop {
-        if done == out.len() {
-            break Ok(());
-        }
-        match files.read_at(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            Err(error) => break Err(from_win32(&error)),
-        }
-    };
+    let result = read_exact_at(out, request.offset, |out, offset| files.read_at(out, offset));
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     result
+}
+
+/// Fills a file-backed request, keeping progress across short reads and
+/// retrying interruptions at the same offset.
+fn read_exact_at(
+    out: &mut [u8],
+    offset: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+) -> Result<(), HRESULT> {
+    let mut done = 0;
+    while done < out.len() {
+        let at = offset.checked_add(done as u64).ok_or(E_INVALIDARG)?;
+        match read(&mut out[done..], at) {
+            Ok(0) => return Err(END_OF_FILE),
+            Ok(n) => done += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(from_win32(&error)),
+        }
+    }
+    Ok(())
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -1857,6 +1867,34 @@ mod tests {
 
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    #[test]
+    fn positional_read_retries_interruptions_after_a_short_read() {
+        let mut out = [0; 4];
+        let mut calls = 0;
+        assert_eq!(read_exact_at(&mut out, 100, |remaining, offset| {
+            calls += 1;
+            match calls {
+                1 => {
+                    assert_eq!(offset, 100);
+                    remaining[..2].copy_from_slice(b"ab");
+                    Ok(2)
+                }
+                2 => {
+                    assert_eq!(offset, 102);
+                    Err(std::io::ErrorKind::Interrupted.into())
+                }
+                3 => {
+                    assert_eq!(offset, 102);
+                    remaining.copy_from_slice(b"cd");
+                    Ok(2)
+                }
+                _ => panic!("unexpected extra read"),
+            }
+        }), Ok(()));
+        assert_eq!(&out, b"abcd");
+        assert_eq!(calls, 3);
+    }
 
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {
         // SAFETY: every object here starts with the runtime header.
