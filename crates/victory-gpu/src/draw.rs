@@ -2749,7 +2749,7 @@ impl State {
                 // All UAV writes done before the copy.
                 crate::backend::HostCommands::uav_barrier(list);
                 crate::list::ensure_state(list, resource as This, COPY_SOURCE);
-                let read = crate::capture::read_back(&host.device, &list.list, &t);
+                let read = crate::capture::read_back(&host.device, list, &t);
                 crate::list::ensure_state(list, resource as This, UNORDERED);
                 let Some((buffer, f)) = read else { continue };
                 list.keep(&buffer);
