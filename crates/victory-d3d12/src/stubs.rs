@@ -479,7 +479,7 @@ impl ID3D12Device_Impl for Device_Impl {
         let desc = unsafe { pdesc.as_ref() }
             .copied()
             .ok_or(windows_core::Error::from(E_INVALIDARG))?;
-        let r = resource::committed(self.gpu, &desc, self.device2())?;
+        let r = resource::committed(self.gpu, &desc, heapflags, self.device2())?;
         let r: ID3D12Resource = r.into();
         hand_out(r, riidresource, ppvresource)
     }
