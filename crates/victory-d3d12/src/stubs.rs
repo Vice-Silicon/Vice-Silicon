@@ -180,10 +180,10 @@ impl ID3D12Device_Impl for Device_Impl {
             cpu: cpu as usize,
             gpu,
             count,
-            resources: Mutex::new(vec![0; count]),
+            resources: Resources::new(count),
             patched,
         }));
-        HEAPS.lock().unwrap_or_else(|e| e.into_inner()).push(slots);
+        add_heap(slots);
         // Tables are GPU addresses into heaps, read wherever they point: every
         // shader-visible heap stays resident, bound or not.
         residency::add(buffer);

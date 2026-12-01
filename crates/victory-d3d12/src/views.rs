@@ -21,7 +21,7 @@ pub(crate) fn write(at: usize, entry: DescriptorEntry, resource: Handle) {
     match slot_of(at) {
         Some((slots, i)) => {
             slots.written(i, 1, put);
-            slots.resources.lock().unwrap_or_else(|e| e.into_inner())[i] = resource;
+            slots.resources.set(i, resource);
         }
         None => put(),
     }
@@ -252,41 +252,17 @@ pub(crate) fn copy_all(runs: &[(usize, usize, usize)]) {
         }
     }
     drop(dirty);
-    // What the sources view, gathered under each source heap's lock, then
-    // put down under each destination heap's: no two heaps' locks at once.
-    let mut moved: Vec<Option<Handle>> = Vec::with_capacity(runs.iter().map(|r| r.2).sum());
-    let mut held: Option<(&'static Slots, std::sync::MutexGuard<'static, Vec<Handle>>)> = None;
+    // What the sources view, put down beside the copies. No source lies in
+    // a heap written here (else the runs went one at a time above), so each
+    // run's are read and written in place, without a list of them all and
+    // one of each run's (a host heap sync's copy is thousands of runs of
+    // one descriptor).
     for (&(_, _, n), (from, to)) in runs.iter().zip(&at) {
-        match (from, to) {
-            (Some((f, i)), Some(_)) => {
-                if !held.as_ref().is_some_and(|(h, _)| std::ptr::eq(*h, *f)) {
-                    // The last heap's lock let go before the next is taken.
-                    drop(held.take());
-                    held = Some((f, f.resources.lock().unwrap_or_else(|e| e.into_inner())));
-                }
-                let (_, resources) = held.as_ref().expect("held just now");
-                moved.extend(resources[*i..*i + n].iter().copied().map(Some));
-            }
-            _ => moved.extend(std::iter::repeat_n(None, n)),
-        }
-    }
-    drop(held);
-    let mut held: Option<(&'static Slots, std::sync::MutexGuard<'static, Vec<Handle>>)> = None;
-    let mut k = 0;
-    for (&(_, _, n), (from, to)) in runs.iter().zip(&at) {
-        if let (Some(_), Some((t, j))) = (from, to) {
-            if !held.as_ref().is_some_and(|(h, _)| std::ptr::eq(*h, *t)) {
-                drop(held.take());
-                held = Some((t, t.resources.lock().unwrap_or_else(|e| e.into_inner())));
-            }
-            let (_, resources) = held.as_mut().expect("held just now");
-            for (slot, handle) in resources[*j..*j + n].iter_mut().zip(&moved[k..k + n]) {
-                if let Some(handle) = handle {
-                    *slot = *handle;
-                }
+        if let (Some((f, i)), Some((t, j))) = (from, to) {
+            for k in 0..n {
+                t.resources.set(j + k, f.resources.get(i + k));
             }
         }
-        k += n;
     }
 }
 
@@ -308,9 +284,10 @@ pub(crate) fn copy(dst: usize, src: usize, n: usize) {
         _ => put(),
     }
     if let (Some((from, i)), Some((to, j))) = (from, to) {
-        let moved: Vec<Handle> =
-            from.resources.lock().unwrap_or_else(|e| e.into_inner())[i..i + n].to_vec();
-        to.resources.lock().unwrap_or_else(|e| e.into_inner())[j..j + n].copy_from_slice(&moved);
+        let moved: Vec<Handle> = from.resources.range(i, n);
+        for (k, handle) in moved.into_iter().enumerate() {
+            to.resources.set(j + k, handle);
+        }
     }
 }
 
