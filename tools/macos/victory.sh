@@ -172,7 +172,14 @@ wide_lists() {
     [ "${VICTORY_FAULT_TRACKING:-}" = 1 ] || return 0
     [ "${VICTORY_WIDE_LISTS:-1}" != 0 ] || return 0
     [ -z "${VICTORY_PATCH_WIDE:-}" ] && [ -z "${VICTORY_PATCH_WIDE_DIR:-}" ] || return 0
-    case " $* " in *" --execute "*) ;; *) return 0 ;; esac
+    execute=
+    for arg do
+        case "$arg" in
+            --) break ;;
+            --execute) execute=1; break ;;
+        esac
+    done
+    [ -n "$execute" ] || return 0
     # Wine launches from ROOT, so its default config is in this checkout.
     config="${VICTORY_CONFIG:-$ROOT/victory.toml}"
     if [ -n "${VICTORY_CACHE_DIR:-}" ] || { [ -f "$config" ] && grep -Eq '^[[:space:]]*cache_dir[[:space:]]*=' "$config"; }; then
@@ -191,12 +198,21 @@ wide_lists() {
     }
     if [ -z "$(caches)" ] || ! ls "$(caches | head -n 1)"/images/victory-image-*.dll > /dev/null 2>&1; then
         echo "wide-store lists: binding the title once so the cache holds its images" >&2
-        # The same arguments without --execute: map and bind, then stop.
-        prime=
-        for arg in "$@"; do
-            [ "$arg" = --execute ] || prime="$prime '$(printf '%s' "$arg" | sed "s/'/'\\\\''/g")'"
+        # Append the bind-only arguments and discard the original list.
+        # The for loop iterates over its initial arguments, preserving each
+        # path exactly, including whitespace and quotes.
+        original_count=$#
+        options=1
+        for arg do
+            if [ -n "$options" ]; then
+                case "$arg" in
+                    --execute) continue ;;
+                    --) options= ;;
+                esac
+            fi
+            set -- "$@" "$arg"
         done
-        eval "set -- $prime"
+        shift "$original_count"
         "$WINE" "$target_dir/$TARGET/release/victory.exe" "$@" > /dev/null 2>&1 || true
         "$(dirname "$WINE")/wineserver" -w 2>/dev/null || true
     fi
