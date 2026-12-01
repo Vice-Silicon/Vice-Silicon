@@ -9042,6 +9042,17 @@ fn present_test_pattern() -> bool {
 
 const BUFFERS: u32 = 2;
 
+/// Number of DXGI swap-chain back buffers: 3 when MetalFX Frame Generation
+/// (`VICTORY_FRAMEGEN=1`) is enabled so an interpolated frame and a real frame
+/// can be paced smoothly without stalling, 2 otherwise.
+fn swap_buffers() -> u32 {
+    if crate::external::framegen_enabled() {
+        3
+    } else {
+        BUFFERS
+    }
+}
+
 #[derive(Default)]
 struct Presentation {
     presenter: Option<Presenter>,
@@ -9088,6 +9099,11 @@ struct Presenter {
     compositor: Option<std::result::Result<crate::composite::Compositor, ()>>,
     /// The texture the blend pass writes.
     blended: Option<ID3D12Resource>,
+    /// Secondary command list for real-frame presentation after an interpolated
+    /// frame (`VICTORY_FRAMEGEN=1`).
+    copy_real: Option<HostList>,
+    /// MetalFX Frame Generation presenter state, once tried.
+    framegen: Option<std::result::Result<crate::framegen::FrameGenPresenter, ()>>,
 }
 
 #[derive(Clone, Copy)]
@@ -9239,6 +9255,14 @@ impl Meter {
             );
             crate::ray_skip::log(report_frames);
             crate::ambient_estimate::log(report_frames);
+            let (fg_interp, fg_real) = crate::external::take_framegen_presented();
+            if fg_interp > 0 || fg_real > 0 {
+                let mult = (fg_interp + fg_real) as f64 / fg_real.max(1) as f64;
+                tracing::info!(
+                    "framegen: rendered {fps:.1} fps -> presented {:.1} fps ({fg_interp} interpolated + {fg_real} real, {mult:.2}x)",
+                    fps * mult
+                );
+            }
             let (textures, bytes, used, shared, saved, replaced) = crate::resource::texture_counts();
             let (heaps, heap_used, heap_free) = crate::placement::stats();
             tracing::info!(
@@ -9620,7 +9644,7 @@ impl Host {
                 // SAFETY: no back buffer is held; every submission was waited for.
                 unsafe {
                     p.swap_chain.ResizeBuffers(
-                        BUFFERS,
+                        swap_buffers(),
                         width,
                         height,
                         format,
@@ -9690,6 +9714,148 @@ impl Host {
                 }
             };
             let texture = &source;
+            if crate::external::framegen_enabled() {
+                if p.framegen.is_none()
+                    && let Some(mt) = crate::external::metal_texture(texture)
+                {
+                    p.framegen = Some(
+                        crate::framegen::FrameGenPresenter::new(mt.device).map_err(|why| {
+                            tracing::warn!(%why, "FrameGen disabled for this presenter");
+                        }),
+                    );
+                }
+                if p.copy_real.is_none()
+                    && p.framegen.as_ref().is_some_and(Result::is_ok)
+                    && let Ok(list_real) = self.new_list()
+                {
+                    list_real.close();
+                    p.copy_real = Some(list_real);
+                }
+                if let Some(Ok(fg)) = &mut p.framegen
+                    && let Some((prev_pic, interp_out)) =
+                        fg.ensure_surfaces(&self.device, width, height, format)
+                {
+                    let snap = crate::external::take_latest_framegen_snapshot();
+                    let can_interp = fg.has_prev()
+                        && snap.as_ref().is_some_and(|s| !s.reset)
+                        && p.copy_real.is_some();
+                    if can_interp
+                        && let (Some(snap), Some(copy_real)) = (snap, &mut p.copy_real)
+                    {
+                        list.ResourceBarrier(&[
+                            transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, READ),
+                            transition(&prev_pic, D3D12_RESOURCE_STATE_COPY_DEST, READ),
+                        ]);
+                        if fg.record_interpolate(
+                            list,
+                            texture,
+                            &prev_pic,
+                            &interp_out,
+                            [width, height],
+                            snap,
+                        ) {
+                            list.ResourceBarrier(&[
+                                transition(
+                                    &interp_out,
+                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                ),
+                                transition(
+                                    &back,
+                                    D3D12_RESOURCE_STATE_PRESENT,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                ),
+                            ]);
+                            list.CopyResource(&back, &interp_out);
+                            list.ResourceBarrier(&[
+                                transition(
+                                    &back,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                    D3D12_RESOURCE_STATE_PRESENT,
+                                ),
+                                transition(
+                                    &interp_out,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                ),
+                                transition(&prev_pic, READ, D3D12_RESOURCE_STATE_COPY_DEST),
+                                transition(texture, READ, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                            ]);
+                            p.copy.close();
+                            if async_submit_enabled() || flight1_enabled() {
+                                self.execute_sync(&[&p.copy], &[]);
+                            } else {
+                                self.execute(&[&p.copy]);
+                            }
+                            let pace = fg.half_frame_pace_secs();
+                            crate::external::present_pace(&p.swap_chain, pace);
+                            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                            crate::external::note_framegen_presented(true);
+
+                            // Pass 2: real frame on the next back buffer + update prev_pic.
+                            let index2 = p.swap_chain.GetCurrentBackBufferIndex();
+                            let Ok(back2) = p.swap_chain.GetBuffer::<ID3D12Resource>(index2) else {
+                                return None;
+                            };
+                            copy_real.reset();
+                            let list2 = &copy_real.list;
+                            list2.ResourceBarrier(&[transition(
+                                &back2,
+                                D3D12_RESOURCE_STATE_PRESENT,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                            )]);
+                            list2.CopyResource(&back2, texture);
+                            list2.CopyResource(&prev_pic, texture);
+                            #[cfg(feature = "diagnostics")]
+                            let capture = crate::capture::wanted(frame)
+                                .then(|| crate::capture::read_back(&self.device, copy_real, texture))
+                                .flatten();
+                            #[cfg(feature = "diagnostics")]
+                            let probe = crate::capture::probe(&self.device, copy_real, texture);
+                            #[cfg(not(feature = "diagnostics"))]
+                            let _ = frame;
+                            list2.ResourceBarrier(&[
+                                transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
+                                transition(
+                                    &back2,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                    D3D12_RESOURCE_STATE_PRESENT,
+                                ),
+                            ]);
+                            copy_real.close();
+                            if async_submit_enabled() || flight1_enabled() {
+                                self.execute_sync(&[copy_real], &[]);
+                            } else {
+                                self.execute(&[copy_real]);
+                            }
+                            #[cfg(feature = "diagnostics")]
+                            if let Some((buffer, footprint)) = capture {
+                                crate::capture::save_read_back(frame, &buffer, &footprint);
+                            }
+                            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                            fg.mark_real_presented();
+                            crate::external::note_framegen_presented(false);
+                            p.meter.frame(p.hwnd);
+                            #[cfg(feature = "diagnostics")]
+                            return Some(probe.is_some_and(|b| crate::capture::black(&b)));
+                            #[cfg(not(feature = "diagnostics"))]
+                            return Some(false);
+                        } else {
+                            // Restore barriers before falling back to normal real-frame present.
+                            list.ResourceBarrier(&[
+                                transition(&prev_pic, READ, D3D12_RESOURCE_STATE_COPY_DEST),
+                                transition(texture, READ, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                            ]);
+                        }
+                    }
+                    // No interpolated frame this turn (first frame, reset, or no upscaler snapshot):
+                    // present real frame and seed `prev_pic` for the next pair.
+                    list.CopyResource(&prev_pic, texture);
+                    crate::external::present_pace(&p.swap_chain, 0.0);
+                    fg.mark_real_presented();
+                    crate::external::note_framegen_presented(false);
+                }
+            }
             list.ResourceBarrier(&[transition(
                 &back,
                 D3D12_RESOURCE_STATE_PRESENT,
@@ -9787,7 +9953,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: swap_buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
@@ -9797,7 +9963,7 @@ impl Host {
                 .map_err(|e| ("swap chain", e))?;
             let copy = self.new_list().map_err(|e| ("copy list", e))?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            tracing::info!(width, height, format = format.0, buffers = swap_buffers(), "presenting to a window");
             Ok(Presenter {
                 swap_chain,
                 queue: queue.clone(),
@@ -9809,6 +9975,8 @@ impl Host {
                 meter: Meter::new(),
                 compositor: None,
                 blended: None,
+                copy_real: None,
+                framegen: None,
             })
         }
     }
