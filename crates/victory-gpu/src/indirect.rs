@@ -28,7 +28,7 @@ use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 
-use crate::backend::{BufferState, HostCommands};
+use crate::backend::{BufferState, HostCommands, HostCompute};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1151,16 +1151,14 @@ fn bound_with(
         let dst_gpu = unsafe { out.GetGPUVirtualAddress() };
         (out, 0, dst_gpu)
     };
-    let l = &list.list;
     let flags = u32::from(count.is_some()) | (u32::from(indirect_rest()) << 1);
     let constants = [kind, stride, records, flags, widest()];
-    // SAFETY: an open list; our root signature, pipeline and buffers, and
-    // title buffers' copies the caller's list holds.
-    unsafe {
-        if let Some(cmd7) = cmd7 {
-            // Earlier compute writes (title argument/count passes and previous
-            // clamp's budget update) -> this clamp's SRV (args/count) and UAV
-            // (budget/disjoint dest) accesses.
+    if let Some(cmd7) = cmd7 {
+        // Earlier compute writes (title argument/count passes and previous
+        // clamp's budget update) -> this clamp's SRV (args/count) and UAV
+        // (budget/disjoint dest) accesses.
+        // SAFETY: an open list; live cmd7 interface.
+        unsafe {
             global_barrier(
                 cmd7,
                 D3D12_BARRIER_SYNC_COMPUTE_SHADING,
@@ -1168,29 +1166,32 @@ fn bound_with(
                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                 D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             );
-            note_barriers(1);
-        } else {
-            // Earlier shader writes (the title's argument passes) first.
-            list.buffer_barriers(
-                &[(&out, BufferState::Common, BufferState::UnorderedAccess)],
-                true,
-            );
-            note_barriers(2);
         }
-        l.SetComputeRootSignature(&c.root);
-        l.SetPipelineState(&c.pso);
-        l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-        l.SetComputeRootShaderResourceView(1, gpu);
-        l.SetComputeRootUnorderedAccessView(2, budget);
-        l.SetComputeRootUnorderedAccessView(3, dst_gpu);
-        // Set even when not read: a root view has to be set.
-        l.SetComputeRootShaderResourceView(4, count.unwrap_or(gpu));
-        if c.words {
-            l.SetComputeRootUnorderedAccessView(5, budget);
-        }
-        // One group walks every record (up to the count).
-        l.Dispatch(records.min(1), 1, 1);
-        if let Some(cmd7) = cmd7 {
+        note_barriers(1);
+    } else {
+        // Earlier shader writes (the title's argument passes) first.
+        list.buffer_barriers(
+            &[(&out, BufferState::Common, BufferState::UnorderedAccess)],
+            true,
+        );
+        note_barriers(2);
+    }
+    list.set_compute_root_signature(&c.root);
+    list.set_pipeline_state(&c.pso);
+    list.set_compute_constants(0, &constants, 0);
+    list.set_compute_srv(1, gpu);
+    list.set_compute_uav(2, budget);
+    list.set_compute_uav(3, dst_gpu);
+    // Set even when not read: a root view has to be set.
+    list.set_compute_srv(4, count.unwrap_or(gpu));
+    if c.words {
+        list.set_compute_uav(5, budget);
+    }
+    // One group walks every record (up to the count).
+    list.dispatch(records.min(1), 1, 1);
+    if let Some(cmd7) = cmd7 {
+        // SAFETY: an open list; live cmd7 interface.
+        unsafe {
             global_barrier(
                 cmd7,
                 D3D12_BARRIER_SYNC_COMPUTE_SHADING,
@@ -1198,18 +1199,18 @@ fn bound_with(
                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                 D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
             );
-            note_barriers(1);
-        } else {
-            list.buffer_barriers(
-                &[(
-                    &out,
-                    BufferState::UnorderedAccess,
-                    BufferState::IndirectArgument,
-                )],
-                true,
-            );
-            note_barriers(2);
         }
+        note_barriers(1);
+    } else {
+        list.buffer_barriers(
+            &[(
+                &out,
+                BufferState::UnorderedAccess,
+                BufferState::IndirectArgument,
+            )],
+            true,
+        );
+        note_barriers(2);
     }
     list.note_work(true);
     Some((out, dst_offset))

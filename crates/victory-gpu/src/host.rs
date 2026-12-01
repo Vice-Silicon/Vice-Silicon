@@ -5,7 +5,9 @@
 //! overlap them with per-submission fences once more than clears run.
 
 mod calls;
+mod descriptors;
 mod flight;
+mod pipelines;
 #[cfg(test)]
 mod present_probe;
 pub(crate) mod same_copy;
@@ -19,9 +21,9 @@ use std::time::{Duration, Instant};
 
 use crate::backend::{
     BackendKind, BufferState, ClearRect, HostBackend, HostCommands, HostCompute, HostExecution,
-    HostGpu, HostGraphics, HostMemory, HostPipelines, HostPresent, HostRect, HostRenderTargets,
-    HostTextures, IndexBufferView, TextureBox, TextureCopyLocation, TextureState, TitleBuffer,
-    VertexBufferView, Viewport,
+    HostGpu, HostGraphics, HostGraphicsBindings, HostMemory, HostPresent, HostRect,
+    HostRenderTargets, HostTextures, IndexBufferView, TextureBox, TextureCopyLocation,
+    TextureState, TitleBuffer, VertexBufferView, Viewport,
 };
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -7390,6 +7392,21 @@ fn taken(from: usize, to: usize, memory: (usize, usize)) -> (usize, usize) {
 /// its copy has failed (asked before each, the world's 80 copies per frame
 /// cost 60 ms).
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    copy_mapped_inner(dst, src, len, title_dst, false);
+}
+
+/// Reads a mapped span of a tracked texture into scratch memory at submission.
+pub(crate) fn copy_tracked_texture(dst: &mut [u8], src: *const u8) {
+    copy_mapped_inner(dst.as_mut_ptr(), src, dst.len(), false, true);
+}
+
+fn copy_mapped_inner(
+    dst: *mut u8,
+    src: *const u8,
+    len: usize,
+    title_dst: bool,
+    _tracked_texture: bool,
+) {
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
@@ -7410,10 +7427,13 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     let moved = std::time::Instant::now();
     let whole = read(src, dst, len);
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(
-        crate::copystat::C::MoveUs,
-        moved.elapsed().as_micros() as u64,
-    );
+    {
+        let elapsed_us = moved.elapsed().as_micros() as u64;
+        crate::copystat::add(crate::copystat::C::MoveUs, elapsed_us);
+        if _tracked_texture {
+            crate::copystat::texture_read(len, elapsed_us, whole);
+        }
+    }
     if whole {
         return;
     }
@@ -8004,35 +8024,6 @@ impl HostMemory for Host {
     }
 }
 
-impl HostPipelines for Host {
-    type RootSignature = ID3D12RootSignature;
-    type PipelineState = ID3D12PipelineState;
-    type PipelineError = windows::core::Error;
-
-    fn create_root_signature(&self, blob: &[u8]) -> windows::core::Result<ID3D12RootSignature> {
-        // SAFETY: `blob` contains serialized root signature bytes or embedded container bytes.
-        unsafe { self.device.CreateRootSignature(0, blob) }
-    }
-
-    fn create_compute_pipeline(
-        &self,
-        root: &ID3D12RootSignature,
-        bytecode: &[u8],
-    ) -> windows::core::Result<ID3D12PipelineState> {
-        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            // SAFETY: a borrowed pointer the description never releases.
-            pRootSignature: unsafe { std::mem::transmute_copy(root) },
-            CS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: bytecode.as_ptr().cast(),
-                BytecodeLength: bytecode.len(),
-            },
-            ..Default::default()
-        };
-        // SAFETY: `desc` points to `root` and `bytecode` for the duration of the call.
-        unsafe { self.device.CreateComputePipelineState(&desc) }
-    }
-}
-
 impl HostPresent for Host {
     type Texture = ID3D12Resource;
 
@@ -8596,6 +8587,52 @@ impl HostExecution for HostList {
     }
 }
 
+impl HostGraphicsBindings for HostList {
+    type RootSignature = ID3D12RootSignature;
+    type GpuView = D3D12_GPU_DESCRIPTOR_HANDLE;
+
+    fn set_graphics_root_signature(&self, root: &ID3D12RootSignature) {
+        // SAFETY: an open command list and a live root signature.
+        unsafe { self.list.SetGraphicsRootSignature(root) };
+    }
+
+    fn set_graphics_constants(&self, slot: u32, words: &[u32], offset: u32) {
+        if words.is_empty() {
+            return;
+        }
+        // SAFETY: an open command list and `words` covers `words.len()` dwords.
+        unsafe {
+            self.list
+                .SetGraphicsRoot32BitConstants(slot, words.len() as u32, words.as_ptr().cast(), offset);
+        }
+    }
+
+    fn set_graphics_cbv(&self, slot: u32, gpu_address: u64) {
+        // SAFETY: an open command list and a live host GPU buffer address.
+        unsafe { self.list.SetGraphicsRootConstantBufferView(slot, gpu_address) };
+    }
+
+    fn set_graphics_srv(&self, slot: u32, gpu_address: u64) {
+        // SAFETY: an open command list and a live host GPU buffer address.
+        unsafe { self.list.SetGraphicsRootShaderResourceView(slot, gpu_address) };
+    }
+
+    fn set_graphics_uav(&self, slot: u32, gpu_address: u64) {
+        // SAFETY: an open command list and a live host GPU buffer address.
+        unsafe { self.list.SetGraphicsRootUnorderedAccessView(slot, gpu_address) };
+    }
+
+    fn set_graphics_descriptor_table(&self, slot: u32, base: &D3D12_GPU_DESCRIPTOR_HANDLE) {
+        // SAFETY: an open command list and a live shader-visible descriptor handle.
+        unsafe { self.list.SetGraphicsRootDescriptorTable(slot, *base) };
+    }
+
+    fn set_compute_descriptor_table(&self, slot: u32, base: &D3D12_GPU_DESCRIPTOR_HANDLE) {
+        // SAFETY: an open command list and a live shader-visible descriptor handle.
+        unsafe { self.list.SetComputeRootDescriptorTable(slot, *base) };
+    }
+}
+
 impl Host {
     /// An unmapped `D3D12_HEAP_TYPE_READBACK` buffer of `size` bytes in
     /// `D3D12_RESOURCE_STATE_COPY_DEST`.
@@ -8835,6 +8872,7 @@ impl Meter {
         self.frames += 1;
         crate::memory::log_frame();
         crate::rewritten::frame();
+        crate::watch::frame_end();
         #[cfg(feature = "diagnostics")]
         crate::watch::frame_done();
         let next = FrameWindow {
@@ -11499,1008 +11537,4 @@ mod waiting_on_tests {
 /// `VICTORY_PHYSICAL_TILES=1`: a title buffer on physical pages that are GPU
 /// memory is read in place (`crate::tiled`).
 #[cfg(test)]
-mod tiled_tests {
-    use crate::alias::{PhysicalHeap, Tile};
-    use crate::backend::{BufferState, HostCommands, HostGpu, HostMemory};
-    use crate::watch::PAGE;
-    use std::sync::Mutex;
-
-    /// What the test's "runtime" maps: page address and its tile.
-    static SHOWN: Mutex<Vec<(usize, Tile)>> = Mutex::new(Vec::new());
-
-    fn lookup(at: usize, len: usize, out: &mut Vec<Option<Tile>>) -> bool {
-        let shown = SHOWN.lock().unwrap();
-        out.clear();
-        out.extend((at / PAGE..(at + len).div_ceil(PAGE)).map(|page| {
-            shown.iter().find(|(a, _)| *a == page * PAGE).map(|(_, t)| t.clone())
-        }));
-        true
-    }
-
-    /// Title memory of four pages showing heap tiles 2, 0, 3, 1 in turn.
-    #[test]
-    fn a_buffer_on_gpu_physical_pages_is_read_and_written_in_place() {
-        let Some(host) = super::host() else {
-            return; // no host GPU here
-        };
-        let _mode = super::flight::ModeGuard::new(false, false);
-        crate::alias::TEST_PHYSICAL_TILES.with(|c| c.set(Some(true)));
-        if !crate::alias::physical_tiles() {
-            crate::alias::TEST_PHYSICAL_TILES.with(|c| c.set(None));
-            return; // not Rosetta and D3DMetal
-        }
-        crate::tiled::on_physical_tiles(lookup);
-        let heap = PhysicalHeap::new(&host.device, 4 * PAGE).expect("a CPU-visible heap");
-        // SAFETY: a fresh reservation of four pages, never freed (its
-        // addresses stay the test's).
-        let at = unsafe {
-            windows_sys::Win32::System::Memory::VirtualAlloc(
-                std::ptr::null(),
-                4 * PAGE,
-                windows_sys::Win32::System::Memory::MEM_RESERVE | windows_sys::Win32::System::Memory::MEM_COMMIT,
-                windows_sys::Win32::System::Memory::PAGE_READWRITE,
-            )
-        } as usize;
-        assert_ne!(at, 0);
-        let order = [2usize, 0, 3, 1];
-        for (k, &tile) in order.iter().enumerate() {
-            // SAFETY: our reservation's page and the heap's tile.
-            assert!(unsafe { heap.alias_view(at + k * PAGE, tile * PAGE, PAGE) }, "remap page {k}");
-            SHOWN.lock().unwrap().push((at + k * PAGE, heap.tile(tile * PAGE).unwrap()));
-        }
-        // The title writes each page through its own address.
-        for k in 0..4 {
-            // SAFETY: mapped read-write.
-            unsafe { ((at + k * PAGE) as *mut u32).write_volatile(0x1000 + k as u32) };
-        }
-        let resource = 0x7e57_0000_usize;
-        crate::shadow::register(resource, at as u64, (4 * PAGE) as u64);
-        let copy = crate::shadow::find(at as u64, (4 * PAGE) as u64).expect("a copy");
-        assert!(copy.is_aliased(), "the copy reads the pages in place");
-
-        // The GPU reads what the title wrote, with no refresh.
-        let (out, out_ptr) = host.mapped_buffer(64, true).expect("readback");
-        let read = |page: usize| {
-            // SAFETY: mapped readback memory, no copy into it in flight.
-            unsafe { out_ptr.cast::<u32>().write_volatile(0xDEAD_DEAD) };
-            let list = host.new_list().unwrap();
-            list.copy_buffer(&out, 0, &copy.buffer, copy.offset((at + page * PAGE) as u64), 4);
-            list.keep(&out);
-            HostCommands::close(&list);
-            host.execute(&[&list]);
-            // SAFETY: the copy has run.
-            unsafe { out_ptr.cast::<u32>().read_volatile() }
-        };
-        for k in 0..4 {
-            assert_eq!(read(k), 0x1000 + k as u32, "page {k} as the GPU reads it");
-        }
-        // What the GPU writes the title reads at once.
-        let (src, src_ptr) = host.upload_buffer(64).expect("upload");
-        // SAFETY: mapped upload memory.
-        unsafe { src_ptr.cast::<u32>().write_volatile(0xBEEF) };
-        let list = host.new_list().unwrap();
-        list.copy_buffer(&copy.buffer, copy.offset((at + 2 * PAGE + 8) as u64), &src, 0, 4);
-        list.keep(&src);
-        HostCommands::close(&list);
-        host.execute(&[&list]);
-        // SAFETY: mapped read-write.
-        assert_eq!(unsafe { ((at + 2 * PAGE + 8) as *const u32).read_volatile() }, 0xBEEF);
-
-        // The title maps tile 3 at its second page as well: the copy follows.
-        // SAFETY: as above.
-        assert!(unsafe { heap.alias_view(at + PAGE, 3 * PAGE, PAGE) });
-        crate::tiled::physical_retiled(at + PAGE, PAGE, &[heap.tile(3 * PAGE)]);
-        assert_eq!(read(1), 0x1002, "the second page shows tile 3 now");
-        // Unmapped, it reads zeros (D3DMetal ignores null tile mappings: a
-        // tile of zeros stands in), and the other pages are as they were.
-        crate::tiled::physical_retiled(at + PAGE, PAGE, &[None]);
-        assert_eq!(read(1), 0, "an unmapped page reads zeros");
-        assert_eq!([read(0), read(3)], [0x1000, 0x1003]);
-
-        crate::shadow::unregister(resource, at as u64);
-        // Only this test's pages: the tests run side by side.
-        SHOWN
-            .lock()
-            .unwrap()
-            .retain(|(a, _)| *a < at || *a >= at + 4 * PAGE);
-        crate::alias::TEST_PHYSICAL_TILES.with(|c| c.set(None));
-    }
-
-    /// `VICTORY_PHYSICAL_RUNS=1`: title memory of three pages showing heap
-    /// tiles 1, 2, 3 in order reads the heap's own buffer from tile 1; once
-    /// the title maps tile 0 at its second page, that copy is taken out and
-    /// the next one, over tiles, shows the new page.
-    #[test]
-    fn a_buffer_on_one_run_of_a_heap_reads_its_buffer() {
-        let Some(host) = super::host() else {
-            return; // no host GPU here
-        };
-        let _mode = super::flight::ModeGuard::new(false, false);
-        crate::alias::TEST_PHYSICAL_TILES.with(|c| c.set(Some(true)));
-        if !crate::alias::physical_tiles() {
-            crate::alias::TEST_PHYSICAL_TILES.with(|c| c.set(None));
-            return; // not Rosetta and D3DMetal
-        }
-        crate::tiled::TEST_PHYSICAL_RUNS.with(|c| c.set(Some(true)));
-        crate::tiled::on_physical_tiles(lookup);
-        let heap = PhysicalHeap::new(&host.device, 4 * PAGE).expect("a CPU-visible heap");
-        // SAFETY: a fresh reservation of three pages, never freed (its
-        // addresses stay the test's).
-        let at = unsafe {
-            windows_sys::Win32::System::Memory::VirtualAlloc(
-                std::ptr::null(),
-                3 * PAGE,
-                windows_sys::Win32::System::Memory::MEM_RESERVE
-                    | windows_sys::Win32::System::Memory::MEM_COMMIT,
-                windows_sys::Win32::System::Memory::PAGE_READWRITE,
-            )
-        } as usize;
-        assert_ne!(at, 0);
-        for k in 0..3 {
-            // SAFETY: our reservation's page and the heap's tile.
-            let mapped = unsafe { heap.alias_view(at + k * PAGE, (k + 1) * PAGE, PAGE) };
-            assert!(mapped, "remap page {k}");
-            SHOWN
-                .lock()
-                .unwrap()
-                .push((at + k * PAGE, heap.tile((k + 1) * PAGE).unwrap()));
-        }
-        for k in 0..3 {
-            // SAFETY: mapped read-write.
-            unsafe { ((at + k * PAGE) as *mut u32).write_volatile(0x2000 + k as u32) };
-        }
-        let resource = 0x7e57_1000_usize;
-        crate::shadow::register(resource, at as u64, (3 * PAGE) as u64);
-        let copy = crate::shadow::find(at as u64, (3 * PAGE) as u64).expect("a copy");
-        assert!(copy.is_aliased(), "the copy reads the pages in place");
-        assert_eq!(
-            copy.offset(at as u64),
-            PAGE as u64,
-            "on the heap's own buffer, from tile 1"
-        );
-
-        let (out, out_ptr) = host.mapped_buffer(64, true).expect("readback");
-        let read = |copy: &crate::shadow::Shadow, page: usize| {
-            // SAFETY: mapped readback memory, no copy into it in flight.
-            unsafe { out_ptr.cast::<u32>().write_volatile(0xDEAD_DEAD) };
-            let list = host.new_list().unwrap();
-            list.copy_buffer(
-                &out,
-                0,
-                &copy.buffer,
-                copy.offset((at + page * PAGE) as u64),
-                4,
-            );
-            list.keep(&out);
-            HostCommands::close(&list);
-            host.execute(&[&list]);
-            // SAFETY: the copy has run.
-            unsafe { out_ptr.cast::<u32>().read_volatile() }
-        };
-        for k in 0..3 {
-            assert_eq!(
-                read(&copy, k),
-                0x2000 + k as u32,
-                "page {k} as the GPU reads it"
-            );
-        }
-        // What the GPU writes the title reads at once.
-        let (src, src_ptr) = host.upload_buffer(64).expect("upload");
-        // SAFETY: mapped upload memory.
-        unsafe { src_ptr.cast::<u32>().write_volatile(0xFEED) };
-        let list = host.new_list().unwrap();
-        list.copy_buffer(
-            &copy.buffer,
-            copy.offset((at + 2 * PAGE + 8) as u64),
-            &src,
-            0,
-            4,
-        );
-        list.keep(&src);
-        HostCommands::close(&list);
-        host.execute(&[&list]);
-        // SAFETY: mapped read-write.
-        let seen = unsafe { ((at + 2 * PAGE + 8) as *const u32).read_volatile() };
-        assert_eq!(seen, 0xFEED);
-
-        // The title maps tile 0 at its second page: the copy on the run goes.
-        // SAFETY: tile 0 holds what the title wrote nowhere yet: zeros.
-        assert!(unsafe { heap.alias_view(at + PAGE, 0, PAGE) });
-        {
-            let mut shown = SHOWN.lock().unwrap();
-            shown.retain(|(a, _)| *a != at + PAGE);
-            shown.push((at + PAGE, heap.tile(0).unwrap()));
-        }
-        // SAFETY: mapped read-write.
-        unsafe { ((at + PAGE) as *mut u32).write_volatile(0x2100) };
-        crate::tiled::physical_retiled(at + PAGE, PAGE, &[heap.tile(0)]);
-        let again = crate::shadow::find(at as u64, (3 * PAGE) as u64).expect("a copy again");
-        assert!(
-            !std::sync::Arc::ptr_eq(&copy, &again),
-            "the copy on the run was taken out"
-        );
-        assert!(
-            again.is_aliased(),
-            "the new copy reads the pages in place too"
-        );
-        assert_eq!(
-            again.offset(at as u64),
-            0,
-            "over tiles, not one run any more"
-        );
-        assert_eq!(
-            [read(&again, 0), read(&again, 1), read(&again, 2)],
-            [0x2000, 0x2100, 0x2002]
-        );
-
-        crate::shadow::unregister(resource, at as u64);
-        SHOWN
-            .lock()
-            .unwrap()
-            .retain(|(a, _)| *a < at || *a >= at + 3 * PAGE);
-        crate::tiled::TEST_PHYSICAL_RUNS.with(|c| c.set(None));
-        crate::alias::TEST_PHYSICAL_TILES.with(|c| c.set(None));
-    }
-    /// A buffer with a page that is not GPU memory is copied as before.
-    #[test]
-    fn a_buffer_off_gpu_pages_is_copied() {
-        if super::host().is_none() {
-            return;
-        }
-        crate::alias::TEST_PHYSICAL_TILES.with(|c| c.set(Some(true)));
-        crate::tiled::on_physical_tiles(lookup);
-        let p = crate::watch::tests::pool(2);
-        crate::shadow::register(p, p as u64, (2 * PAGE) as u64);
-        let copy = crate::shadow::find(p as u64, (2 * PAGE) as u64).expect("a copy");
-        assert!(!copy.is_aliased());
-        crate::shadow::unregister(p, p as u64);
-        drop(copy);
-        crate::watch::tests::free(p);
-        crate::alias::TEST_PHYSICAL_TILES.with(|c| c.set(None));
-    }
-
-    fn copy_and_barrier_roundtrip<H>(host: &H)
-    where
-        H: HostGpu + HostMemory,
-        H::Error: std::fmt::Debug,
-        H::List: HostCommands<Buffer = H::Buffer>,
-    {
-        const WORDS: [u32; 4] = [0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00];
-        let (upload, upload_ptr) = host.upload_buffer(64).expect("upload buffer");
-        let mid = host.default_buffer(64).expect("mid default buffer");
-        let dst = host.default_buffer(64).expect("dst default buffer");
-        let (readback, readback_ptr) = host.readback_buffer(64).expect("readback buffer");
-
-        // SAFETY: `upload_ptr` and `readback_ptr` are mapped 64-byte buffers
-        // owned by this test with no submission referencing them yet.
-        unsafe {
-            std::ptr::copy_nonoverlapping(WORDS.as_ptr(), upload_ptr.cast::<u32>(), WORDS.len());
-            std::ptr::write_bytes(readback_ptr, 0, 16);
-        }
-
-        let list = host.new_list().expect("new list");
-        list.copy_buffer(&mid, 16, &upload, 0, 16);
-        list.buffer_barrier(&mid, BufferState::CopyDest, BufferState::CopySource);
-        list.uav_barrier();
-        list.copy_whole_buffer(&dst, &mid);
-        list.buffer_barrier(&dst, BufferState::CopyDest, BufferState::CopySource);
-        list.copy_buffer(&readback, 0, &dst, 16, 16);
-        list.close();
-        host.execute(&[&list]);
-
-        let got = unsafe {
-            // SAFETY: `host.execute` waited for the submission to finish.
-            std::slice::from_raw_parts(readback_ptr.cast::<u32>(), WORDS.len())
-        };
-        assert_eq!(got, &WORDS);
-    }
-
-    #[test]
-    fn host_memory_title_buffer_zero_copy_roundtrip() {
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
-        };
-
-        let Some(host) = super::host() else {
-            return;
-        };
-        let _mode = super::ModeGuard::new(false, false);
-        let page = crate::watch::PAGE;
-        // SAFETY: standalone `PAGE`-byte allocation freed after `tb` drops.
-        let ptr = unsafe {
-            VirtualAlloc(
-                std::ptr::null(),
-                page,
-                MEM_RESERVE | MEM_COMMIT,
-                PAGE_READWRITE,
-            )
-        }
-        .cast::<u8>();
-        assert!(!ptr.is_null());
-
-        // SAFETY: `ptr` is valid RW memory of `page` bytes.
-        unsafe { ptr.cast::<u32>().write_volatile(0x1357_2468) };
-
-        let Some(tb) = (unsafe {
-            // SAFETY: `[ptr, ptr + page)` is committed, page-aligned, owned, and outlives `tb`.
-            host.title_buffer(ptr as usize, page, true)
-        }) else {
-            // SAFETY: `ptr` was allocated with `VirtualAlloc`.
-            unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE) };
-            return;
-        };
-
-        // SAFETY: `tb.buffer` is live.
-        assert_eq!(tb.gpu, unsafe { tb.buffer.GetGPUVirtualAddress() } + tb.offset);
-
-        let (readback, readback_ptr) = host.readback_buffer(64).expect("readback buffer");
-        let (upload, upload_ptr) = host.upload_buffer(64).expect("upload buffer");
-
-        // 1. Existing contents survived creation (`preserve_contents = true`).
-        let list = host.new_list().expect("list 1");
-        list.copy_buffer(&readback, 0, &tb.buffer, tb.offset, 4);
-        HostCommands::close(&list);
-        host.execute(&[&list]);
-        // SAFETY: `host.execute` waited for completion.
-        assert_eq!(unsafe { readback_ptr.cast::<u32>().read_volatile() }, 0x1357_2468);
-
-        // 2. CPU write is visible to the GPU without a refresh copy.
-        // SAFETY: `ptr` is mapped title memory.
-        unsafe { ptr.cast::<u32>().write_volatile(0xCAFE_BABE) };
-        let list = host.new_list().expect("list 2");
-        list.copy_buffer(&readback, 0, &tb.buffer, tb.offset, 4);
-        HostCommands::close(&list);
-        host.execute(&[&list]);
-        // SAFETY: `host.execute` waited for completion.
-        assert_eq!(unsafe { readback_ptr.cast::<u32>().read_volatile() }, 0xCAFE_BABE);
-
-        // 3. GPU write is visible to the CPU without a copy-back.
-        // SAFETY: `upload_ptr` is mapped upload memory.
-        unsafe { upload_ptr.cast::<u32>().write_volatile(0xBEEF_F00D) };
-        let list = host.new_list().expect("list 3");
-        list.copy_buffer(&tb.buffer, tb.offset + 16, &upload, 0, 4);
-        HostCommands::close(&list);
-        host.execute(&[&list]);
-        // SAFETY: `host.execute` waited for completion.
-        assert_eq!(unsafe { ptr.add(16).cast::<u32>().read_volatile() }, 0xBEEF_F00D);
-
-        drop(tb);
-        // SAFETY: `tb` is dropped before freeing the backing allocation.
-        unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE) };
-    }
-
-    #[test]
-    fn host_commands_copy_and_barrier_roundtrip() {
-        let Some(host) = super::host() else {
-            return;
-        };
-        let _mode = super::ModeGuard::new(false, false);
-        copy_and_barrier_roundtrip(host);
-    }
-
-    #[test]
-    fn host_pipelines_create_root_and_compute_roundtrip() {
-        use crate::backend::{HostCommands, HostGpu, HostMemory, HostPipelines};
-        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-        use windows::Win32::Graphics::Direct3D::ID3DBlob;
-        use windows::Win32::Graphics::Direct3D12::*;
-        use windows::core::s;
-
-        let Some(host) = super::host() else {
-            return;
-        };
-        let _mode = super::ModeGuard::new(false, false);
-
-        const SRC: &[u8] = b"RWByteAddressBuffer out_buf : register(u0);
-[numthreads(1, 1, 1)]
-void main() { out_buf.Store(0, 0xCAFEBABEu); }";
-
-        let mut code: Option<ID3DBlob> = None;
-        // SAFETY: valid static HLSL source string.
-        unsafe {
-            D3DCompile(
-                SRC.as_ptr().cast(),
-                SRC.len(),
-                None,
-                None,
-                None,
-                s!("main"),
-                s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                None,
-            )
-        }
-        .expect("D3DCompile cs_5_1");
-        let code = code.unwrap();
-        // SAFETY: compiled blob owns its bytecode slice.
-        let cs_bytes = unsafe {
-            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
-        };
-
-        let param = D3D12_ROOT_PARAMETER1 {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
-            Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                    ShaderRegister: 0,
-                    RegisterSpace: 0,
-                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
-                },
-            },
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-        };
-        let rs_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
-            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
-            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
-                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
-                    NumParameters: 1,
-                    pParameters: &param,
-                    NumStaticSamplers: 0,
-                    pStaticSamplers: std::ptr::null(),
-                    Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
-                },
-            },
-        };
-        let mut rs_blob: Option<ID3DBlob> = None;
-        // SAFETY: valid versioned root signature description.
-        unsafe { D3D12SerializeVersionedRootSignature(&rs_desc, &mut rs_blob, None) }
-            .expect("serialize root signature");
-        let rs_blob = rs_blob.unwrap();
-        // SAFETY: serialized blob owns its bytes.
-        let rs_bytes = unsafe {
-            std::slice::from_raw_parts(
-                rs_blob.GetBufferPointer().cast::<u8>(),
-                rs_blob.GetBufferSize(),
-            )
-        };
-
-        let root = host
-            .create_root_signature(rs_bytes)
-            .expect("create_root_signature");
-        let pso = host
-            .create_compute_pipeline(&root, cs_bytes)
-            .expect("create_compute_pipeline");
-
-        let (out, out_ptr) = host.shared_buffer(64).expect("shared buffer");
-        // SAFETY: mapped 64-byte shared buffer owned by this test.
-        unsafe { out_ptr.cast::<u32>().write_volatile(0) };
-        // SAFETY: live shared buffer.
-        let gpu = unsafe { out.GetGPUVirtualAddress() };
-
-        let list = host.new_list().expect("new list");
-        // SAFETY: open list, live root signature, pipeline, and UAV buffer.
-        unsafe {
-            list.list.SetComputeRootSignature(&root);
-            list.list.SetComputeRootUnorderedAccessView(0, gpu);
-            list.list.SetPipelineState(&pso);
-            list.list.Dispatch(1, 1, 1);
-        }
-        HostCommands::close(&list);
-        host.execute(&[&list]);
-
-        // SAFETY: `host.execute` waited for completion.
-        assert_eq!(unsafe { out_ptr.cast::<u32>().read_volatile() }, 0xCAFE_BABE);
-    }
-
-    #[test]
-    fn host_compute_dispatch_roundtrip() {
-        use crate::backend::{BufferState, HostCommands, HostCompute, HostGpu, HostMemory};
-        use crate::compute::{Param, pipeline};
-        use windows::core::s;
-
-        let Some(host) = super::host() else {
-            return;
-        };
-        let _mode = super::ModeGuard::new(false, false);
-
-        let Ok((root, pso)) = pipeline(
-            r#"
-cbuffer C : register(b0) { uint addend; uint unused0; uint unused1; uint unused2; };
-RWByteAddressBuffer dst : register(u0);
-[numthreads(4, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    dst.Store(id.x * 4, addend + id.x);
-}
-"#,
-            s!("host_compute_roundtrip"),
-            0,
-            &[
-                Param::Constants {
-                    register: 0,
-                    count: 4,
-                },
-                Param::Uav { register: 0 },
-            ],
-        ) else {
-            return;
-        };
-        let (out, _) = host.shared_buffer(64).expect("shared buffer");
-        let (readback, readback_ptr) = host.readback_buffer(64).expect("readback buffer");
-        // SAFETY: `readback_ptr` is a mapped 64-byte readback buffer.
-        unsafe { std::ptr::write_bytes(readback_ptr, 0, 16) };
-        // SAFETY: `out` is a live UAV-capable buffer in `COMMON`.
-        let out_gpu = unsafe { out.GetGPUVirtualAddress() };
-
-        let list = host.new_list().expect("new list");
-        list.buffer_barrier(&out, BufferState::Common, BufferState::UnorderedAccess);
-        list.set_compute_root_signature(&root);
-        list.set_pipeline_state(&pso);
-        list.set_compute_constants(0, &[100, 0, 0, 0], 0);
-        list.set_compute_constant(0, 200, 0);
-        list.set_compute_uav(1, out_gpu);
-        list.dispatch(1, 1, 1);
-        list.buffer_barrier(&out, BufferState::UnorderedAccess, BufferState::CopySource);
-        list.copy_buffer(&readback, 0, &out, 0, 16);
-        HostCommands::close(&list);
-        host.execute(&[&list]);
-
-        let got = unsafe {
-            // SAFETY: `host.execute` waited for completion.
-            std::slice::from_raw_parts(readback_ptr.cast::<u32>(), 4)
-        };
-        assert_eq!(got, &[200, 201, 202, 203]);
-    }
-
-    #[test]
-    fn host_textures_copy_and_barrier_roundtrip() {
-        use crate::backend::{
-            HostCommands, HostGpu, HostMemory, HostTextures, TextureBox, TextureCopyLocation,
-            TextureFootprint, TextureState,
-        };
-        use windows::Win32::Graphics::Direct3D12::*;
-        use windows::Win32::Graphics::Dxgi::Common::*;
-
-        let Some(host) = super::host() else {
-            return;
-        };
-        let _mode = super::ModeGuard::new(false, false);
-
-        const W: u32 = 4;
-        const H: u32 = 4;
-        const ROW_PITCH: u32 = 256;
-        const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
-        let tex_desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: u64::from(W),
-            Height: H,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: FORMAT,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            ..Default::default()
-        };
-        let default_heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        };
-        let mut tex_a: Option<ID3D12Resource> = None;
-        let mut tex_b: Option<ID3D12Resource> = None;
-        // SAFETY: plain 4x4 RGBA8 default textures.
-        unsafe {
-            host.device
-                .CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &tex_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tex_a)
-                .unwrap();
-            host.device
-                .CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &tex_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut tex_b)
-                .unwrap();
-        }
-        let (tex_a, tex_b) = (tex_a.unwrap(), tex_b.unwrap());
-
-        let bytes = u64::from(ROW_PITCH) * u64::from(H);
-        let (upload, upload_ptr) = host.upload_buffer(bytes).expect("upload buffer");
-        let (readback, readback_ptr) = host.readback_buffer(bytes).expect("readback buffer");
-        let footprint = TextureFootprint {
-            offset: 0,
-            format: FORMAT.0 as u32,
-            width: W,
-            height: H,
-            depth: 1,
-            row_pitch: ROW_PITCH,
-        };
-
-        // Write distinct pixels into rows 0..H of the upload footprint.
-        // SAFETY: `upload_ptr` and `readback_ptr` are mapped `bytes`-byte buffers owned by this test.
-        unsafe {
-            std::ptr::write_bytes(readback_ptr, 0, bytes as usize);
-            for y in 0..H {
-                for x in 0..W {
-                    let pixel = [0x10 + x as u8, 0x20 + y as u8, 0x30, 0xFF];
-                    std::ptr::copy_nonoverlapping(
-                        pixel.as_ptr(),
-                        upload_ptr.add((y * ROW_PITCH + x * 4) as usize),
-                        4,
-                    );
-                }
-            }
-        }
-
-        let list = host.new_list().expect("new list");
-        let partial = TextureBox { left: 0, top: 0, front: 0, right: W, bottom: 2, back: 1 };
-        let bottom = TextureBox { left: 0, top: 2, front: 0, right: W, bottom: H, back: 1 };
-        list.copy_texture_region(
-            &TextureCopyLocation::Subresource { resource: &tex_a, index: 0 },
-            0,
-            0,
-            0,
-            &TextureCopyLocation::PlacedFootprint { resource: &upload, footprint },
-            Some(&partial),
-        );
-        list.copy_texture_region(
-            &TextureCopyLocation::Subresource { resource: &tex_a, index: 0 },
-            0,
-            2,
-            0,
-            &TextureCopyLocation::PlacedFootprint { resource: &upload, footprint },
-            Some(&bottom),
-        );
-        list.texture_barriers(&[
-            (&tex_a, TextureState::COPY_DEST, TextureState::COPY_SOURCE),
-            (&tex_b, TextureState::COMMON, TextureState::COPY_DEST),
-        ]);
-        list.copy_texture_resource(&tex_b, &tex_a);
-        list.texture_barrier(&tex_b, TextureState::COPY_DEST, TextureState::COPY_SOURCE);
-        list.copy_texture_region(
-            &TextureCopyLocation::PlacedFootprint { resource: &readback, footprint },
-            0,
-            0,
-            0,
-            &TextureCopyLocation::Subresource { resource: &tex_b, index: 0 },
-            None,
-        );
-        HostCommands::close(&list);
-        host.execute(&[&list]);
-
-        for y in 0..H {
-            for x in 0..W {
-                // SAFETY: `host.execute` waited for completion; offset is within `bytes`.
-                let got = unsafe {
-                    std::slice::from_raw_parts(readback_ptr.add((y * ROW_PITCH + x * 4) as usize), 4)
-                };
-                assert_eq!(got, &[0x10 + x as u8, 0x20 + y as u8, 0x30, 0xFF], "pixel ({x}, {y})");
-            }
-        }
-    }
-
-    #[test]
-    fn host_present_rejects_unpresentable_format_without_window() {
-        use crate::backend::HostPresent;
-        use windows::Win32::Graphics::Direct3D12::*;
-        use windows::Win32::Graphics::Dxgi::Common::*;
-
-        let Some(host) = super::host() else {
-            return;
-        };
-        let _mode = super::ModeGuard::new(false, false);
-
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: 4,
-            Height: 4,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_R32_UINT,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            ..Default::default()
-        };
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        };
-        let mut tex: Option<ID3D12Resource> = None;
-        // SAFETY: plain 4x4 R32_UINT texture, never opened in a swap chain.
-        unsafe {
-            host.device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut tex)
-                .unwrap();
-        }
-        let tex = tex.unwrap();
-        assert_eq!(HostPresent::present(host, &tex, 0, None, 1), None);
-    }
-
-    #[test]
-    fn host_backend_defaults_to_d3d12() {
-        use crate::backend::{BackendKind, HostBackend};
-
-        let Some(host) = super::host() else {
-            return;
-        };
-        assert_eq!(host.kind(), BackendKind::D3D12);
-        assert_eq!(host.name(), "d3d12");
-    }
-
-    #[test]
-    fn host_graphics_state_and_bindings_execute() {
-        use crate::backend::{
-            HostCommands, HostGpu, HostGraphics, HostMemory, HostRect, IndexBufferView,
-            VertexBufferView, Viewport,
-        };
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UINT;
-
-        let Some(host) = super::host() else {
-            return;
-        };
-        let _mode = super::ModeGuard::new(false, false);
-
-        let vb = host.default_buffer(256).expect("vertex buffer");
-        let ib = host.default_buffer(64).expect("index buffer");
-        // SAFETY: live default buffers.
-        let (vb_gpu, ib_gpu) = unsafe { (vb.GetGPUVirtualAddress(), ib.GetGPUVirtualAddress()) };
-
-        let list = host.new_list().expect("new list");
-        list.set_primitive_topology(4);
-        list.set_viewports(&[Viewport {
-            top_left_x: 0.0,
-            top_left_y: 0.0,
-            width: 64.0,
-            height: 64.0,
-            min_depth: 0.0,
-            max_depth: 1.0,
-        }]);
-        list.set_scissor_rects(&[HostRect {
-            left: 0,
-            top: 0,
-            right: 64,
-            bottom: 64,
-        }]);
-        list.set_blend_factor(Some([1.0, 0.5, 0.25, 1.0]));
-        list.set_stencil_ref(3);
-        list.set_depth_bounds(0.0, 1.0);
-        list.set_vertex_buffers(
-            0,
-            &[VertexBufferView {
-                gpu_address: vb_gpu,
-                size_bytes: 256,
-                stride_bytes: 16,
-            }],
-        );
-        list.set_index_buffer(Some(&IndexBufferView {
-            gpu_address: ib_gpu,
-            size_bytes: 64,
-            format: DXGI_FORMAT_R16_UINT.0 as u32,
-        }));
-        list.set_index_buffer(None);
-        HostCommands::close(&list);
-        host.execute(&[&list]);
-    }
-
-    #[test]
-    fn host_render_targets_clear_and_bind_roundtrip() {
-        use crate::backend::{ClearRect, HostCommands, HostGpu, HostMemory, HostRenderTargets};
-        use windows::Win32::Graphics::Direct3D12::*;
-        use windows::Win32::Graphics::Dxgi::Common::*;
-
-        let Some(host) = super::host() else {
-            return;
-        };
-        let _mode = super::ModeGuard::new(false, false);
-
-        const W: u32 = 4;
-        const H: u32 = 4;
-        const ROW_PITCH: u32 = 256;
-        let default_heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        };
-        let color_desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: u64::from(W),
-            Height: H,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-            ..Default::default()
-        };
-        let depth_desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: u64::from(W),
-            Height: H,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_D32_FLOAT,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-            ..Default::default()
-        };
-        let mut color_tex: Option<ID3D12Resource> = None;
-        let mut depth_tex: Option<ID3D12Resource> = None;
-        // SAFETY: valid 4x4 render-target and depth-stencil textures.
-        unsafe {
-            host.device
-                .CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &color_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut color_tex)
-                .unwrap();
-            host.device
-                .CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &depth_desc, D3D12_RESOURCE_STATE_DEPTH_WRITE, None, &mut depth_tex)
-                .unwrap();
-        }
-        let (color_tex, depth_tex) = (color_tex.unwrap(), depth_tex.unwrap());
-        let rtv = host.rtv(&color_tex, None);
-        let dsv = host.dsv(&depth_tex, None);
-
-        let bytes = u64::from(ROW_PITCH) * u64::from(H);
-        let (readback, readback_ptr) = host.readback_buffer(bytes).expect("readback buffer");
-
-        let list = host.new_list().expect("new list");
-        list.set_render_targets(&[rtv], Some(&dsv));
-        list.clear_render_target_view(&rtv, [1.0, 0.0, 0.0, 1.0], &[]);
-        list.clear_render_target_view(
-            &rtv,
-            [0.0, 1.0, 0.0, 1.0],
-            &[ClearRect {
-                left: 0,
-                top: 0,
-                right: 2,
-                bottom: 2,
-            }],
-        );
-        list.clear_depth_stencil_view(&dsv, D3D12_CLEAR_FLAG_DEPTH.0 as u32, 0.5, 0, &[]);
-
-        // SAFETY: an open list; live textures and readback footprint.
-        unsafe {
-            list.list.ResourceBarrier(&[super::transition(
-                &color_tex,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&readback),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                            Width: W,
-                            Height: H,
-                            Depth: 1,
-                            RowPitch: ROW_PITCH,
-                        },
-                    },
-                },
-            };
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&color_tex),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-            };
-            list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-        }
-        HostCommands::close(&list);
-        host.execute(&[&list]);
-
-        for y in 0..H {
-            for x in 0..W {
-                // SAFETY: `host.execute` waited for completion; offset is within `bytes`.
-                let got = unsafe {
-                    std::slice::from_raw_parts(readback_ptr.add((y * ROW_PITCH + x * 4) as usize), 4)
-                };
-                let expected = if x < 2 && y < 2 {
-                    [0, 255, 0, 255]
-                } else {
-                    [255, 0, 0, 255]
-                };
-                assert_eq!(got, &expected, "pixel ({x}, {y})");
-            }
-        }
-    }
-
-    #[test]
-    fn host_execution_heaps_and_resolve_roundtrip() {
-        use crate::backend::{HostCommands, HostExecution, HostGpu, HostMemory};
-        use windows::Win32::Graphics::Direct3D12::*;
-        use windows::Win32::Graphics::Dxgi::Common::*;
-
-        let Some(host) = super::host() else {
-            return;
-        };
-        let _mode = super::ModeGuard::new(false, false);
-
-        const W: u32 = 4;
-        const H: u32 = 4;
-        const ROW_PITCH: u32 = 256;
-        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
-            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: 1,
-            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-            NodeMask: 0,
-        };
-        // SAFETY: valid 1-slot shader-visible CBV/SRV/UAV descriptor heap.
-        let heap: ID3D12DescriptorHeap =
-            unsafe { host.device.CreateDescriptorHeap(&heap_desc) }.expect("descriptor heap");
-
-        let default_heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        };
-        let msaa_desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: u64::from(W),
-            Height: H,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 },
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-            ..Default::default()
-        };
-        let dst_desc = D3D12_RESOURCE_DESC {
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Flags: D3D12_RESOURCE_FLAG_NONE,
-            ..msaa_desc
-        };
-        let mut msaa: Option<ID3D12Resource> = None;
-        let mut dst: Option<ID3D12Resource> = None;
-        // SAFETY: valid 4x MSAA and resolved 4x4 RGBA8 textures.
-        unsafe {
-            host.device
-                .CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &msaa_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut msaa)
-                .unwrap();
-            host.device
-                .CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &dst_desc, D3D12_RESOURCE_STATE_RESOLVE_DEST, None, &mut dst)
-                .unwrap();
-        }
-        let (msaa, dst) = (msaa.unwrap(), dst.unwrap());
-        let rtv = host.rtv(&msaa, None);
-
-        let bytes = u64::from(ROW_PITCH) * u64::from(H);
-        let (readback, readback_ptr) = host.readback_buffer(bytes).expect("readback buffer");
-
-        let list = host.new_list().expect("new list");
-        list.set_descriptor_heaps(&[&heap]);
-        // SAFETY: an open command list and valid RTV/resolve resources.
-        unsafe {
-            list.list.ClearRenderTargetView(rtv, &[0.0, 1.0, 0.0, 1.0], None);
-            list.list.ResourceBarrier(&[super::transition(
-                &msaa,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
-                D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
-            )]);
-        }
-        list.resolve_subresource(&dst, 0, &msaa, 0, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32, None);
-        // SAFETY: readback copy from resolved texture.
-        unsafe {
-            list.list.ResourceBarrier(&[super::transition(
-                &dst,
-                D3D12_RESOURCE_STATE_RESOLVE_DEST,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&readback),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                            Width: W,
-                            Height: H,
-                            Depth: 1,
-                            RowPitch: ROW_PITCH,
-                        },
-                    },
-                },
-            };
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&dst),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-            };
-            list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-        }
-        HostCommands::close(&list);
-        host.execute(&[&list]);
-
-        for y in 0..H {
-            for x in 0..W {
-                // SAFETY: `host.execute` waited for completion; offset is within `bytes`.
-                let got = unsafe {
-                    std::slice::from_raw_parts(readback_ptr.add((y * ROW_PITCH + x * 4) as usize), 4)
-                };
-                assert_eq!(got, &[0, 255, 0, 255], "pixel ({x}, {y})");
-            }
-        }
-    }
-}
+mod tiled_tests;
