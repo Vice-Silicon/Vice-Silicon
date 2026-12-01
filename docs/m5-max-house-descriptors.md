@@ -1,0 +1,18 @@
+# M5 Max descriptor and submission measurements in Jason’s house
+
+The 128 GB M5 Max ran the Ahmet-based CrossOver player at 853×480 internally and 1280×720 output on November 30 and December 1, 2026. Deya012’s descriptor batching cut the estimated number of registry lock acquisitions by about 83% on the ported draw path. Rendered FPS changed from 7.069 to 7.056. None of the four experiments sustained 10 FPS on repeat. [Ahmet-based control](https://github.com/gdemontalivet/VIctory-macOS/commit/624b000b) · [Deya012’s native renderer](https://github.com/Deya012/gta6-native-macos-metal-rust/blob/21da6d53733df05dd27ed556b1b470c64f54ea14/crates/victory-gpu/src/native/host.rs#L3323-L3396)
+
+Each launch began muted from a private copy of the same house save and warm shader cache. Two matching screenshots opened a 120-second window. With the controller neutral, the player switched settings in 32-present blocks, repeating off/on/on/off in one launch and on/off/off/on in the other. The scorer discarded six transition frames per block and retained adjacent blocks with matching draw counts. The camera stayed steady within each run. Pooled FPS is total retained rendered intervals divided by their elapsed time.
+
+| Experiment | Stock first, off → on FPS | Candidate first, off → on FPS | Retained frames per arm, first / second | Pooled off → on FPS |
+|---|---:|---:|---:|---:|
+| Batch descriptor lookups under one read lock | 7.173 → 7.181 | 6.967 → 6.936 | 338 / 338 | 7.069 → 7.056 |
+| Reuse decoded descriptors across draws on each recording thread | 8.073 → 8.106 | 6.740 → 6.808 | 390 / 312 | 7.421 → 7.473 |
+| Skip the depth-twin lookup on ineligible shader textures | 6.921 → 6.990 | 7.434 → 7.485 | 338 / 338 | 7.168 → 7.229 |
+| Move submission preparation to the renderer’s worker thread | 10.239 → 10.199 | 6.613 → 6.643 | 468 / 312 | 8.397 → 8.400 |
+
+**Descriptor batching.** Sampling one in 32 eligible table walks gave 74,348 → 12,498 and 73,696 → 12,474 registry lock acquisitions per frame. The CrossOver fixture returned the same results with a slot overwritten and a resource recycled during a draw. The follow-up per-thread cache also passed its recycling tests. In separate two-minute launches against the packaged player, that cache changed FPS by −6.79% in one order and +12.08% in the other. Both fixed-mode pairs passed the camera and draw-count checks.
+
+**Depth textures.** The opt-in Ahmet patch skips a secondary lookup once the full texture is available, no alias replaces it and the resource’s original flags rule out a depth twin. It avoided 36,531,191 of 48,635,091 treatment lookups. Four regressions passed with the shortcut off and on. Matched 1% lows changed from 4.94 to 5.62 FPS in one order and 5.68 to 5.38 in the other. Separate fixed-mode launches reached different house angles and could not establish a packaged-player gain. The upstream renderer already checks whether the twin exists in its transition path. [Tested fork commit and regressions](https://github.com/gdemontalivet/VIctory-macOS/commit/60be3ef1c696d82bde650a795f03570b4ff17ff9) · [Upstream transition](https://github.com/pragyaangaur/VIctory-macOS/blob/2ccca966d46243c988b05939ff9aaddf8482926d/crates/victory-gpu/src/host.rs#L4521)
+
+**Submission worker.** The fixed packaged player averaged 7.384 FPS with the worker continuously enabled. It handled a median 42 submissions per present and spent 32.15 ms per frame on that thread. The alternating build counted completed submissions and presents by executing thread. Its faster two-minute launch averaged 10.07 FPS, with successive 30-second averages of 11.30, 10.50, 9.77 and 8.70. These measurements cover the stationary house interior. Driving performance remains unmeasured.
