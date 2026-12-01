@@ -512,7 +512,11 @@ pub(super) fn vertex_container() -> Vec<u8> {
     container(1, &p, &[(b"ISG1", isg), (b"OSG1", osg)])
 }
 
-pub(super) fn pixel_container() -> Vec<u8> {
+/// The pixel shader's container. It also declares that the shader reads
+/// `textures - 1` more textures from the texture table, in the slots after
+/// the first (a title's material reads several): a draw has that many more
+/// table entries to make ready.
+pub(super) fn pixel_container_reading(textures: u32) -> Vec<u8> {
     let mut data = vec![0u8; 0x14c + 8 * (4 + 400)];
     // Inputs: usage, row, mask, attribute, default, second row, slot, flags.
     for n in 0..3u8 {
@@ -535,12 +539,15 @@ pub(super) fn pixel_container() -> Vec<u8> {
         vgprs: 32,
         sgprs: 66,
         layout: vec![(0, 0), (1, 1), (2, 2), (3, 3)],
-        used: vec![
+        used: [
             (2, 0, 0, 0, 0, 4),
             (2, 1, 1, 0, 1, 4),
             (0, 2, 2, 0, 0, 8),
             (1, 3, 3, 0, 0, 4),
-        ],
+        ]
+        .into_iter()
+        .chain((1..textures).map(|k| (0, 2, 2, 8 * k, k, 8)))
+        .collect(),
         stage_data: data,
     };
     let isg = signature(&interpolants(), true);

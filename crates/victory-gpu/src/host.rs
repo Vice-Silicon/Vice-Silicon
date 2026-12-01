@@ -2196,6 +2196,9 @@ pub(crate) struct HostList {
     /// list names alive until it is reset, even if the title releases the
     /// resource first.
     states: Mutex<States>,
+    /// The host textures of the title textures the list asked for
+    /// ([`HostList::host_copy`]).
+    copies: Mutex<crate::list_copies::Copies>,
     /// Depth textures with a writable twin the list uses (`crate::twin`),
     /// by host copy: the side its first use needs and the side it leaves
     /// newer.
@@ -2288,8 +2291,14 @@ const STAMPS: u32 = 4096;
 #[cfg(feature = "diagnostics")]
 type Note = (String, Option<(u64, u64)>);
 
-type States =
-    std::collections::HashMap<usize, (u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
+/// Asked for every texture a draw reads: hashed as [`SlotHasher`] does, not
+/// with SipHash (these sets and maps are a list's own; the per-list sets of
+/// [`Deferred`] are too).
+type States = std::collections::HashMap<
+    usize,
+    (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
+    std::hash::BuildHasherDefault<SlotHasher>,
+>;
 
 /// Whether device-removed data is on (`VICTORY_D3D12_DRED`, diagnostics
 /// builds).
@@ -3000,7 +3009,7 @@ struct Deferred {
     /// Raw COM pointers already pushed into [`Self::kept`] by [`HostList::keep`].
     kept_ptrs: std::collections::HashSet<usize, std::hash::BuildHasherDefault<PtrHasher>>,
     /// Pipelines [`HostList::bind_pipeline`] already kept and noted since reset.
-    bound_pipelines: std::collections::HashSet<usize>,
+    bound_pipelines: std::collections::HashSet<usize, std::hash::BuildHasherDefault<SlotHasher>>,
     /// Unaligned root-CBV scratch copies (`(source, bytes)` → host GPU address)
     /// valid until the next title copy or list reset.
     filled_scratch: std::collections::HashMap<(usize, usize), u64>,
@@ -3014,11 +3023,12 @@ struct Deferred {
     written: crate::ranges::Ranges,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
-    refreshed: std::collections::HashSet<(usize, usize, usize)>,
+    refreshed:
+        std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<SlotHasher>>,
     /// Table slots asked for since the last title write (heap, index).
-    slots: std::collections::HashSet<(usize, u32)>,
+    slots: SlotSet,
     /// Textures whose contents the list brings up to date.
-    textures: std::collections::HashSet<usize>,
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<SlotHasher>>,
     /// Title textures written by GPU shaders that match `VICTORY_TEXTURE_BACK`,
     /// copied into readback buffers when the list closes.
     back_wanted: Vec<crate::texback::Target>,
@@ -3234,6 +3244,7 @@ impl HostGpu for Host {
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
+                copies: Mutex::default(),
                 twins: Mutex::default(),
                 rebind: false.into(),
                 widened_writes: Mutex::default(),
@@ -4701,6 +4712,10 @@ impl HostList {
             backs
         };
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.copies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.widened_writes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let mut pending = self
@@ -4793,7 +4808,7 @@ impl HostList {
     ) -> Option<(ID3D12Resource, u32)> {
         // One host texture for the whole move (`crate::resource::evict` may
         // give it up meanwhile; this list then holds it).
-        let copy = crate::resource::host_copy(resource)?;
+        let copy = self.host_copy(resource)?;
         // Unordered access through the twin skips `track` below.
         copy.note_state(wanted);
         if let Some(Some(twin)) = copy.twin.get()
@@ -4805,6 +4820,34 @@ impl HostList {
         // Cloned (two calls into the host) only for a barrier.
         self.track(&copy, wanted)
             .map(|before| (copy.texture.clone(), before))
+    }
+
+    /// `resource`'s host texture ([`crate::resource::host_copy`]), as the
+    /// list last had it if that still stands (`crate::list_copies`): no
+    /// lock or reference shared with other threads.
+    pub(crate) fn host_copy(
+        &self,
+        resource: crate::object::This,
+    ) -> Option<crate::list_copies::CopyRef<'_>> {
+        if !crate::list_copies::on() {
+            return crate::resource::host_copy(resource).map(crate::list_copies::CopyRef::Own);
+        }
+        let mut copies = self.copies.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: cleared only by `reset`, after the list's last submission
+        // and never while a call records into it, which the answer does
+        // not outlive.
+        unsafe { copies.get(resource) }
+    }
+
+    /// [`HostList::host_copy`]'s answer if the list has one that still
+    /// stands, without asking the resource (nothing is made).
+    pub(crate) fn host_copy_held(
+        &self,
+        resource: crate::object::This,
+    ) -> Option<crate::list_copies::CopyRef<'_>> {
+        let copies = self.copies.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: as in `host_copy`.
+        unsafe { copies.held(resource) }
     }
 
     /// The list's state for host texture `copy` becomes `wanted` (a legal

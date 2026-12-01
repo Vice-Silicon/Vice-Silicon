@@ -201,8 +201,10 @@ enum EntryMemo {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Seen {
     Nothing,
-    Texture(usize, usize, u64),
-    Placed(usize, usize, u64),
+    /// Title texture, host copy, its transition generation, the resource's
+    /// host texture generation read before them.
+    Texture(usize, usize, u64, u64),
+    Placed(usize, usize, u64, u64),
 }
 
 /// Result of checking whether a memoized texture's external state still stands.
@@ -262,10 +264,32 @@ thread_local! {
     static TESTED_DEPTH: std::cell::Cell<(usize, bool)> = const { std::cell::Cell::new((0, false)) };
 }
 
-fn copy_and_gen(r: usize) -> (usize, u64) {
-    crate::resource::made_copy(r as This).map_or((0, 0), |c| {
-        (std::sync::Arc::as_ptr(&c) as usize, c.transition_gen())
+/// A title texture's host copy (0 for none) and its transition generation,
+/// with the resource's host texture generation read before them.
+fn copy_and_gen(r: usize) -> (usize, u64, u64) {
+    let host_gen = crate::resource::host_gen(r as This);
+    crate::resource::made_copy(r as This).map_or((0, 0, host_gen), |c| {
+        (
+            std::sync::Arc::as_ptr(&c) as usize,
+            c.transition_gen(),
+            host_gen,
+        )
     })
+}
+
+/// [`copy_and_gen`]'s copy and transition generation if the resource's
+/// host texture is the one seen at `host_gen` and `list` holds it
+/// (`VICTORY_LIST_FAST`): no lock or reference shared with other threads.
+/// None: ask [`copy_and_gen`].
+fn copy_and_gen_held(list: &HostList, r: usize, host_gen: u64) -> Option<(usize, u64)> {
+    if !crate::list_copies::on() || crate::resource::host_gen(r as This) != host_gen {
+        return None;
+    }
+    let copy = list.host_copy_held(r as This)?;
+    Some((
+        std::sync::Arc::as_ptr(&copy) as usize,
+        copy.transition_gen(),
+    ))
 }
 
 /// Returns what a memoized table entry for `(view, kind, writes)` depends on,
@@ -279,12 +303,12 @@ fn memo_copy(view: &View, kind: ResourceType, writes: bool) -> Option<Seen> {
     if kind == ResourceType::Srv && crate::descriptor::host::three_channel_srv(view) {
         return None;
     }
-    let texture = |r: usize| -> Option<(usize, usize, u64)> {
+    let texture = |r: usize| -> Option<(usize, usize, u64, u64)> {
         if crate::resource::buffer_bytes(r as This).is_some() {
             None
         } else {
-            let (copy, tgen) = copy_and_gen(r);
-            Some((r, copy, tgen))
+            let (copy, tgen, host_gen) = copy_and_gen(r);
+            Some((r, copy, tgen, host_gen))
         }
     };
     let aliased = |r: usize| crate::resource::alias_source(r as This).is_some();
@@ -292,12 +316,16 @@ fn memo_copy(view: &View, kind: ResourceType, writes: bool) -> Option<Seen> {
         View::Constant(..) => Some(Seen::Nothing),
         View::Sampler(..) | View::ConsoleSampler(..) => Some(Seen::Nothing),
         View::Shader(r, _) | View::Unordered(r, _, _) => match texture(*r) {
-            Some((r, copy, tgen)) => (!aliased(r)).then_some(Seen::Texture(r, copy, tgen)),
+            Some((r, copy, tgen, host_gen)) => {
+                (!aliased(r)).then_some(Seen::Texture(r, copy, tgen, host_gen))
+            }
             None => Some(Seen::Nothing),
         },
         View::Placed(..) => match crate::descriptor::host::placed_texture(view) {
             Some(View::Shader(r, _) | View::Unordered(r, _, _)) => match texture(r) {
-                Some((r, copy, tgen)) => (!aliased(r)).then_some(Seen::Placed(r, copy, tgen)),
+                Some((r, copy, tgen, host_gen)) => {
+                    (!aliased(r)).then_some(Seen::Placed(r, copy, tgen, host_gen))
+                }
                 None => Some(Seen::Nothing),
             },
             Some(_) => None,
@@ -308,20 +336,32 @@ fn memo_copy(view: &View, kind: ResourceType, writes: bool) -> Option<Seen> {
 
 /// Checks whether the external resource state observed when `handle` was
 /// memoized still stands.
-fn copy_stands(seen: Seen, handle: u64) -> CopyStatus {
+/// With `VICTORY_LIST_FAST` (the caller has checked that the slot's record
+/// is the one memoized): the record names the same view while its table
+/// entry's generation is current, and the host copy is the one the list
+/// holds while the resource's host texture generation stands; neither asks
+/// a lock other title threads take.
+fn copy_stands(list: &HostList, seen: Seen, handle: u64) -> CopyStatus {
     match seen {
         Seen::Nothing => CopyStatus::Valid,
-        Seen::Texture(r, copy, tgen) => {
-            let matches_view = crate::descriptor::view(handle).is_some_and(|view| {
-                matches!(
-                    &*view,
-                    View::Shader(p, _) | View::Unordered(p, _, _) if *p == r
-                )
-            });
+        Seen::Texture(r, copy, tgen, host_gen) => {
+            let matches_view = if crate::list_copies::on() {
+                crate::descriptor::names_current_entry(handle)
+            } else {
+                crate::descriptor::view(handle).is_some_and(|view| {
+                    matches!(
+                        &*view,
+                        View::Shader(p, _) | View::Unordered(p, _, _) if *p == r
+                    )
+                })
+            };
             if !matches_view {
                 return CopyStatus::Replaced;
             }
-            let (cur_copy, cur_gen) = copy_and_gen(r);
+            let (cur_copy, cur_gen) = copy_and_gen_held(list, r, host_gen).unwrap_or_else(|| {
+                let (copy, tgen, _) = copy_and_gen(r);
+                (copy, tgen)
+            });
             if cur_copy != copy {
                 CopyStatus::Replaced
             } else if cur_gen != tgen {
@@ -330,7 +370,7 @@ fn copy_stands(seen: Seen, handle: u64) -> CopyStatus {
                 CopyStatus::Valid
             }
         }
-        Seen::Placed(r, copy, tgen) => {
+        Seen::Placed(r, copy, tgen, host_gen) => {
             let matches_view = crate::descriptor::view(handle).is_some_and(|view| {
                 matches!(
                     crate::descriptor::host::placed_texture(&view),
@@ -340,7 +380,10 @@ fn copy_stands(seen: Seen, handle: u64) -> CopyStatus {
             if !matches_view {
                 return CopyStatus::Replaced;
             }
-            let (cur_copy, cur_gen) = copy_and_gen(r);
+            let (cur_copy, cur_gen) = copy_and_gen_held(list, r, host_gen).unwrap_or_else(|| {
+                let (copy, tgen, _) = copy_and_gen(r);
+                (copy, tgen)
+            });
             if cur_copy != copy {
                 CopyStatus::Replaced
             } else if cur_gen != tgen {
@@ -482,7 +525,8 @@ pub(crate) fn take_root_view_slots() -> u64 {
 static ROOT_VIEW_SLOTS: AtomicU64 = AtomicU64::new(0);
 
 /// Draws recorded on the host GPU since the last frame line.
-static DRAWN: AtomicU64 = AtomicU64::new(0);
+/// Added to by every title thread (`crate::read_mostly::Counter`).
+static DRAWN: crate::read_mostly::Counter = crate::read_mostly::Counter::new();
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
@@ -505,7 +549,8 @@ pub(crate) fn take_frame() -> Vec<String> {
 pub(crate) fn take_dropped() -> u64 {
     DROPPED.swap(0, Ordering::Relaxed)
 }
-static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Added to by every title thread (`crate::read_mostly::Counter`).
+static DROPPED: crate::read_mostly::Counter = crate::read_mostly::Counter::new();
 
 /// Dispatches of the BVH builder held back on purpose (`pipeline::builder`)
 /// since the last call. They are not missing a host pipeline, so the frame
@@ -622,7 +667,8 @@ pub(crate) fn kinds_line(frames: f64) -> String {
 }
 
 /// Dispatches run on the host so far.
-static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+/// Added to by every title thread (`crate::read_mostly::Counter`).
+static DISPATCHED: crate::read_mostly::Counter = crate::read_mostly::Counter::new();
 
 pub(crate) fn dispatched() -> u64 {
     DISPATCHED.load(Ordering::Relaxed)
@@ -2112,7 +2158,7 @@ impl State {
                     memo_count(7);
                     (false, false)
                 } else {
-                    match copy_stands(seen, handle) {
+                    match copy_stands(list, seen, handle) {
                         CopyStatus::Valid => (true, depth_hit),
                         CopyStatus::Transitioned => {
                             memo_count(6);
@@ -3268,7 +3314,7 @@ impl State {
         }
         crate::backend::HostExecution::execute_indirect(
             list,
-            &signature,
+            &*signature,
             max,
             &clamped,
             dst_offset,
@@ -3313,7 +3359,38 @@ impl State {
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+fn host_signature(
+    kind: u32,
+    stride: u32,
+) -> Option<std::mem::ManuallyDrop<ID3D12CommandSignature>> {
+    // Each thread keeps the few it was given (every indirect execution of
+    // every title thread asked the global lock and took a reference on the
+    // shared object); the answer takes no reference of its own: `MADE`
+    // keeps them all for good.
+    thread_local! {
+        static SEEN: std::cell::RefCell<Vec<((u32, u32), usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let borrowed = |raw: usize| {
+        // SAFETY: a signature `MADE` holds until the process ends.
+        std::mem::ManuallyDrop::new(unsafe {
+            ID3D12CommandSignature::from_raw(raw as *mut std::ffi::c_void)
+        })
+    };
+    if let Some(raw) = SEEN.with_borrow(|seen| {
+        seen.iter()
+            .find(|(k, _)| *k == (kind, stride))
+            .map(|&(_, raw)| raw)
+    }) {
+        return Some(borrowed(raw));
+    }
+    let made = made_signature(kind, stride)?;
+    let raw = made.as_raw() as usize;
+    SEEN.with_borrow_mut(|seen| seen.push(((kind, stride), raw)));
+    Some(borrowed(raw))
+}
+
+/// [`host_signature`] from the shared table, made once.
+fn made_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
@@ -3411,7 +3488,7 @@ fn readable_entry(list: &HostList, u: &UsedResource, view: &View, marked: bool, 
             let copied = crate::resource::alias_source(*resource as This)
                 .is_some_and(|a| crate::texture::alias_copy(list, a.get(), *resource as This));
             if !copied
-                && let Some(t) = crate::resource::host_copy(*resource as This)
+                && let Some(t) = list.host_copy(*resource as This)
                 && t.title_written()
             {
                 crate::texture::upload(list, *resource as This, &t.texture);
@@ -8340,6 +8417,46 @@ void main() {
         assert_eq!(release(buf, 0x10)(buf), 0);
         assert_eq!(release(heap_raw, 0x10)(heap_raw), 0);
         assert_eq!(host.log_messages(), None);
+    }
+
+    /// With `VICTORY_TABLE_MEMO=1`, a table entry holding a shader view of
+    /// no resource (a null view) is remembered with no texture (its host
+    /// texture generation is not read through resource 0), and the entry
+    /// stands on the next draw.
+    #[test]
+    fn table_memo_takes_a_null_shader_view() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let list = host.new_list().expect("host command list");
+        let (heap_raw, title_heap, _heap_host) = view_heap(8);
+        let srv: [u32; 10] = [28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0];
+        crate::descriptor::create_srv(std::ptr::null(), std::ptr::null(), &srv, title_heap.start);
+        assert!(
+            matches!(
+                crate::descriptor::view(title_heap.start).as_deref(),
+                Some(View::Shader(0, _))
+            ),
+            "a null shader view in the slot"
+        );
+        assert_eq!(
+            crate::resource::host_gen(std::ptr::null()),
+            0,
+            "no resource, no host texture"
+        );
+        let mut state = State::default();
+        state.set_heaps(&[heap_raw]);
+        state.set_table(false, 0, title_heap.start);
+        let u_srv = used(ResourceType::Srv);
+        let _guard = TableMemoGuard::set(1);
+        flush_memo_local();
+        state.table_entry(&list, &u_srv, false, false);
+        state.table_entry(&list, &u_srv, false, false);
+        let c = local_memo_counts();
+        assert_eq!((c[0], c[5]), (2, 1), "looked up twice, missed once");
+        list.close();
+        let release = crate::object::slot::<extern "system" fn(This) -> u32>;
+        assert_eq!(release(heap_raw, 0x10)(heap_raw), 0);
     }
 
     #[test]
