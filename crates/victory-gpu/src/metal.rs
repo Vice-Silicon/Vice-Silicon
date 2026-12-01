@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
+use victory_metal::present::{LayerProps, Present, layer_format};
 use victory_metal::render::{
     self as rm, Chain, ColorAttachment, DepthAttachment, RenderPassInfo, StencilAttachment,
 };
@@ -29,9 +30,9 @@ use crate::backend::{
     BackendKind, BufferState, ClearRect, DescriptorHeapKind, GraphicsPipelineDesc,
     GraphicsPipelineStages, HostBackend, HostCommands, HostCompute, HostDescriptors,
     HostExecution, HostGpu, HostGraphics, HostGraphicsBindings, HostMemory, HostPipelines,
-    HostRect, HostRenderTargets, HostTextures, IndexBufferView, InputElementDesc, SamplerDesc,
-    SrvDesc, SrvView, TextureBox, TextureCopyLocation, TextureFootprint, TextureState,
-    TitleBuffer, UavDesc, UavView, VertexBufferView, Viewport,
+    HostPresent, HostRect, HostRenderTargets, HostTextures, IndexBufferView, InputElementDesc,
+    SamplerDesc, SrvDesc, SrvView, TextureBox, TextureCopyLocation, TextureFootprint,
+    TextureState, TitleBuffer, UavDesc, UavView, VertexBufferView, Viewport,
 };
 use crate::host::MeshSupport;
 
@@ -1344,6 +1345,13 @@ impl MetalDescriptorHeap {
     }
 }
 
+#[allow(dead_code)]
+struct MetalPresenter {
+    view: Handle,
+    layer: Handle,
+    hwnd: isize,
+}
+
 /// The Metal host GPU backend.
 pub(crate) struct MetalHost {
     pub(crate) wm: &'static Winemetal,
@@ -1352,6 +1360,7 @@ pub(crate) struct MetalHost {
     backend: BackendKind,
     samplers: Mutex<Vec<Handle>>,
     buffer_vas: BufferVaRegistry,
+    presenter: Mutex<Option<MetalPresenter>>,
 }
 
 impl MetalHost {
@@ -1375,6 +1384,7 @@ impl MetalHost {
             backend: BackendKind::Metal,
             samplers: Mutex::new(Vec::new()),
             buffer_vas: Arc::new(Mutex::new(HashMap::new())),
+            presenter: Mutex::new(None),
         })
     }
 
@@ -1507,6 +1517,13 @@ impl MetalHost {
 
 impl Drop for MetalHost {
     fn drop(&mut self) {
+        if let Some(pres) = self.presenter.get_mut().unwrap_or_else(|e| e.into_inner()).take()
+            && pres.view != 0
+            && let Some(present_api) = Present::get()
+        {
+            // SAFETY: releasing the Metal view owned by this host.
+            unsafe { (present_api.ReleaseMetalView)(pres.view) };
+        }
         let samplers = std::mem::take(self.samplers.get_mut().unwrap_or_else(|e| e.into_inner()));
         // SAFETY: releasing retained sampler, queue, and device handles owned by this host.
         unsafe {
@@ -3785,6 +3802,142 @@ impl HostGraphics for MetalList {
     }
 }
 
+fn metal_layer_pixel_format(pixel_format: u32) -> u32 {
+    match pixel_format {
+        layer_format::BGRA8_UNORM
+        | layer_format::BGRA8_UNORM_SRGB
+        | layer_format::RGB10A2_UNORM
+        | layer_format::RGBA16_FLOAT => pixel_format,
+        71 => layer_format::BGRA8_UNORM_SRGB,
+        _ => layer_format::BGRA8_UNORM,
+    }
+}
+
+impl MetalHost {
+    /// Binds a Wine `HWND` (`isize`) to a `CAMetalLayer`-backed view for [`HostPresent`].
+    #[allow(dead_code)]
+    pub(crate) fn attach_window(&self, hwnd: isize) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        let Some(present_api) = Present::get() else {
+            return false;
+        };
+        let mut guard = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|p| p.hwnd == hwnd && p.layer != 0) {
+            return true;
+        }
+        if let Some(old) = guard.take()
+            && old.view != 0
+        {
+            // SAFETY: releasing prior Metal view before attaching a new window.
+            unsafe { (present_api.ReleaseMetalView)(old.view) };
+        }
+        let mut layer: Handle = 0;
+        // SAFETY: `hwnd` and `self.device` are valid Wine/winemetal handles.
+        let view = unsafe { (present_api.CreateMetalViewFromHWND)(hwnd, self.device, &mut layer) };
+        if view == 0 || layer == 0 {
+            if view != 0 {
+                // SAFETY: cleaning up partial view handle when layer creation failed.
+                unsafe { (present_api.ReleaseMetalView)(view) };
+            }
+            return false;
+        }
+        *guard = Some(MetalPresenter { view, layer, hwnd });
+        true
+    }
+}
+
+impl HostPresent for MetalHost {
+    type Texture = MetalTexture;
+
+    fn present(
+        &self,
+        texture: &Self::Texture,
+        _state: u32,
+        _overlay: Option<(&Self::Texture, u32)>,
+        _frame: u64,
+    ) -> Option<bool> {
+        if texture.handle == 0 || texture.width == 0 || texture.height == 0 {
+            return None;
+        }
+        let present_api = Present::get()?;
+        let layer = {
+            let guard = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(|p| p.layer)
+        }?;
+        if layer == 0 {
+            return None;
+        }
+
+        // SAFETY: winemetal present calls on our live device, queue, and attached CAMetalLayer.
+        unsafe {
+            let mut props = LayerProps::default();
+            (present_api.MetalLayer_getProps)(layer, &mut props);
+            let target_format = metal_layer_pixel_format(texture.pixel_format);
+            if props.device != self.device
+                || props.pixel_format != target_format
+                || props.drawable_width != f64::from(texture.width)
+                || props.drawable_height != f64::from(texture.height)
+            {
+                props.device = self.device;
+                props.pixel_format = target_format;
+                props.drawable_width = f64::from(texture.width);
+                props.drawable_height = f64::from(texture.height);
+                props.framebuffer_only = true;
+                props.opaque = true;
+                (present_api.MetalLayer_setProps)(layer, &props);
+            }
+
+            let pool = (self.wm.NSAutoreleasePool_alloc_init)();
+            let drawable = (present_api.MetalLayer_nextDrawable)(layer);
+            if drawable == 0 {
+                (self.wm.NSObject_release)(pool);
+                return None;
+            }
+            let dst_tex = (present_api.MetalDrawable_texture)(drawable);
+            let cmdbuf = (self.wm.MTLCommandQueue_commandBuffer)(self.queue);
+            let mut presented = false;
+            if dst_tex != 0 && cmdbuf != 0 {
+                let dst_w = (present_api.MTLTexture_width)(dst_tex).max(1);
+                let dst_h = (present_api.MTLTexture_height)(dst_tex).max(1);
+                let src_size = Size {
+                    width: u64::from(texture.width).min(dst_w),
+                    height: u64::from(texture.height).min(dst_h),
+                    depth: 1,
+                };
+                let mut chain = Chain::default();
+                chain.push(CmdCopyTextureToTexture {
+                    base: CmdBase::new(blit::COPY_TEXTURE_TO_TEXTURE),
+                    src: texture.handle,
+                    src_slice: 0,
+                    src_level: 0,
+                    src_origin: Origin::default(),
+                    src_size,
+                    dst: dst_tex,
+                    dst_slice: 0,
+                    dst_level: 0,
+                    dst_origin: Origin::default(),
+                });
+                let enc = (self.wm.MTLCommandBuffer_blitCommandEncoder)(cmdbuf);
+                if enc != 0 {
+                    if let Some(first) = chain.link() {
+                        (self.wm.MTLBlitCommandEncoder_encodeCommands)(enc, first);
+                    }
+                    (self.wm.MTLCommandEncoder_endEncoding)(enc);
+                    (present_api.MTLCommandBuffer_presentDrawable)(cmdbuf, drawable);
+                    (self.wm.MTLCommandBuffer_commit)(cmdbuf);
+                    (self.wm.MTLCommandBuffer_waitUntilCompleted)(cmdbuf);
+                    presented =
+                        (self.wm.MTLCommandBuffer_status)(cmdbuf) == CommandBufferStatus::Completed;
+                }
+            }
+            (self.wm.NSObject_release)(pool);
+            presented.then_some(false)
+        }
+    }
+}
+
 /// The global Metal host instance, if available under Wine.
 pub(crate) fn metal_host() -> Option<&'static MetalHost> {
     static METAL: OnceLock<Option<MetalHost>> = OnceLock::new();
@@ -4667,5 +4820,25 @@ mod tests {
 
         list.close();
         metal.execute(&[&list]);
+    }
+
+    #[test]
+    fn metal_present_headless_and_layer_roundtrip() {
+        let Some(metal) = metal_host() else {
+            return;
+        };
+
+        assert_eq!(metal_layer_pixel_format(80), layer_format::BGRA8_UNORM);
+        assert_eq!(metal_layer_pixel_format(81), layer_format::BGRA8_UNORM_SRGB);
+        assert_eq!(metal_layer_pixel_format(71), layer_format::BGRA8_UNORM_SRGB);
+        assert_eq!(metal_layer_pixel_format(90), layer_format::RGB10A2_UNORM);
+        assert_eq!(metal_layer_pixel_format(115), layer_format::RGBA16_FLOAT);
+
+        let rt = metal
+            .render_target_2d(87, 16, 16) // B8G8R8A8_UNORM
+            .expect("present texture");
+        // Without a bound Wine window HWND, headless presentation returns `None` cleanly.
+        assert_eq!(HostPresent::present(metal, &rt, 0, None, 1), None);
+        assert!(!metal.attach_window(0));
     }
 }
