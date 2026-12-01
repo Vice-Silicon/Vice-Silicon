@@ -3821,36 +3821,33 @@ impl Slots {
     /// Up to this many, a scan of `list` is cheaper than a map.
     const FEW: usize = 32;
 
-    fn position(&self, index: u32) -> Option<usize> {
-        match &self.at {
-            Some(at) => at.get(&index).map(|&p| p as usize),
-            None => self.list.iter().position(|&i| i == index),
-        }
-    }
-
     fn insert(&mut self, index: u32) {
-        if self.position(index).is_some() {
+        if let Some(at) = &mut self.at {
+            if let std::collections::hash_map::Entry::Vacant(entry) = at.entry(index) {
+                entry.insert(self.list.len() as u32);
+                self.list.push(index);
+            }
+            return;
+        }
+        if self.list.contains(&index) {
             return;
         }
         self.list.push(index);
-        match &mut self.at {
-            Some(at) => {
-                at.insert(index, (self.list.len() - 1) as u32);
-            }
-            None if self.list.len() > Self::FEW => {
-                self.at = Some(self.list.iter().enumerate().map(|(p, &i)| (i, p as u32)).collect());
-            }
-            None => {}
+        if self.list.len() > Self::FEW {
+            self.at = Some(self.list.iter().enumerate().map(|(p, &i)| (i, p as u32)).collect());
         }
     }
 
     fn remove(&mut self, index: u32) {
-        let Some(p) = self.position(index) else {
+        let position = match &mut self.at {
+            Some(at) => at.remove(&index).map(|p| p as usize),
+            None => self.list.iter().position(|&i| i == index),
+        };
+        let Some(p) = position else {
             return;
         };
         self.list.swap_remove(p);
         if let Some(at) = &mut self.at {
-            at.remove(&index);
             if let Some(&moved) = self.list.get(p) {
                 at.insert(moved, p as u32);
             }
