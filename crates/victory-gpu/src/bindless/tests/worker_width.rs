@@ -1,5 +1,5 @@
 use super::*;
-use crate::backend::{HostGpu, HostMemory};
+use crate::backend::{HostCompute, HostExecution, HostGpu, HostGraphicsBindings, HostMemory};
 use crate::compute::{Param, srv};
 
 #[test]
@@ -103,19 +103,14 @@ void main(uint3 id : SV_DispatchThreadID) {
         first.get_or_insert((ready, charged, native));
         eprintln!("worker batches={ready} charge={charged} D3D12 staging widths={native}");
         let list = host.new_list().expect("texture sampling command list");
-        // SAFETY: the list and pipeline are live; all destination ranges
-        // are aligned, disjoint, and retained by the test until readback.
-        unsafe {
-            list.list.SetComputeRootSignature(&root);
-            list.list.SetPipelineState(&pipeline);
-            for (i, &heap) in title.iter().enumerate().skip(done).take(ready) {
-                let heap = crate::descriptor::heap(heap).host().unwrap();
-                list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
-                list.list.SetComputeRootDescriptorTable(0, heap.gpu(0));
-                list.list
-                    .SetComputeRootUnorderedAccessView(1, out_va + (i * STRIDE) as u64);
-                list.list.Dispatch(1, 1, 1);
-            }
+        HostCompute::set_compute_root_signature(&list, &root);
+        HostCompute::set_pipeline_state(&list, &pipeline);
+        for (i, &heap) in title.iter().enumerate().skip(done).take(ready) {
+            let heap = crate::descriptor::heap(heap).host().unwrap();
+            HostExecution::set_descriptor_heaps(&list, &[&heap.heap]);
+            HostGraphicsBindings::set_compute_descriptor_table(&list, 0, &heap.gpu(0));
+            HostCompute::set_compute_uav(&list, 1, out_va + (i * STRIDE) as u64);
+            HostCompute::dispatch(&list, 1, 1, 1);
         }
         list.keep(&out);
         list.close();
