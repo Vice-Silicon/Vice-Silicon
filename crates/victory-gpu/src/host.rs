@@ -7431,18 +7431,12 @@ impl Batch {
                 }
                 *results[i].lock().unwrap_or_else(|e| e.into_inner()) = out;
             });
-            for ((shadow, _), done) in work.into_iter().zip(results) {
-                let key = std::sync::Arc::as_ptr(&shadow) as usize;
-                let (start, len) = shadow.range();
-                let done = done.into_inner().unwrap_or_else(|e| e.into_inner());
-                crate::shadow::note_refreshed(
-                    &shadow,
-                    done.iter().map(|d| d.2).sum(),
-                    done.iter().map(|d| d.3).sum(),
-                );
-                if done.is_empty() {
+            for ((shadow, ranges), done) in work.into_iter().zip(results) {
+                if ranges.as_slice().is_empty() {
                     continue;
                 }
+                let key = std::sync::Arc::as_ptr(&shadow) as usize;
+                let (start, len) = shadow.range();
                 let (_, have) = match self.current.entry(key) {
                     std::collections::hash_map::Entry::Vacant(vacant) => {
                         self.extents
@@ -7451,6 +7445,12 @@ impl Batch {
                     }
                     std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
                 };
+                let done = done.into_inner().unwrap_or_else(|e| e.into_inner());
+                crate::shadow::note_refreshed(
+                    &shadow,
+                    done.iter().map(|d| d.2).sum(),
+                    done.iter().map(|d| d.3).sum(),
+                );
                 for (from, to, copied, us) in done {
                     #[cfg(feature = "diagnostics")]
                     {
@@ -7468,17 +7468,11 @@ impl Batch {
             return total;
         }
         for (shadow, ranges) in work {
-            let key = std::sync::Arc::as_ptr(&shadow) as usize;
-            let (start, len) = shadow.range();
-            let collected = ranges.as_slice();
-            let started = std::time::Instant::now();
-            let copied = shadow.update_ranges(collected);
-            // As above: the batch is timed as one, on its first range.
-            let us = started.elapsed().as_micros() as u64;
-            crate::shadow::note_refreshed(&shadow, copied.iter().sum(), us);
-            if copied.is_empty() {
+            if ranges.as_slice().is_empty() {
                 continue;
             }
+            let key = std::sync::Arc::as_ptr(&shadow) as usize;
+            let (start, len) = shadow.range();
             let (_, have) = match self.current.entry(key) {
                 std::collections::hash_map::Entry::Vacant(vacant) => {
                     self.extents
@@ -7487,6 +7481,12 @@ impl Batch {
                 }
                 std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
             };
+            let collected = ranges.as_slice();
+            let started = std::time::Instant::now();
+            let copied = shadow.update_ranges(collected);
+            // As above: the batch is timed as one, on its first range.
+            let us = started.elapsed().as_micros() as u64;
+            crate::shadow::note_refreshed(&shadow, copied.iter().sum(), us);
             for (n, (&(from, to), copied)) in collected.iter().zip(copied).enumerate() {
                 let us = if n == 0 { us } else { 0 };
                 #[cfg(feature = "diagnostics")]
