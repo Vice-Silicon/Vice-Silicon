@@ -92,6 +92,11 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
     }
 
     println!("{images} images scanned, {} unreadable", failed.len());
+    #[cfg(not(windows))]
+    eprintln!(
+        "note: this build excludes Windows-only runtime modules and host DLL resolution. \
+         Run the Windows build (under Wine on macOS) to check those imports."
+    );
     for error in &failed {
         println!("  skipped {error}");
     }
