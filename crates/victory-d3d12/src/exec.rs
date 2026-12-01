@@ -1547,6 +1547,132 @@ fn blocks_copy(
 /// the value's four bytes are one, else copied over from a filled staging
 /// buffer); a texture's level 0 is copied over from a filled staging
 /// buffer, for formats of 32-bit channels and of four 8-bit ones.
+/// A texel of the Metal format `metal` (`bytes` bytes) holding a UAV
+/// clear's four values: floats (`ClearUnorderedAccessViewFloat`) converted
+/// as D3D12 converts them (to half with rounding to nearest even, to unorm
+/// clamped and rounded, to 11- and 10-bit floats by their half's top bits),
+/// integers (`ClearUnorderedAccessViewUint`) taken as their low bits, as
+/// many channels as the format has. `None` for a format not known here.
+pub(crate) fn clear_texel(
+    metal: u32,
+    bytes: u32,
+    words: &[u32; 4],
+    float: bool,
+) -> Option<Vec<u8>> {
+    let f = |i: usize| f32::from_bits(words[i]);
+    let unorm = |i: usize, max: f32| -> u32 {
+        if float {
+            let v = f(i);
+            if v.is_nan() {
+                0
+            } else {
+                (v.clamp(0.0, 1.0) * max).round() as u32
+            }
+        } else {
+            words[i] & max as u32
+        }
+    };
+    let half_of = |i: usize| -> u16 { if float { half(f(i)) } else { words[i] as u16 } };
+    let halves = |n: usize| {
+        (0..n)
+            .flat_map(|i| half_of(i).to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
+    let bytes_of = |n: usize, max: f32| (0..n).map(|i| unorm(i, max) as u8).collect::<Vec<u8>>();
+    let shorts_of = |n: usize, max: f32| {
+        (0..n)
+            .flat_map(|i| (unorm(i, max) as u16).to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
+    let t = match (metal, bytes) {
+        // 32-bit channels: the values as they are.
+        (53..=55, 4) | (103..=105, 8) | (123..=125, 16) => words
+            .iter()
+            .take(bytes as usize / 4)
+            .flat_map(|w| w.to_le_bytes())
+            .collect(),
+        // RGBA8 and BGRA8.
+        (70..=74 | 80 | 81, 4) => {
+            let mut t = bytes_of(4, 255.0);
+            if matches!(metal, 80 | 81) {
+                t.swap(0, 2);
+            }
+            t
+        }
+        // R8, RG8 unorm and uint.
+        (10 | 13, 1) => bytes_of(1, 255.0),
+        (30 | 33, 2) => bytes_of(2, 255.0),
+        // R16, RG16, RGBA16 unorm and uint.
+        (20 | 23, 2) => shorts_of(1, 65535.0),
+        (60 | 63, 4) => shorts_of(2, 65535.0),
+        (110 | 113, 8) => shorts_of(4, 65535.0),
+        // R16, RG16, RGBA16 float.
+        (25, 2) => halves(1),
+        (65, 4) => halves(2),
+        (115, 8) => halves(4),
+        // RGB10A2 unorm.
+        (90, 4) => {
+            let v = unorm(0, 1023.0)
+                | unorm(1, 1023.0) << 10
+                | unorm(2, 1023.0) << 20
+                | unorm(3, 3.0) << 30;
+            v.to_le_bytes().to_vec()
+        }
+        // RG11B10 float: each channel's half, its top 11 or 10 bits (no
+        // sign; negative values become 0).
+        (92, 4) => {
+            let small = |i: usize, bits: u32| -> u32 {
+                let h = if float {
+                    let v = f(i);
+                    if v.is_nan() || v <= 0.0 { 0 } else { half(v) }
+                } else {
+                    words[i] as u16
+                };
+                u32::from(h) >> (15 - bits) & ((1 << bits) - 1)
+            };
+            let v = small(0, 11) | small(1, 11) << 11 | small(2, 10) << 22;
+            v.to_le_bytes().to_vec()
+        }
+        _ => return None,
+    };
+    Some(t)
+}
+
+/// `x` as a half, rounded to nearest even (infinity past the largest).
+pub(crate) fn half(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32;
+    let man = b & 0x7f_ffff;
+    if exp == 0xff {
+        // Infinity or NaN (a quiet NaN keeps a payload bit).
+        return sign | 0x7c00 | if man != 0 { 0x200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        // Subnormal half (or zero): the mantissa with its hidden bit,
+        // shifted, rounded to nearest even.
+        if e < -10 {
+            return sign;
+        }
+        let m = man | 0x80_0000;
+        let shift = (14 - e) as u32;
+        let half_m = m >> shift;
+        let rest = m & ((1 << shift) - 1);
+        let halfway = 1 << (shift - 1);
+        let round = u32::from(rest > halfway || (rest == halfway && half_m & 1 == 1));
+        return sign | (half_m + round) as u16;
+    }
+    let half_m = man >> 13;
+    let rest = man & 0x1fff;
+    let round = u32::from(rest > 0x1000 || (rest == 0x1000 && half_m & 1 == 1));
+    // A carry out of the mantissa moves to the exponent, as it should.
+    sign | ((((e as u32) << 10) | half_m) + round) as u16
+}
+
 fn clear_uav(
     batch: &mut Batch,
     resource: &ID3D12Resource,
@@ -1637,35 +1763,9 @@ fn clear_uav(
     let Some(f) = formats::of(r.desc.Format) else {
         return;
     };
-    let texel: Vec<u8> = match (f.metal, f.bytes) {
-        (53..=55, 4) | (103..=105, 8) | (123..=125, 16) => words
-            .iter()
-            .take(f.bytes as usize / 4)
-            .flat_map(|w| w.to_le_bytes())
-            .collect(),
-        (70..=74 | 80 | 81, 4) => {
-            let byte = |w: u32| {
-                if float {
-                    (f32::from_bits(w).clamp(0.0, 1.0) * 255.0).round() as u8
-                } else {
-                    w as u8
-                }
-            };
-            let mut t = [
-                byte(words[0]),
-                byte(words[1]),
-                byte(words[2]),
-                byte(words[3]),
-            ];
-            if matches!(f.metal, 80 | 81) {
-                t.swap(0, 2);
-            }
-            t.to_vec()
-        }
-        _ => {
-            stub("ClearUnorderedAccessView of a texture of this format");
-            return;
-        }
+    let Some(texel) = clear_texel(f.metal, f.bytes, &words, float) else {
+        stub("ClearUnorderedAccessView of a texture of this format");
+        return;
     };
     let (w, h) = (r.desc.Width as u32, r.desc.Height.max(1));
     let depth = if r.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
@@ -1769,5 +1869,59 @@ impl Fence {
                 true
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod clear_tests {
+    use super::*;
+
+    #[test]
+    fn halves_round_to_nearest_even() {
+        assert_eq!(half(0.0), 0);
+        assert_eq!(half(1.0), 0x3c00);
+        assert_eq!(half(-2.0), 0xc000);
+        assert_eq!(half(0.5), 0x3800);
+        assert_eq!(half(65504.0), 0x7bff);
+        assert_eq!(half(65520.0), 0x7c00);
+        assert_eq!(half(f32::INFINITY), 0x7c00);
+        assert_eq!(half(1.0 + 1.0 / 2048.0), 0x3c00, "a tie to even");
+        assert_eq!(half(1.0 + 3.0 / 2048.0), 0x3c02, "a tie to even, up");
+        assert_eq!(half(5.960_464_5e-8), 0x0001, "the smallest subnormal");
+    }
+
+    #[test]
+    fn clear_texels_take_the_formats_encoding() {
+        let w = |v: [f32; 4]| v.map(f32::to_bits);
+        assert_eq!(
+            clear_texel(115, 8, &w([1.0, 0.5, 0.0, 1.0]), true).unwrap(),
+            [0x00, 0x3c, 0x00, 0x38, 0, 0, 0x00, 0x3c]
+        );
+        assert_eq!(
+            clear_texel(25, 2, &w([2.0, 0.0, 0.0, 0.0]), true).unwrap(),
+            [0x00, 0x40]
+        );
+        assert_eq!(
+            clear_texel(10, 1, &w([1.0, 0.0, 0.0, 0.0]), true).unwrap(),
+            [255]
+        );
+        assert_eq!(
+            clear_texel(65, 4, &w([0.0, 0.0, 0.0, 0.0]), true).unwrap(),
+            [0; 4]
+        );
+        assert_eq!(
+            clear_texel(23, 2, &[0x1_2345, 0, 0, 0], false).unwrap(),
+            [0x45, 0x23]
+        );
+        // RG11B10: 1.0 is 0x3c0 in 11 bits (half 0x3c00 >> 4) and 0x1e0 in
+        // 10 (>> 5).
+        let v = u32::from_le_bytes(
+            clear_texel(92, 4, &w([1.0, 1.0, 1.0, 0.0]), true)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(v, 0x3c0 | 0x3c0 << 11 | 0x1e0 << 22);
+        assert!(clear_texel(93, 4, &w([0.0; 4]), true).is_none());
     }
 }
