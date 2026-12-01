@@ -38,6 +38,8 @@ pub const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 pub const E_NOT_SUFFICIENT_BUFFER: HRESULT = 0x8007_007A_u32 as i32;
 pub const E_ILLEGAL_METHOD_CALL: HRESULT = 0x8000_000E_u32 as i32;
 
+const E_NO_TASK_QUEUE: HRESULT = 0x8007_01AB_u32 as i32;
+
 const WORK: u32 = 0;
 const COMPLETION: u32 = 1;
 const INFINITE: u32 = u32::MAX;
@@ -96,6 +98,8 @@ impl Task {
 struct QueuedTask {
     task: Task,
     owner: Arc<AtomicBool>,
+    #[cfg(windows)]
+    waiter: Option<Arc<Waiter>>,
 }
 
 impl QueuedTask {
@@ -104,7 +108,12 @@ impl QueuedTask {
     }
 
     fn run(self) {
-        self.task.run(self.canceled());
+        let canceled = self.canceled();
+        self.task.run(canceled);
+        #[cfg(windows)]
+        if !canceled && let Some(waiter) = self.waiter {
+            arm_waiter(&waiter);
+        }
     }
 }
 
@@ -275,6 +284,22 @@ impl Queue {
     }
 
     fn submit(self: &Arc<Self>, port: u32, delay_ms: u32, task: Task) -> HRESULT {
+        self.submit_with_waiter(
+            port,
+            delay_ms,
+            task,
+            #[cfg(windows)]
+            None,
+        )
+    }
+
+    fn submit_with_waiter(
+        self: &Arc<Self>,
+        port: u32,
+        delay_ms: u32,
+        task: Task,
+        #[cfg(windows)] waiter: Option<Arc<Waiter>>,
+    ) -> HRESULT {
         static NEXT_DELAYED: AtomicU64 = AtomicU64::new(0);
         if port > COMPLETION {
             return E_INVALIDARG;
@@ -283,7 +308,12 @@ impl Queue {
             return E_ABORT;
         }
         if delay_ms == 0 {
-            return match self.accept(port, task) {
+            return match self.accept(
+                port,
+                task,
+                #[cfg(windows)]
+                waiter,
+            ) {
                 Ok(immediate) => {
                     self.delivered(port, immediate);
                     S_OK
@@ -309,10 +339,17 @@ impl Queue {
         S_OK
     }
 
-    fn accept(&self, port: u32, task: Task) -> Result<Option<QueuedTask>, HRESULT> {
+    fn accept(
+        &self,
+        port: u32,
+        task: Task,
+        #[cfg(windows)] waiter: Option<Arc<Waiter>>,
+    ) -> Result<Option<QueuedTask>, HRESULT> {
         self.ports[port as usize].accept(QueuedTask {
             task,
             owner: self.terminated.clone(),
+            #[cfg(windows)]
+            waiter,
         })
     }
 
@@ -321,7 +358,12 @@ impl Queue {
         let Some(&task) = delayed.get(&id) else {
             return;
         };
-        let Ok(immediate) = self.accept(port, task) else {
+        let Ok(immediate) = self.accept(
+            port,
+            task,
+            #[cfg(windows)]
+            None,
+        ) else {
             // Still owned by the timer list. Termination will cancel it.
             return;
         };
@@ -483,6 +525,8 @@ pub fn XTaskQueueTerminate(
         return E_INVALIDARG;
     };
     queue.terminated.store(true, Ordering::Release);
+    #[cfg(windows)]
+    terminate_waiters(&queue);
     for port in &queue.ports {
         for task in port.cancel(&queue.terminated) {
             task.run(true);
@@ -500,41 +544,139 @@ pub fn XTaskQueueTerminate(
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
-/// A callback waiting on a handle: what to submit, and to which queue.
+/// Coordinated state for an active [`XTaskQueueRegisterWaiter`] registration.
 #[cfg(windows)]
-struct Waiter {
-    queue: Arc<Queue>,
-    port: u32,
-    context: usize,
-    callback: Callback,
+struct WaiterInner {
+    wait_handle: usize,
+    active: bool,
 }
 
-/// Waiters by token: the system's wait and the boxed [`Waiter`] it calls
-/// back with, kept until the waiter is unregistered.
+/// A callback waiting on a handle: what to submit, to which queue, and the
+/// handle re-armed once each invocation finishes.
 #[cfg(windows)]
-static WAITERS: LazyLock<Mutex<HashMap<u64, (usize, usize)>>> = LazyLock::new(Default::default);
+struct Waiter {
+    token: u64,
+    queue: Arc<Queue>,
+    port: u32,
+    wait_on: usize,
+    context: usize,
+    callback: Callback,
+    inner: Mutex<WaiterInner>,
+}
 
-/// Submits a waiter's callback to its port once its handle is signaled.
+/// Waiters by token: kept alive until unregistered or queue termination.
 #[cfg(windows)]
-unsafe extern "system" fn waiter_signaled(waiter: *mut c_void, _timed_out: bool) {
-    // SAFETY: the boxed waiter, alive until unregistering has waited for us.
-    let w = unsafe { &*waiter.cast::<Waiter>() };
-    let hr = w
-        .queue
-        .submit(w.port, 0, Task::new(w.context as *mut c_void, w.callback));
-    if hr < 0 {
-        tracing::warn!(
-            hr = format_args!("{:#010x}", hr as u32),
-            "a signaled waiter's callback was refused"
+static WAITERS: LazyLock<Mutex<HashMap<u64, Arc<Waiter>>>> = LazyLock::new(Default::default);
+
+/// Arms (or re-arms) a single-shot OS wait on `waiter.wait_on` while `active`
+/// and the owning queue remain live. Holding `waiter.inner` across
+/// `RegisterWaitForSingleObject` guarantees `wait_handle` is published before
+/// `waiter_signaled` can run.
+#[cfg(windows)]
+fn arm_waiter(waiter: &Arc<Waiter>) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        INFINITE, RegisterWaitForSingleObject, WT_EXECUTEONLYONCE,
+    };
+    let mut inner = lock(&waiter.inner);
+    if !inner.active || waiter.queue.terminated.load(Ordering::Acquire) {
+        return false;
+    }
+    if inner.wait_handle != 0 {
+        return true;
+    }
+    let mut wait = std::ptr::null_mut();
+    // SAFETY: `wait_on` is a caller-owned kernel handle valid while registered;
+    // `waiter.token` is an opaque integer looked up under `WAITERS`.
+    let ok = unsafe {
+        RegisterWaitForSingleObject(
+            &mut wait,
+            waiter.wait_on as *mut c_void,
+            Some(waiter_signaled),
+            std::ptr::without_provenance_mut(waiter.token as usize),
+            INFINITE,
+            WT_EXECUTEONLYONCE,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+    inner.wait_handle = wait as usize;
+    true
+}
+
+#[cfg(windows)]
+fn deactivate_waiter(waiter: &Waiter) {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Threading::UnregisterWaitEx;
+    let old_wait = {
+        let mut inner = lock(&waiter.inner);
+        inner.active = false;
+        std::mem::take(&mut inner.wait_handle)
+    };
+    if old_wait != 0 {
+        // SAFETY: `old_wait` was taken once from `inner.wait_handle` outside locks;
+        // `INVALID_HANDLE_VALUE` blocks until any in-flight wait callback exits.
+        unsafe { UnregisterWaitEx(old_wait as *mut c_void, INVALID_HANDLE_VALUE) };
+    }
+}
+
+#[cfg(windows)]
+fn terminate_waiters(queue: &Arc<Queue>) {
+    let owned: Vec<Arc<Waiter>> = {
+        let mut map = lock(&WAITERS);
+        let keys: Vec<u64> = map
+            .iter()
+            .filter_map(|(&token, w)| Arc::ptr_eq(&w.queue, queue).then_some(token))
+            .collect();
+        keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+    };
+    for waiter in owned {
+        deactivate_waiter(&waiter);
+    }
+}
+
+/// Submits a waiter's callback to its port once its handle is signaled, then
+/// releases the single-shot OS wait handle; re-arming happens after the
+/// queued callback completes so manual-reset events cannot re-enter concurrently.
+#[cfg(windows)]
+unsafe extern "system" fn waiter_signaled(token_ptr: *mut c_void, _timed_out: bool) {
+    use windows_sys::Win32::System::Threading::UnregisterWaitEx;
+    let token = token_ptr as usize as u64;
+    let Some(waiter) = lock(&WAITERS).get(&token).cloned() else {
+        return;
+    };
+    let (active, old_wait) = {
+        let mut inner = lock(&waiter.inner);
+        let active = inner.active && !waiter.queue.terminated.load(Ordering::Acquire);
+        let old_wait = std::mem::take(&mut inner.wait_handle);
+        (active, old_wait)
+    };
+    if active {
+        let hr = waiter.queue.submit_with_waiter(
+            waiter.port,
+            0,
+            Task::new(waiter.context as *mut c_void, waiter.callback),
+            Some(Arc::clone(&waiter)),
         );
+        if hr < 0 {
+            tracing::warn!(
+                hr = format_args!("{:#010x}", hr as u32),
+                "a signaled waiter's callback was refused"
+            );
+            lock(&WAITERS).remove(&token);
+            lock(&waiter.inner).active = false;
+        }
+    }
+    if old_wait != 0 {
+        // SAFETY: `old_wait` was taken once; passing null avoids self-deadlock
+        // inside the OS wait threadpool callback.
+        unsafe { UnregisterWaitEx(old_wait as *mut c_void, std::ptr::null_mut()) };
     }
 }
 
 /// `XTaskQueueRegisterWaiter(queue, port, handle, context, callback,
-/// token)`: once `handle` is signaled, `callback` is submitted to the port,
-/// as `XTaskQueueSubmitCallback` would. The header says the queue invokes it
-/// when the handle is satisfied; it says nothing of it again, so it is
-/// submitted once per registration.
+/// token)`: submits `callback` to `port` whenever `handle` becomes signaled,
+/// and re-arms once the callback finishes until unregistered or terminated.
 pub fn XTaskQueueRegisterWaiter(
     handle: *const Queue,
     port: u32,
@@ -549,36 +691,30 @@ pub fn XTaskQueueRegisterWaiter(
     if token.is_null() || wait_on.is_null() || port > COMPLETION {
         return E_INVALIDARG;
     }
+    if queue.terminated.load(Ordering::Acquire) {
+        return E_ABORT;
+    }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Threading::{
-            INFINITE, RegisterWaitForSingleObject, WT_EXECUTEONLYONCE,
-        };
-        let waiter = Box::into_raw(Box::new(Waiter {
+        let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let waiter = Arc::new(Waiter {
+            token: id,
             queue,
             port,
+            wait_on: wait_on as usize,
             context: context as usize,
             callback,
-        }));
-        let mut wait = std::ptr::null_mut();
-        // SAFETY: the title's handle; the waiter outlives the wait.
-        let ok = unsafe {
-            RegisterWaitForSingleObject(
-                &mut wait,
-                wait_on,
-                Some(waiter_signaled),
-                waiter.cast(),
-                INFINITE,
-                WT_EXECUTEONLYONCE,
-            )
-        };
-        if ok == 0 {
-            // SAFETY: never handed to the system.
-            drop(unsafe { Box::from_raw(waiter) });
+            inner: Mutex::new(WaiterInner {
+                wait_handle: 0,
+                active: true,
+            }),
+        });
+        lock(&WAITERS).insert(id, Arc::clone(&waiter));
+        if !arm_waiter(&waiter) {
+            lock(&WAITERS).remove(&id);
+            lock(&waiter.inner).active = false;
             return E_INVALIDARG;
         }
-        let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-        lock(&WAITERS).insert(id, (wait as usize, waiter as usize));
         // SAFETY: checked non-null.
         unsafe { token.write(id) };
         S_OK
@@ -590,21 +726,14 @@ pub fn XTaskQueueRegisterWaiter(
     }
 }
 
-/// Ends a waiter, after its callback's submission if that is under way.
+/// Ends a waiter, waiting for any in-flight signal submission to exit.
 pub fn XTaskQueueUnregisterWaiter(_handle: *const Queue, token: u64) {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-        use windows_sys::Win32::System::Threading::UnregisterWaitEx;
-        let Some((wait, waiter)) = lock(&WAITERS).remove(&token) else {
+        let Some(waiter) = lock(&WAITERS).remove(&token) else {
             return;
         };
-        // SAFETY: our wait; INVALID_HANDLE_VALUE waits out a running
-        // callback, after which the waiter is ours alone.
-        unsafe {
-            UnregisterWaitEx(wait as *mut c_void, INVALID_HANDLE_VALUE);
-            drop(Box::from_raw(waiter as *mut Waiter));
-        }
+        deactivate_waiter(&waiter);
     }
     #[cfg(not(windows))]
     let _ = token;
@@ -680,6 +809,7 @@ const OP_CLEANUP: u32 = 4;
 
 /// One call in flight, until its result is taken or it fails.
 struct Call {
+    queue: Arc<Queue>,
     provider: Provider,
     context: usize,
     identity: usize,
@@ -778,10 +908,16 @@ pub fn XAsyncBegin(
         }
         release(block);
     }
+    // SAFETY: checked non-null; the title supplies a valid async block.
+    let handle = unsafe { (*block).queue };
+    let Some(queue) = queue(handle) else {
+        return E_NO_TASK_QUEUE;
+    };
     let (status, size) = words(block);
     status.store(E_PENDING as u32 as usize, Ordering::Release);
     size.store(0, Ordering::Release);
     let call = Arc::new(Call {
+        queue,
         provider,
         context: context as usize,
         identity: identity as usize,
@@ -825,11 +961,7 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
     let Some(call) = call(block) else {
         return E_INVALIDARG;
     };
-    // SAFETY: a block in flight is valid.
-    let handle = unsafe { (*block).queue };
-    let Some(queue) = queue(handle) else {
-        return E_INVALIDARG;
-    };
+    let queue = call.queue.clone();
     let context = Box::into_raw(Box::new(Work { call, block }));
     let hr = queue.submit(WORK, delay_ms, Task::new(context.cast(), work));
     if hr < 0 {
@@ -869,7 +1001,7 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
     // Read before publishing: once the status is set, the title may free
     // the block.
     // SAFETY: a block in flight is valid.
-    let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
+    let routine = unsafe { (*block).callback };
     let (status, size) = words(block);
     if result < 0 || required_size == 0 {
         release(block);
@@ -884,9 +1016,8 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
     PUBLISHED.1.notify_all();
     if routine.is_some() {
         let task = Task::new(block.cast(), complete);
-        match queue(handle) {
-            Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
-            _ => task.run(true),
+        if call.queue.submit(COMPLETION, 0, task) != S_OK {
+            task.run(true);
         }
     }
 }
@@ -923,12 +1054,15 @@ pub fn XAsyncGetResultSize(block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
         return E_INVALIDARG;
     }
     let hr = status(block);
-    // Any nonnegative completion carries a result, not just S_OK: S_FALSE
-    // is a success code too and a provider may return data with it.
-    if hr >= 0 {
-        // SAFETY: checked non-null.
-        unsafe { out.write(words(block).1.load(Ordering::Acquire)) };
-    }
+    // A payload is available only after a successful completion and
+    // before GetResult removes the call. Report zero in all other states.
+    let size = if hr >= 0 && call(block).is_some() {
+        words(block).1.load(Ordering::Acquire)
+    } else {
+        0
+    };
+    // SAFETY: checked non-null.
+    unsafe { out.write(size) };
     hr
 }
 
@@ -1406,6 +1540,54 @@ mod tests {
         COMPLETED.fetch_add(1, Ordering::SeqCst);
     }
 
+    #[test]
+    fn async_calls_bind_the_process_queue_at_begin() {
+        const CHILD: &str = "VICTORY_TEST_ASYNC_PROCESS_QUEUE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["async_calls_bind_the_process_queue_at_begin", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+
+        let mut block = AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: Some(completed),
+            internal: [0; 4],
+        };
+        let id = std::ptr::null();
+        XTaskQueueSetCurrentProcessTaskQueue(std::ptr::null());
+        assert_eq!(XAsyncBegin(&mut block, std::ptr::null_mut(), id, id.cast(), Some(provider)),
+                   E_NO_TASK_QUEUE);
+        assert_eq!(block.internal, [0; 4]);
+
+        let (mut first, mut second) = (std::ptr::null(), std::ptr::null());
+        assert_eq!(XTaskQueueCreate(0, 0, &mut first), S_OK);
+        assert_eq!(XTaskQueueCreate(0, 0, &mut second), S_OK);
+        XTaskQueueSetCurrentProcessTaskQueue(first);
+        assert_eq!(XAsyncBegin(&mut block, std::ptr::null_mut(), id, id.cast(), Some(provider)), S_OK);
+        XTaskQueueSetCurrentProcessTaskQueue(second);
+
+        assert!(XTaskQueueDispatch(first, WORK, 0));
+        assert!(!XTaskQueueDispatch(second, COMPLETION, 0));
+        assert!(XTaskQueueDispatch(first, COMPLETION, 0));
+        assert_eq!(COMPLETED.load(Ordering::SeqCst), 1);
+        let mut data = 0u64;
+        assert_eq!(result(&mut block, id, &mut data), S_OK);
+        XTaskQueueSetCurrentProcessTaskQueue(std::ptr::null());
+        XTaskQueueCloseHandle(first);
+        XTaskQueueCloseHandle(second);
+    }
+
     /// A title that never takes a call's result and frees its block: the
     /// next block allocated at that address (zeroed, as a new block must
     /// be) begins a call like any other.
@@ -1507,6 +1689,8 @@ mod tests {
         );
         assert_eq!((value, used), (42, 8));
         assert!(call(&mut block).is_none(), "the call ends with its result");
+        assert_eq!(XAsyncGetResultSize(&mut block, &mut size), S_OK);
+        assert_eq!(size, 0, "the payload was already retrieved");
         XTaskQueueCloseHandle(q);
     }
 
@@ -1637,11 +1821,17 @@ mod tests {
         }
         assert!(XTaskQueueDispatch(q, WORK, 5000));
         assert_eq!(RAN.load(Ordering::SeqCst), 1);
-        // SAFETY: as above.
+        // Subsequent signals re-notify without re-registering.
+        // SAFETY: our event.
+        unsafe { SetEvent(event) };
+        assert!(XTaskQueueDispatch(q, WORK, 5000));
+        assert_eq!(RAN.load(Ordering::SeqCst), 2);
+        XTaskQueueUnregisterWaiter(q, token);
+        // Unregistered waiters stop firing even when signaled again.
+        // SAFETY: our event.
         unsafe { SetEvent(event) };
         assert!(!XTaskQueueDispatch(q, WORK, 50));
-        assert_eq!(RAN.load(Ordering::SeqCst), 1);
-        XTaskQueueUnregisterWaiter(q, token);
+        assert_eq!(RAN.load(Ordering::SeqCst), 2);
         let mut none = 0;
         assert_eq!(
             XTaskQueueRegisterWaiter(
@@ -1663,6 +1853,106 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn manual_reset_waiter_rearms_sequentially_and_stops_on_reset_or_terminate() {
+        use std::sync::{Condvar, Mutex as StdMutex};
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
+
+        struct Gate {
+            state: StdMutex<(usize, bool, bool)>, // (calls, in_first_call, release_first_call)
+            cv: Condvar,
+        }
+
+        static GATE: LazyLock<Gate> = LazyLock::new(|| Gate {
+            state: StdMutex::new((0, false, false)),
+            cv: Condvar::new(),
+        });
+
+        extern "system" fn tick(context: *mut c_void, canceled: bool) {
+            if canceled {
+                return;
+            }
+            let mut g = GATE.state.lock().unwrap();
+            g.0 += 1;
+            let call_num = g.0;
+            drop(g);
+            if call_num == 1 {
+                let mut g = GATE.state.lock().unwrap();
+                g.1 = true;
+                GATE.cv.notify_all();
+                while !g.2 {
+                    g = GATE.cv.wait(g).unwrap();
+                }
+            } else if call_num == 2 && !context.is_null() {
+                // Reset the manual-reset event before returning so post-callback re-arming stays quiet.
+                // SAFETY: `context` is our live manual-reset event handle.
+                unsafe { ResetEvent(context) };
+            }
+        }
+
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        // SAFETY: manual-reset event created already signaled, closed below.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 1, std::ptr::null()) };
+        let mut token = 0;
+        assert_eq!(
+            XTaskQueueRegisterWaiter(q, WORK, event, event, Some(tick), &mut token),
+            S_OK
+        );
+
+        // Give the wait threadpool time while no dispatch runs: at most 1 callback is queued.
+        std::thread::sleep(Duration::from_millis(40));
+
+        let q_addr = q as usize;
+        let dispatcher = std::thread::spawn(move || {
+            assert!(XTaskQueueDispatch(q_addr as *const Queue, WORK, 5000));
+        });
+
+        {
+            let mut g = GATE.state.lock().unwrap();
+            while !g.1 {
+                g = GATE.cv.wait(g).unwrap();
+            }
+        }
+        // Even while callback #1 is actively running and the manual-reset event stays set,
+        // no second callback is queued concurrently.
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!XTaskQueueDispatch(q, WORK, 0));
+        assert_eq!(GATE.state.lock().unwrap().0, 1);
+
+        {
+            let mut g = GATE.state.lock().unwrap();
+            g.2 = true;
+            GATE.cv.notify_all();
+        }
+        dispatcher.join().unwrap();
+
+        // Once callback #1 returned, the waiter re-armed on the still-signaled manual-reset
+        // event and queued callback #2, which resets `event` before returning.
+        assert!(XTaskQueueDispatch(q, WORK, 5000));
+        assert_eq!(GATE.state.lock().unwrap().0, 2);
+
+        // Because callback #2 reset the event before returning, re-arming does not fire again.
+        assert!(!XTaskQueueDispatch(q, WORK, 50));
+        assert_eq!(GATE.state.lock().unwrap().0, 2);
+
+        // Re-signaling notifies once more (and callback #3 runs while left set), then queue
+        // termination cleanly stops active waiters without queueing another callback.
+        // SAFETY: our event.
+        unsafe { SetEvent(event) };
+        assert!(XTaskQueueDispatch(q, WORK, 5000));
+        assert_eq!(GATE.state.lock().unwrap().0, 3);
+        assert_eq!(XTaskQueueTerminate(q, false, std::ptr::null_mut(), None), S_OK);
+        assert!(!XTaskQueueDispatch(q, WORK, 50));
+        assert_eq!(GATE.state.lock().unwrap().0, 3);
+        XTaskQueueUnregisterWaiter(q, token);
+        // SAFETY: event has no active waiter and is closed cleanly.
+        unsafe { CloseHandle(event) };
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
     fn a_canceled_call_leaves_the_next_call_alone() {
         let mut q = std::ptr::null();
         assert_eq!(XTaskQueueCreate(0, 3, &mut q), S_OK);
@@ -1674,6 +1964,9 @@ mod tests {
         XAsyncCancel(&mut block);
         assert!(reuse.next_begun.load(Ordering::SeqCst));
         assert_eq!(XAsyncGetStatus(&mut block, false), E_PENDING);
+        let mut size = usize::MAX;
+        assert_eq!(XAsyncGetResultSize(&mut block, &mut size), E_PENDING);
+        assert_eq!(size, 0, "the pending call has no payload yet");
         // The canceled call's work is still queued; it runs nothing now.
         assert!(XTaskQueueDispatch(q, WORK, 0));
         assert!(!reuse.next_worked.load(Ordering::SeqCst));
@@ -1682,6 +1975,9 @@ mod tests {
 
         XAsyncCancel(&mut block);
         assert_eq!(XAsyncGetStatus(&mut block, false), E_ABORT);
+        size = usize::MAX;
+        assert_eq!(XAsyncGetResultSize(&mut block, &mut size), E_ABORT);
+        assert_eq!(size, 0, "the canceled call has no payload");
         XTaskQueueCloseHandle(q);
     }
 
