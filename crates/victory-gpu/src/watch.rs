@@ -1036,7 +1036,10 @@ impl Tracked {
         // between marks them changed again; the copy, made after, has it.
         #[cfg(feature = "diagnostics")]
         let waited = Timed(std::time::Instant::now(), crate::copystat::C::GuardWaitUs);
-        let mut g = guards();
+        let mut g = {
+            let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::GuardWait);
+            guards()
+        };
         #[cfg(feature = "diagnostics")]
         drop(waited);
         let mut committed: BTreeSet<usize> = BTreeSet::new();
@@ -1369,7 +1372,10 @@ fn protect_with_aliases(
     // contiguous `GetWriteWatch` batching (#510) and uncommitted-region skips
     // (#523).
     let (succeeded, unmapped_found) = g.unlock_for(|| {
-        let _syscall = PROTECT_SYSCALL.lock().unwrap_or_else(|e| e.into_inner());
+        let _syscall = {
+            let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::ProtectLock);
+            PROTECT_SYSCALL.lock().unwrap_or_else(|e| e.into_inner())
+        };
         #[cfg(feature = "diagnostics")]
         let _timed = Timed(std::time::Instant::now(), crate::copystat::C::ProtectUs);
         debug_assert!(
@@ -1385,6 +1391,9 @@ fn protect_with_aliases(
             #[cfg(test)]
             tests::PROTECTS.with(|n| n.set(n.get() + 1));
             let mut old = 0;
+            crate::refresh_split::count_in_refresh(crate::refresh_split::Count::ProtectCalls, 1);
+            crate::refresh_split::count_in_refresh(crate::refresh_split::Count::ProtectPages, (to - from) as u64);
+            let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Protect);
             // SAFETY: title memory; only its protection changes.
             let ok = unsafe { VirtualProtect((from * PAGE) as *const _, (to - from) * PAGE, PAGE_READONLY, &mut old) != 0 };
             causes::protected(ok.then_some(to - from));

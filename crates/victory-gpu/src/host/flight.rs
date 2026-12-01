@@ -766,6 +766,7 @@ pub(crate) fn log_frame(frames: f64) {
         .each_ref()
         .map(|a| a.swap(0, Ordering::Relaxed));
     crate::back_split::log(frames);
+    crate::refresh_split::log(frames);
     if flights == 0 {
         return;
     }
