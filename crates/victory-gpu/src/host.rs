@@ -9567,7 +9567,7 @@ impl Host {
                     if let Some((o, ostate, _)) = overlay {
                         list.ResourceBarrier(&[transition(o, D3D12_RESOURCE_STATES(ostate as i32), READ)]);
                     }
-                    compositor.record(&self.device, list, (texture, picture_format),
+                    compositor.record(&self.device, &p.copy, (texture, picture_format),
                         overlay.map(|(o, _, f)| (o, f)), result, format);
                     if let Some((o, ostate, _)) = overlay {
                         list.ResourceBarrier(&[transition(o, READ, D3D12_RESOURCE_STATES(ostate as i32))]);
