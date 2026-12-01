@@ -489,6 +489,236 @@ fn take_phases() -> [u64; PHASE_NAMES.len()] {
     PREP_PHASES.each_ref().map(|c| c.swap(0, Ordering::Relaxed) / 1000)
 }
 
+/// `(VICTORY_INPLACE_MARKED_ONLY, VICTORY_INPLACE_MARKED_WIDENED)` from
+/// their values: both off when unset; `VICTORY_INPLACE_MARKED_WIDENED=1`
+/// turns the first on too unless it is set (`0` keeps it off, and then the
+/// second does nothing).
+fn marked_in_place_switches(
+    only: Option<&std::ffi::OsStr>,
+    widened: Option<&std::ffi::OsStr>,
+) -> (bool, bool) {
+    let widened = crate::switch::value_is_on(widened);
+    let only = match only {
+        Some(_) => crate::switch::value_is_on(only),
+        None => widened,
+    };
+    (only, widened && only)
+}
+
+/// [`marked_in_place_switches`] from the environment, read once.
+fn marked_in_place() -> (bool, bool) {
+    static ON: OnceLock<(bool, bool)> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = marked_in_place_switches(
+            std::env::var_os("VICTORY_INPLACE_MARKED_ONLY").as_deref(),
+            std::env::var_os("VICTORY_INPLACE_MARKED_WIDENED").as_deref(),
+        );
+        match on {
+            (true, true) => tracing::info!(
+                "shaders' writes declared over in-place memory are left to the pages they marked, over copies with widened views too (VICTORY_INPLACE_MARKED_WIDENED=1)"
+            ),
+            (true, false) => tracing::info!(
+                "shaders' writes declared over in-place memory are left to the pages they marked (VICTORY_INPLACE_MARKED_ONLY=1)"
+            ),
+            _ => {}
+        }
+        on
+    })
+}
+
+/// [`marked_in_place`], for tests.
+#[cfg(test)]
+pub(crate) fn marked_in_place_for_test() -> (bool, bool) {
+    marked_in_place()
+}
+
+/// Whether shaders' writes declared over in-place title memory mark the
+/// trackers over the range (textures' staging, other copies of its pages)
+/// changed only over the pages shaders marked, where every declaration of
+/// the range in the submission was marked (`VICTORY_INPLACE_MARKED_ONLY=1`,
+/// off by default).
+fn marked_in_place_only() -> bool {
+    marked_in_place().0
+}
+
+/// Whether in-place ranges over a copy with widened views are left to their
+/// marks too (`VICTORY_INPLACE_MARKED_WIDENED=1`, off by default; it turns
+/// [`marked_in_place_only`] on unless that is set): the marked copy-back
+/// refreshes the widened views over the marked pages
+/// ([`crate::shadow::Shadow::copy_back_marked`]).
+fn marked_in_place_widened() -> bool {
+    marked_in_place().1
+}
+
+/// Why shaders' writes declared over in-place memory mark the whole range at
+/// the landing instead of only the pages they marked ([`whole_why`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Whole {
+    /// `VICTORY_INPLACE_MARKED_ONLY` is off.
+    NoMarks = 0,
+    /// A declaration of the range was not marked (a host clear, a root view
+    /// with no heap view, a title copy on the GPU).
+    Unmarked = 1,
+    /// Withheld (shaders that read title memory with no copy missed).
+    Withheld = 2,
+    /// The copy has widened views (`VICTORY_INPLACE_MARKED_WIDENED=1` leaves
+    /// those to their marks).
+    Widened = 3,
+}
+
+const WHOLE_NAMES: [&str; 4] = [
+    "switch off",
+    "a declaration not marked",
+    "withheld",
+    "widened views over the copy",
+];
+
+/// For a declared range over in-place memory: `None` when it is left to the
+/// pages shaders marked, else why it is marked whole. `marks_on`:
+/// `VICTORY_INPLACE_MARKED_ONLY` is on; `marked`: every declaration of the
+/// range was marked; `goes_back`: it is not withheld; `widened`: the copy
+/// has widened views; `widened_ok`: `VICTORY_INPLACE_MARKED_WIDENED=1`.
+pub(crate) fn whole_why(
+    marks_on: bool,
+    marked: bool,
+    goes_back: bool,
+    widened: bool,
+    widened_ok: bool,
+) -> Option<Whole> {
+    if !marks_on {
+        Some(Whole::NoMarks)
+    } else if !marked {
+        Some(Whole::Unmarked)
+    } else if !goes_back {
+        Some(Whole::Withheld)
+    } else if widened && !widened_ok {
+        Some(Whole::Widened)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn declared_in_place_ranges_go_to_their_marks_unless_something_says_whole() {
+    // marks on, every declaration marked, goes back, widened, widened ok
+    assert_eq!(
+        whole_why(false, true, true, false, false),
+        Some(Whole::NoMarks)
+    );
+    assert_eq!(
+        whole_why(true, false, true, false, true),
+        Some(Whole::Unmarked)
+    );
+    assert_eq!(
+        whole_why(true, true, false, false, true),
+        Some(Whole::Withheld)
+    );
+    assert_eq!(
+        whole_why(true, true, true, true, false),
+        Some(Whole::Widened)
+    );
+    assert_eq!(
+        whole_why(true, true, true, true, true),
+        None,
+        "VICTORY_INPLACE_MARKED_WIDENED=1"
+    );
+    assert_eq!(whole_why(true, true, true, false, false), None);
+}
+
+#[cfg(test)]
+#[test]
+fn the_marked_in_place_switches_are_off_unless_set() {
+    use std::ffi::OsStr;
+    let s = |v: &'static str| Some(OsStr::new(v));
+    assert_eq!(marked_in_place_switches(None, None), (false, false));
+    assert_eq!(marked_in_place_switches(s("1"), None), (true, false));
+    assert_eq!(marked_in_place_switches(s("0"), None), (false, false));
+    assert_eq!(
+        marked_in_place_switches(None, s("1")),
+        (true, true),
+        "widened turns marked-only on"
+    );
+    assert_eq!(marked_in_place_switches(s("1"), s("1")), (true, true));
+    assert_eq!(
+        marked_in_place_switches(s("0"), s("1")),
+        (false, false),
+        "marked-only off wins"
+    );
+    assert_eq!(marked_in_place_switches(s("1"), s("0")), (true, false));
+}
+
+/// Declared in-place ranges since the last report: bytes left to their
+/// marks, bytes marked whole by [`Whole`], and the ranges marked whole
+/// (address, length) with their landings and why.
+static IN_PLACE_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static IN_PLACE_WHOLE: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+type WholeRanges = std::collections::BTreeMap<(usize, usize), (u64, u8)>;
+static IN_PLACE_WHOLE_RANGES: Mutex<WholeRanges> = Mutex::new(std::collections::BTreeMap::new());
+
+fn note_in_place_whole(why: Whole, address: usize, len: usize) {
+    IN_PLACE_WHOLE[why as usize].fetch_add(len as u64, Ordering::Relaxed);
+    let mut ranges = IN_PLACE_WHOLE_RANGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if ranges.len() < 4096 || ranges.contains_key(&(address, len)) {
+        let e = ranges.entry((address, len)).or_insert((0, why as u8));
+        e.0 += 1;
+        e.1 = why as u8;
+    }
+}
+
+/// The frame report's line on shaders' writes declared over in-place
+/// memory, per frame over `frames` frames: MB left to their marks, MB
+/// marked whole by why, and the largest ranges marked whole.
+pub(crate) fn log_in_place_whole(frames: f64) {
+    let left = IN_PLACE_LEFT.swap(0, Ordering::Relaxed);
+    let bytes = IN_PLACE_WHOLE
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed));
+    let ranges = std::mem::take(
+        &mut *IN_PLACE_WHOLE_RANGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
+    if left == 0 && bytes.iter().all(|&b| b == 0) {
+        return;
+    }
+    let mut largest: Vec<((usize, usize), (u64, u8))> = ranges.into_iter().collect();
+    largest.sort_by_key(|&((_, len), (n, _))| std::cmp::Reverse(len as u64 * n));
+    let largest: Vec<String> = largest
+        .iter()
+        .take(6)
+        .map(|&((at, len), (n, why))| {
+            format!(
+                "{at:#x}+{:.1} MB {:.1}x ({})",
+                len as f64 / 1e6,
+                n as f64 / frames,
+                WHOLE_NAMES[usize::from(why)]
+            )
+        })
+        .collect();
+    let parts: Vec<String> = WHOLE_NAMES
+        .iter()
+        .zip(bytes)
+        .map(|(name, b)| format!("{name} {:.1}", b as f64 / 1e6 / frames))
+        .collect();
+    tracing::info!(
+        "shaders' writes declared over in-place memory per frame: {:.1} MB left to the pages they marked; \
+         MB marked whole at the landing by why: {} (VICTORY_INPLACE_MARKED_ONLY {}, VICTORY_INPLACE_MARKED_WIDENED {}); largest: {}",
+        left as f64 / 1e6 / frames,
+        parts.join(", "),
+        if marked_in_place_only() { "on" } else { "off" },
+        if marked_in_place_widened() {
+            "on"
+        } else {
+            "off"
+        },
+        largest.join(", ")
+    );
+}
+
 /// What the runtime does when the host GPU fails for good: report it like a
 /// crash and end the run. The console has no such state, and carrying on
 /// draws nothing at seconds per frame.
@@ -3655,6 +3885,9 @@ impl Host {
             .collect();
         crate::memory::note_submission(missed.contains(&true));
         let withholding = crate::memory::withholding();
+        // Whether every declaration of each range was marked (its shaders
+        // mark the pages they write through it).
+        let mut marked_only: Vec<bool> = Vec::new();
         for (list, &missed) in runs.iter().zip(&missed) {
             let deferred = list.deferred();
             if !deferred.has_gpu_writes {
@@ -3662,15 +3895,19 @@ impl Host {
             }
             let missed = missed || withholding && !deferred.missed.is_empty();
             for step in &deferred.copies {
-                if let Step::GpuWrite(shadow, address, len, _, memory) = step {
+                if let Step::GpuWrite(shadow, address, len, marked, memory) = step {
                     let key = (std::sync::Arc::as_ptr(shadow) as usize, *address, *len);
                     // A range both kinds declare is withheld whole.
                     let goes_back = !(missed && *memory);
                     match index.get(&key) {
-                        Some(&i) => back[i].3 &= goes_back,
+                        Some(&i) => {
+                            back[i].3 &= goes_back;
+                            marked_only[i] &= *marked;
+                        }
                         None => {
                             index.insert(key, back.len());
                             back.push((shadow.clone(), *address, *len, goes_back));
+                            marked_only.push(*marked);
                         }
                     }
                 }
@@ -3720,6 +3957,45 @@ impl Host {
                     "lanes gave up waiting for a 64-bit atomic's lock and went on without it, so their updates may be lost (#240)"
                 );
             }
+        }
+        // In-place memory: a declared range "goes back" by marking every
+        // tracker over it changed (textures' staging, other copies of its
+        // pages: nothing can tell what shaders wrote there), and by
+        // refreshing every widened view over it, so whatever reads a big
+        // declared range was brought up again after every submission. Where
+        // every declaration of the range was marked, the marked pages
+        // (`copy_back_marks` above, which refreshes the widened views over
+        // them too) are what shaders wrote: with
+        // `VICTORY_INPLACE_MARKED_ONLY=1` only those are marked. A copy with
+        // widened views keeps its whole ranges unless
+        // `VICTORY_INPLACE_MARKED_WIDENED=1`. Why the others are marked
+        // whole is counted ([`log_in_place_whole`]).
+        {
+            let (marks_on, widened_ok) = (marked_in_place_only(), marked_in_place_widened());
+            let mut i = 0;
+            back.retain(|(shadow, address, len, goes_back)| {
+                let marked = marked_only[i];
+                i += 1;
+                if !shadow.is_aliased() {
+                    return true;
+                }
+                match whole_why(
+                    marks_on,
+                    marked,
+                    *goes_back,
+                    shadow.has_widened(),
+                    widened_ok,
+                ) {
+                    None => {
+                        IN_PLACE_LEFT.fetch_add(*len as u64, Ordering::Relaxed);
+                        false
+                    }
+                    Some(why) => {
+                        note_in_place_whole(why, *address, *len);
+                        true
+                    }
+                }
+            });
         }
         let total_back_bytes: usize = back.iter().filter(|b| b.3).map(|b| b.2).sum();
         if crate::shadow::parallel_copies_enabled()
@@ -8660,6 +8936,9 @@ impl Meter {
             crate::twin::log(report_frames);
             crate::census::log(report_frames);
             crate::draw::table_memo_line(report_frames);
+            if let Some(line) = crate::list::defer_line(report_frames) {
+                tracing::info!("{line}");
+            }
             // How long the threads that ran held work were held by it: a
             // title thread waits there instead of going on with its frame.
             let ms = |us: u64| us as f64 / 1e3 / report_frames;
@@ -8725,6 +9004,7 @@ impl Meter {
             #[cfg(windows)]
             crate::descriptor::log_sync(report_frames);
             crate::shadow::log_refreshed(report_frames);
+            log_in_place_whole(report_frames);
             crate::tiled::log_made(report_frames);
             crate::alias::log_unaliased();
             {

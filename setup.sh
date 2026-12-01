@@ -150,6 +150,11 @@ fi
 if [[ ${VICTORY_WINEMETAL:-0} == 1 ]]; then
   tools/macos/install-winemetal.sh "$WINE_DIR" \
     || print -P "%F{yellow}warning:%f winemetal could not be installed; the Metal host stays unavailable. Run ./setup.sh again to retry"
+  # victorymsc: Apple's Metal Shader Converter (the one inside D3DMetal) for
+  # VIctory's own D3D12 on Metal (VICTORY_HOST=metal), as a Wine builtin DLL
+  # and its unix library.
+  tools/macos/build-victorymsc.sh "$WINE_DIR" \
+    || print -P "%F{yellow}warning:%f victorymsc could not be built; the Metal host stays unavailable. Run ./setup.sh again to retry"
 fi
 
 # 7. VIctory itself.
