@@ -1347,18 +1347,6 @@ pub(crate) mod life {
     }
 }
 
-/// Moves the host texture to `wanted` (a host texture state); the host
-/// resource and the state it leaves, if that is a change.
-#[cfg(windows)]
-pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u32)> {
-    use windows::core::Interface;
-    let host = resource(this).host()?;
-    let before = host
-        .state
-        .swap(wanted, std::sync::atomic::Ordering::Relaxed);
-    (before != wanted).then(|| (host.texture.as_raw(), before))
-}
-
 /// The host GPU's copy of a title resource, if it has one (made on first
 /// use). Owned: [`evict`] may give the host texture up meanwhile.
 #[cfg(windows)]
@@ -4891,11 +4879,13 @@ mod tests {
                 .unwrap();
         }
         let readback = readback.unwrap();
-        let host_image = host_resource(image).unwrap();
+        let copy = host_copy(image).unwrap();
+        let host_image = copy.texture.clone();
         let back = host.new_list().unwrap();
-        let (_, before) = host_transition(image, 0x800).unwrap();
+        let before = copy.state.swap(0x800, std::sync::atomic::Ordering::Relaxed);
+        assert_ne!(before, 0x800);
         // The upload list holds the texture until it is reset.
-        assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > 2);
+        assert!(std::sync::Arc::strong_count(&copy) > 2);
         use windows::core::Interface;
         let out_to = Location {
             resource: readback.as_raw().cast_const().cast(),
