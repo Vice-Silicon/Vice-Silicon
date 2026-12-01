@@ -8510,7 +8510,9 @@ impl HostMemory for Host {
     type Residency = HostResidency;
 
     /// A GPU-only buffer of `size` bytes in the copy-destination state.
+    #[track_caller]
     fn default_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        crate::mem_census::made("default buffer", size.max(1));
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -8555,7 +8557,9 @@ impl HostMemory for Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
+    #[track_caller]
     fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        crate::mem_census::made("shared buffer", size.max(1));
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -9346,7 +9350,9 @@ impl HostGraphicsBindings for HostList {
 impl Host {
     /// An unmapped `D3D12_HEAP_TYPE_READBACK` buffer of `size` bytes in
     /// `D3D12_RESOURCE_STATE_COPY_DEST`.
+    #[track_caller]
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        crate::mem_census::made("readback buffer", size.max(1));
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
             ..Default::default()
@@ -9387,7 +9393,9 @@ impl Host {
 
     /// A mapped buffer of `size` bytes: upload memory, or (`readback`)
     /// readback memory in the copy-destination state.
+    #[track_caller]
     fn mapped_buffer(&self, size: u64, readback: bool) -> Option<(ID3D12Resource, *mut u8)> {
+        crate::mem_census::made("mapped buffer", size.max(1));
         let heap = D3D12_HEAP_PROPERTIES {
             Type: if readback { D3D12_HEAP_TYPE_READBACK } else { D3D12_HEAP_TYPE_UPLOAD },
             ..Default::default()

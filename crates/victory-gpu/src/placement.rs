@@ -132,6 +132,7 @@ impl Heaps {
         // SAFETY: plain creation, our out pointer.
         unsafe { device.CreateHeap(&desc, &mut heap) }.ok()?;
         let heap = heap?;
+        crate::mem_census::made("texture heap", HEAP);
         crate::host::name(&heap, || "texture heap".into());
         let id = self.next;
         self.next += 1;

@@ -418,6 +418,7 @@ impl PhysicalHeap {
         let (heap, backing) = unsafe {
             device.CreateHeap(&desc, &mut heap)?;
             let heap: ID3D12Heap = heap.ok_or_else(windows::core::Error::empty)?;
+            crate::mem_census::made("aliased title heap", desc.SizeInBytes);
             device.CreatePlacedResource(
                 &heap,
                 0,

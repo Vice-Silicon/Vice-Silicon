@@ -3016,6 +3016,43 @@ mod physical_census;
 #[cfg(feature = "diagnostics")]
 pub use physical_census::{PhysicalCopyExtent, on_physical_copy_extents};
 
+/// Live sizes of registries no other report line covers (`VICTORY_MEM_CENSUS`):
+/// (what, count, bytes).
+#[cfg(windows)]
+pub(crate) fn census_live() -> Vec<(&'static str, u64, u64)> {
+    // SAFETY: live buffers.
+    let size = |b: &ID3D12Resource| unsafe { b.GetDesc() }.Width;
+    let mut out = Vec::new();
+    {
+        let arena = ARENA.lock().unwrap_or_else(|e| e.into_inner());
+        out.push(("views' arena chunks", arena.chunks.len() as u64, arena.chunks.values().map(|c| c.size).sum()));
+    }
+    let bitmaps: Vec<u64> = BITMAPS
+        .iter()
+        .filter_map(|b| b.get().and_then(|b| b.as_ref()))
+        .map(|b| size(&b._buffer))
+        .collect();
+    out.push(("view bitmaps", bitmaps.len() as u64, bitmaps.iter().sum()));
+    let widened: Vec<u64> = WIDENED_RANGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|(_, _, w)| w.upgrade())
+        .map(|w| size(&w.buffer))
+        .collect();
+    out.push(("widened copies", widened.len() as u64, widened.iter().sum()));
+    let exact: Vec<u64> = EXACT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .1
+        .values()
+        .filter_map(std::sync::Weak::upgrade)
+        .map(|s| size(&s.buffer))
+        .collect();
+    out.push(("exact copies (may share arena chunks)", exact.len() as u64, exact.iter().sum()));
+    out
+}
+
 /// Logs the host buffers the copies of title memory hold, once per report:
 /// one per title buffer and one per window of loose memory, and the
 /// zero-copy aliases, whose host buffers are the title's own memory
