@@ -192,16 +192,15 @@ impl Drop for Resource {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&self.gpu);
         }
+        // A resource's cached views go with it, a pooled buffer's too: the
+        // next taker is a new resource (#1004).
+        textures::forget_views(self.texture, self.buffer);
         // A committed resource's buffer goes to the pool, where it is kept.
         let kept =
             self.buffer != 0 && recycle::give(self.buffer, self.gpu, self.cpu, self.desc.Width);
         if let Some(g) = gpu() {
             for h in [if kept { 0 } else { self.buffer }, self.texture] {
-                if h != 0 {
-                    residency::remove(g, h);
-                    // SAFETY: our object, released once, out of the set.
-                    unsafe { (g.wm.NSObject_release)(h) };
-                }
+                residency::release(g, h);
             }
         }
     }

@@ -182,9 +182,8 @@ pub(crate) fn unwrap(gpu: &Gpu, key: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&w.gpu);
-    residency::remove(gpu, w.buffer);
-    // SAFETY: the range's buffer, released once, out of the set.
-    unsafe { (gpu.wm.NSObject_release)(w.buffer) };
+    textures::forget_views(0, w.buffer);
+    residency::release(gpu, w.buffer);
 }
 
 /// A buffer placed at `offset` in `heap`.

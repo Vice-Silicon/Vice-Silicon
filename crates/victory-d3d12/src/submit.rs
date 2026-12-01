@@ -1067,12 +1067,29 @@ struct Pending {
     items: VecDeque<Item>,
     /// Command buffers sent and not yet done.
     in_flight: u64,
+    /// Command buffers ever sent and done ([`ticket`], [`reached`]).
+    sent: u64,
+    done: u64,
 }
 
 static PENDING: Mutex<Pending> = Mutex::new(Pending {
     items: VecDeque::new(),
     in_flight: 0,
+    sent: 0,
+    done: 0,
 });
+
+/// What has been sent and is not done yet, if anything: work an object let
+/// go now may still be used by ([`reached`]).
+pub(crate) fn ticket() -> Option<u64> {
+    let p = pending();
+    (p.done < p.sent).then_some(p.sent)
+}
+
+/// Whether everything sent when `ticket` was taken is done.
+pub(crate) fn reached(ticket: u64) -> bool {
+    pending().done >= ticket
+}
 static ARRIVED: Condvar = Condvar::new();
 static FINISHED: Condvar = Condvar::new();
 
@@ -1084,6 +1101,7 @@ fn send(done: Done) {
     waiter();
     let mut p = pending();
     p.in_flight += 1;
+    p.sent += 1;
     if done.cmdbuf != 0 {
         IN_FLIGHT_MAX.fetch_max(p.in_flight, Ordering::Relaxed);
     }
@@ -1170,7 +1188,11 @@ fn waiter() {
                     match item {
                         Item::Done(done) => {
                             finish(gpu, done, true);
-                            pending().in_flight -= 1;
+                            {
+                                let mut p = pending();
+                                p.in_flight -= 1;
+                                p.done += 1;
+                            }
                             FINISHED.notify_all();
                         }
                         Item::Reach(Reach { fence, value, .. }) => {

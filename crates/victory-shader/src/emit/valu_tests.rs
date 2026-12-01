@@ -3524,3 +3524,225 @@ fn v_cvt_f32_f64_matches_ieee754() {
         );
     });
 }
+
+#[test]
+fn v_cmp_class_f32_matches_rdna2() {
+    let build_mod = |abs0: bool, neg0: bool| {
+        let [mut w0, mut w1] = vop3(0x088, 6, vgpr(1), vgpr(2), 0);
+        if abs0 {
+            w0 |= 1 << 8;
+        }
+        if neg0 {
+            w1 |= 1 << 29;
+        }
+        let sel = vop3(0x101, 0, 0x80, 0x81, sgpr(6));
+        build_valu_cs(&[w0, w1, sel[0], sel[1]])
+    };
+    let plain = build_mod(false, false);
+    let neg = build_mod(false, true);
+    let abs = build_mod(true, false);
+    let abs_neg = build_mod(true, true);
+
+    // SDWA: v_cmp_class_f32_sdwa s6, -v1, v2 src0_sel:WORD_0 src1_sel:DWORD.
+    // Zero-extending WORD_0 of 0xDEAD_0001 yields +denormal 0x0000_0001;
+    // bitwise `neg` must flip bit 31 to -denormal 0x8000_0001 (class 4),
+    // not flush under FTZ to -0.0 (class 5).
+    let sdwa_w0 = 0x7C00_0000 | 0x088 << 17 | 2 << 9 | 0xF9;
+    let sdwa_ext = 1 | 6 << 8 | 1 << 15 | 4 << 16 | 1 << 20 | 6 << 24;
+    let sel = vop3(0x101, 0, 0x80, 0x81, sgpr(6));
+    let sdwa_word0_neg = build_valu_cs(&[sdwa_w0, sdwa_ext, sel[0], sel[1]]);
+
+    let classes: &[(u32, u32)] = &[
+        (0x7F80_0001, 0), // +sNaN (quiet bit 0x0040_0000 clear)
+        (0xFFBF_FFFF, 0), // -sNaN
+        (0x7FC0_0000, 1), // +qNaN
+        (0xFFC0_0001, 1), // -qNaN
+        (0xFF80_0000, 2), // -inf
+        (0xBF80_0000, 3), // -normal (-1.0)
+        (0x8000_0001, 4), // -denormal
+        (0x8000_0000, 5), // -0.0
+        (0x0000_0000, 6), // +0.0
+        (0x0000_0001, 7), // +denormal
+        (0x3F80_0000, 8), // +normal (+1.0)
+        (0x7F80_0000, 9), // +inf
+    ];
+    let classify = |bits: u32| -> u32 {
+        let exp = (bits >> 23) & 0xFF;
+        let mant = bits & 0x007F_FFFF;
+        let sign = bits >> 31;
+        if exp == 0xFF && mant != 0 {
+            u32::from(mant & 0x0040_0000 != 0)
+        } else {
+            let pos = if exp == 0xFF {
+                9
+            } else if exp == 0 {
+                if mant == 0 { 6 } else { 7 }
+            } else {
+                8
+            };
+            if sign != 0 { 11 - pos } else { pos }
+        }
+    };
+
+    for (label, cs, xform) in [
+        ("plain", &plain, (|b: u32| b) as fn(u32) -> u32),
+        ("neg", &neg, |b| b ^ 0x8000_0000),
+        ("abs", &abs, |b| b & 0x7FFF_FFFF),
+        ("abs+neg", &abs_neg, |b| (b & 0x7FFF_FFFF) ^ 0x8000_0000),
+    ] {
+        let mut cases = Vec::new();
+        for &(bits, base_cls) in classes {
+            if label == "plain" {
+                assert_eq!(classify(bits), base_cls);
+            }
+            let cls = classify(xform(bits));
+            cases.push(([bits, 1u32 << cls, 0, 0], 1u32));
+            cases.push(([bits, 0x3FF & !(1u32 << cls), 0, 0], 0u32));
+        }
+        let inputs: Vec<[u32; 4]> = cases.iter().map(|c| c.0).collect();
+        run_cases(cs, &inputs, |backend, i, inp, got| {
+            let want = cases[i].1;
+            assert_eq!(
+                got, want,
+                "{backend}: v_cmp_class_f32[{label}]({:#010x}, {:#05x}) = {got}, want {want}",
+                inp[0], inp[1],
+            );
+        });
+    }
+
+    let sdwa_cases: &[([u32; 4], u32)] = &[
+        ([0xDEAD_0001, 1 << 4, 0, 0], 1), // -denormal
+        ([0xDEAD_0001, 1 << 5, 0, 0], 0), // must not flush to -0.0
+        ([0xBEEF_0000, 1 << 5, 0, 0], 1), // -0.0
+    ];
+    let sdwa_in: Vec<[u32; 4]> = sdwa_cases.iter().map(|c| c.0).collect();
+    run_cases(&sdwa_word0_neg, &sdwa_in, |backend, i, inp, got| {
+        let want = sdwa_cases[i].1;
+        assert_eq!(
+            got, want,
+            "{backend}: v_cmp_class_f32_sdwa(-word0({:#010x}), {:#05x}) = {got}, want {want}",
+            inp[0], inp[1],
+        );
+    });
+}
+
+
+/// `v_mov_b32` and `v_cndmask_b32` source modifiers (`abs`/`neg`) are bitwise
+/// sign-bit operations on 32-bit patterns (preserving denormals, `-0.0`, and
+/// NaN payloads/signaling bits), unless float output modifiers (`clamp`/`omod`)
+/// are active on `v_mov_b32`.
+#[test]
+fn v_mov_and_cndmask_b32_modifiers_are_bitwise() {
+    let vmov_e64 = |abs: u8, neg: u8, clamp: bool, omod: u8| -> [u32; 2] {
+        [
+            0x35 << 26 | 0x181 << 16 | u32::from(clamp) << 15 | (u32::from(abs) & 7) << 8,
+            (u32::from(neg) & 7) << 29 | (u32::from(omod) & 3) << 27 | u32::from(vgpr(1)),
+        ]
+    };
+    let vmov_sdwa = |src_sel: u8, sext: bool, abs: bool, neg: bool| -> [u32; 2] {
+        [
+            vop1(0x001, 0, 0xF9),
+            u32::from(abs) << 21
+                | u32::from(neg) << 20
+                | u32::from(sext) << 19
+                | (u32::from(src_sel) & 7) << 16
+                | 6 << 8
+                | 1,
+        ]
+    };
+
+    let patterns: &[u32] = &[
+        0x0000_0000, // +0.0
+        0x8000_0000, // -0.0
+        0x3F80_0000, // +1.0
+        0xBF80_0000, // -1.0
+        0x7F80_0000, // +inf
+        0xFF80_0000, // -inf
+        0x0000_0001, // smallest +denorm
+        0x8000_0001, // smallest -denorm
+        0x007F_FFFF, // largest +denorm
+        0x807F_FFFF, // largest -denorm
+        0x7F80_0001, // +sNaN
+        0xFF80_0001, // -sNaN
+        0x7FC0_1234, // +qNaN with payload
+        0xFFC0_1234, // -qNaN with payload
+    ];
+    let inputs: Vec<[u32; 4]> = patterns.iter().map(|&x| [x, 0, 0, 0]).collect();
+
+    type BitwiseCase = ([u32; 2], fn(u32) -> u32, &'static str);
+    let bitwise_cases: &[BitwiseCase] = &[
+        (vmov_e64(0, 1, false, 0), |x| x ^ 0x8000_0000, "e64 -v1"),
+        (vmov_e64(1, 0, false, 0), |x| x & 0x7FFF_FFFF, "e64 |v1|"),
+        (vmov_e64(1, 1, false, 0), |x| x | 0x8000_0000, "e64 -|v1|"),
+        (
+            vmov_sdwa(6, false, false, true),
+            |x| x ^ 0x8000_0000,
+            "sdwa -v1",
+        ),
+        (
+            vmov_sdwa(4, false, false, true),
+            |x| (x & 0xFFFF) ^ 0x8000_0000,
+            "sdwa -v1.w0",
+        ),
+        (
+            vmov_sdwa(0, true, true, false),
+            |x| ((x as i8 as i32) as u32) & 0x7FFF_FFFF,
+            "sdwa |sext(v1.b0)|",
+        ),
+    ];
+
+    for &(inst, expected, label) in bitwise_cases {
+        let shader = build_valu_cs(&inst);
+        run_cases(&shader, &inputs, |backend, _, inp, got| {
+            let want = expected(inp[0]);
+            assert_eq!(
+                got, want,
+                "{backend}: {label}({:#010x}) = {got:#010x}, want {want:#010x}",
+                inp[0]
+            );
+        });
+    }
+
+    // Float output modifiers (`clamp` + `omod = mul:2`) take the negated bits as f32.
+    let float_shader = build_valu_cs(&vmov_e64(0, 1, true, 1));
+    let float_cases: &[(u32, u32)] = &[
+        ((-0.25f32).to_bits(), 0.5f32.to_bits()),
+        ((-0.75f32).to_bits(), 1.0f32.to_bits()),
+        ((0.25f32).to_bits(), 0.0f32.to_bits()),
+    ];
+    let float_inputs: Vec<[u32; 4]> = float_cases.iter().map(|&(x, _)| [x, 0, 0, 0]).collect();
+    run_cases(&float_shader, &float_inputs, |backend, i, inp, got| {
+        let want = float_cases[i].1;
+        assert_eq!(
+            got, want,
+            "{backend}: e64 -v1 clamp mul:2 ({:#010x}) = {got:#010x}, want {want:#010x}",
+            inp[0]
+        );
+    });
+
+    // `v_cndmask_b32_e64 v0, -v1, |v2|, vcc`: select `-v1` when v3 == 0, `|v2|` when v3 != 0.
+    let cndmask_body: [u32; 3] = [
+        0x7C00_0000 | (0xC5 << 17) | (3 << 9) | 0x80, // v_cmp_ne_u32_e32 vcc, 0, v3
+        0x35 << 26 | 0x101 << 16 | (2 << 8), // VOP3 v_cndmask_b32 v0, abs=0b010 (src1)
+        (1 << 29) | (106 << 18) | (u32::from(vgpr(2)) << 9) | u32::from(vgpr(1)), // neg=0b001 (src0), src2=vcc_lo (106)
+    ];
+    let cndmask_shader = build_valu_cs(&cndmask_body);
+    let mut cndmask_inputs: Vec<[u32; 4]> = Vec::new();
+    for &x in patterns {
+        cndmask_inputs.push([x, 0x1234_5678, 0, 0]);
+        cndmask_inputs.push([0x1234_5678, x, 1, 0]);
+    }
+    run_cases(&cndmask_shader, &cndmask_inputs, |backend, _, inp, got| {
+        let want = if inp[2] == 0 {
+            inp[0] ^ 0x8000_0000
+        } else {
+            inp[1] & 0x7FFF_FFFF
+        };
+        assert_eq!(
+            got, want,
+            "{backend}: v_cndmask_b32_e64(cond={}, {:#010x}, {:#010x}) = {got:#010x}, want {want:#010x}",
+            inp[2], inp[0], inp[1]
+        );
+    });
+}
+

@@ -412,9 +412,9 @@ fn zeroer() {
 /// Metal.
 fn give_back(gpu: &Gpu, h: Handle) {
     GIVEN_BACK.fetch_add(1, Ordering::Relaxed);
-    residency::remove(gpu, h);
-    // SAFETY: our buffer, held by nothing else, released once.
-    unsafe { (gpu.wm.NSObject_release)(h) };
+    // Out of the set and released once the work sent before is done
+    // (#1004).
+    residency::release(gpu, h);
 }
 
 /// The line's part: buffers made, taken again and given back since the
