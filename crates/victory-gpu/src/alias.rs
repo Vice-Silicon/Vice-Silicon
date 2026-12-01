@@ -1503,4 +1503,178 @@ mod tests {
             VirtualFree(a.cast(), 0, MEM_RELEASE);
         }
     }
+
+    /// Shaders' writes declared over in-place memory, at a submission's
+    /// landing, with `VICTORY_INPLACE_MARKED_ONLY` and
+    /// `VICTORY_INPLACE_MARKED_WIDENED` as the environment sets them (each
+    /// state is a child of [`declared_writes_in_place_go_to_their_marks`]):
+    /// a declaration whose shaders mark their pages leaves a tracker over
+    /// the range clean while no page is marked, and a marked page makes only
+    /// that page changed, with the first switch; over a copy with a widened
+    /// view only with the second too. Without them the whole range is marked,
+    /// as before. An unmarked declaration marks the whole range either way,
+    /// and a marked page brings the widened view up to its bytes either way.
+    fn declared_writes_in_place_child() {
+        use crate::backend::HostGpu;
+        if !crate::watch::rosetta() || !crate::watch::fault_tracking() {
+            eprintln!("no fault tracking under Rosetta: skipped");
+            return;
+        }
+        let Some(h) = host() else {
+            eprintln!("no host GPU: skipped");
+            return;
+        };
+        let (only, widened_ok) = crate::host::marked_in_place_for_test();
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let len = 2 * PAGE;
+        // SAFETY: allocating `len` bytes with `MEM_WRITE_WATCH`, as the
+        // runtime commits title memory.
+        let ptr = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                len,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        }
+        .cast::<u8>();
+        assert!(!ptr.is_null());
+        assert!(alias_region(ptr as usize, len, false));
+        let alloc = AliasedAlloc {
+            ptr,
+            len,
+            aliased: true,
+        };
+        let base = alloc.ptr as usize;
+        let shadow = crate::shadow::find(base as u64, len as u64).expect("aliased shadow");
+        assert!(shadow.is_aliased());
+        if !shadow.marked() {
+            eprintln!("in-place buffer without write marks: skipped");
+            return;
+        }
+        let tex = crate::watch::track(base, len, false).expect("texture tracker");
+        let take = || {
+            let _ = tex.take(base, base + len);
+            assert!(tex.clean());
+        };
+        // One submission declaring `[base, base + len)` written, `marked` or
+        // not, its shaders marking the pages at `marks`.
+        let land = |marked: bool, marks: &[usize]| {
+            let list = h.new_list().expect("list");
+            shadow.gpu_writes(&list, base as u64, len as u64, marked);
+            for &page in marks {
+                assert!(
+                    crate::shadow::mark_written_for_test(&shadow, page as u64),
+                    "a mark"
+                );
+            }
+            list.close();
+            h.execute(&[&list]);
+        };
+        let (first, second) = (base / PAGE, base / PAGE + 1);
+
+        take();
+        land(true, &[]);
+        assert_eq!(
+            tex.changed(first) || tex.changed(second),
+            !only,
+            "a marked declaration with no page marked: left to its marks with VICTORY_INPLACE_MARKED_ONLY=1"
+        );
+        take();
+        land(true, &[base + PAGE]);
+        assert!(tex.changed(second), "the marked page");
+        assert_eq!(tex.changed(first), !only, "the page not marked");
+        take();
+        land(false, &[]);
+        assert!(
+            tex.changed(first) && tex.changed(second),
+            "an unmarked declaration marks it whole"
+        );
+
+        // Four three-channel elements at the start, widened.
+        let widened = shadow
+            .widened(base as u64, 48, 0x3f80_0000)
+            .expect("a widened view");
+        assert!(shadow.has_widened());
+        take();
+        land(true, &[]);
+        assert_eq!(
+            tex.changed(first) || tex.changed(second),
+            !widened_ok,
+            "over widened views: left to its marks with VICTORY_INPLACE_MARKED_WIDENED=1"
+        );
+        // What a shader wrote in place there (written here, as the GPU
+        // would), and its mark.
+        let words: [u32; 12] = std::array::from_fn(|k| 0x5157_0000 + k as u32);
+        {
+            let _writing = crate::watch::writing(base, 48);
+            // SAFETY: the allocation's first bytes, open while `_writing` lives.
+            unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), alloc.ptr, 48) };
+        }
+        take();
+        land(true, &[base]);
+        assert!(tex.changed(first), "the marked page");
+        assert_eq!(tex.changed(second), !widened_ok, "the page not marked");
+        let expect: Vec<u32> = (0..4)
+            .flat_map(|e| {
+                [
+                    words[3 * e],
+                    words[3 * e + 1],
+                    words[3 * e + 2],
+                    0x3f80_0000,
+                ]
+            })
+            .collect();
+        assert_eq!(
+            widened.read_host(16),
+            expect,
+            "the widened view follows the marked page"
+        );
+        drop(widened);
+        drop(tex);
+    }
+
+    /// [`declared_writes_in_place_child`] with both switches off, with
+    /// `VICTORY_INPLACE_MARKED_ONLY=1`, and with
+    /// `VICTORY_INPLACE_MARKED_WIDENED=1`, each in a child of its own (the
+    /// switches are read once), with fault tracking and aliasing on.
+    #[test]
+    fn declared_writes_in_place_go_to_their_marks() {
+        const CHILD: &str = "VICTORY_TEST_DECLARED_IN_PLACE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            declared_writes_in_place_child();
+            return;
+        }
+        for switches in [
+            &[][..],
+            &[("VICTORY_INPLACE_MARKED_ONLY", "1")][..],
+            &[("VICTORY_INPLACE_MARKED_WIDENED", "1")][..],
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "alias::tests::declared_writes_in_place_go_to_their_marks",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("VICTORY_FAULT_TRACKING", "1")
+                .env("VICTORY_ALIAS_BUFFERS", "1")
+                .env_remove("VICTORY_INPLACE_MARKED_ONLY")
+                .env_remove("VICTORY_INPLACE_MARKED_WIDENED");
+            for &(name, value) in switches {
+                child.env(name, value);
+            }
+            let result = child
+                .output()
+                .expect("run the declared-writes test in a child");
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "{switches:?}: {stdout}{stderr}"
+            );
+            print!("{switches:?}: {stdout}{stderr}");
+        }
+    }
 }

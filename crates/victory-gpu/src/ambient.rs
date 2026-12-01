@@ -40,7 +40,10 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::s;
 
 use crate::ambient_set as set;
-use crate::backend::HostGpu;
+use crate::backend::{
+    DescriptorHeapKind, HostCommands, HostCompute, HostDescriptors, HostExecution, HostGpu,
+    HostGraphicsBindings, HostTextures, SrvDesc, SrvView, TextureState, UavDesc, UavView,
+};
 use crate::host::{Host, HostList, host};
 use crate::object::This;
 use crate::resource::HostTexture;
@@ -314,26 +317,17 @@ fn make(host: &Host) -> windows::core::Result<Pass> {
         Param::Table(&ranges),
     ];
     let (root, pso) = crate::compute::pipeline(set::SOURCE, s!("ambient"), 0, &params)?;
-    let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     // Under Wine on D3DMetal, lists other threads submit while a view heap
     // is made can lose their views (VIctory-macOS issue #31).
     let _quiet = host.quiet();
-    // SAFETY: plain creations.
-    unsafe {
-        let views = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-            Type: kind,
-            NumDescriptors: SLOTS * 3,
-            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-            NodeMask: 0,
-        })?;
-        Ok(Pass {
-            root,
-            pso,
-            views,
-            step: host.device.GetDescriptorHandleIncrementSize(kind),
-            next: AtomicU32::new(0),
-        })
-    }
+    let views = host.create_descriptor_heap(DescriptorHeapKind::Resource, SLOTS * 3, true)?;
+    Ok(Pass {
+        root,
+        pso,
+        views,
+        step: host.descriptor_increment(DescriptorHeapKind::Resource),
+        next: AtomicU32::new(0),
+    })
 }
 
 /// The pass, made on first use; `None` if the host does not take it (said
@@ -346,20 +340,6 @@ fn pass(host: &Host) -> Option<&'static Pass> {
             .ok()
     })
     .as_ref()
-}
-
-fn uav_barrier(list: &ID3D12GraphicsCommandList) {
-    let barrier = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                pResource: std::mem::ManuallyDrop::new(None),
-            }),
-        },
-    };
-    // SAFETY: an open list; the barrier names no resource.
-    unsafe { list.ResourceBarrier(&[barrier]) };
 }
 
 /// Whether views of `wanted` can be made of the host texture `copy`, whose
@@ -456,9 +436,8 @@ fn record(list: &HostList, light: This, depth: Option<This>, held: f32) -> bool 
         list.keep(&copy.texture);
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
             | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0;
-        if let Some(barrier) = list.move_texture(copy, read as u32) {
-            // SAFETY: an open list and a live texture the list keeps.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
+        if let Some((before, after)) = list.move_texture_states(copy, TextureState(read as u32)) {
+            list.texture_barrier(&copy.texture, before, after);
         }
     }
     list.keep(&light.texture);
@@ -486,59 +465,79 @@ fn record(list: &HostList, light: This, depth: Option<This>, held: f32) -> bool 
         size: [d.Width as u32, d.Height],
         sky: sky.as_ref().map_or([0, 0], |s| s.2),
     });
-    let l = &list.list;
-    uav_barrier(l);
-    // SAFETY: an open list; a live texture the list keeps, in the
-    // unordered-access state as the program before left it; views in slots
-    // no list in flight reads.
-    unsafe {
-        let cpu = pass.views.GetCPUDescriptorHandleForHeapStart();
-        let gpu = pass.views.GetGPUDescriptorHandleForHeapStart();
-        let at = D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: cpu.ptr + (slot * pass.step) as usize,
-        };
-        let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-            ..Default::default()
-        };
-        host.device
-            .CreateUnorderedAccessView(&light.texture, None::<&ID3D12Resource>, Some(&view), at);
-        let seen = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+    list.uav_barrier();
+    // SAFETY: live view heap created with `SLOTS * 3` descriptors; `slot` is
+    // unused by any list in flight and `light`/`depth`/`sky` are kept by `list`.
+    let (cpu, gpu) = unsafe {
+        (
+            pass.views.GetCPUDescriptorHandleForHeapStart(),
+            pass.views.GetGPUDescriptorHandleForHeapStart(),
+        )
+    };
+    let at = D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: cpu.ptr + (slot * pass.step) as usize,
+    };
+    host.create_uav(
+        Some(&light.texture),
+        Some(&UavDesc {
+            format: DXGI_FORMAT_R32_UINT.0 as u32,
+            view: UavView::Texture2D {
+                mip_slice: 0,
+                plane_slice: 0,
             },
-        };
-        let beside = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at.ptr + pass.step as usize };
-        host.device.CreateShaderResourceView(depth.as_ref(), Some(&seen), beside);
-        // The sky dome's first slice in the format its program draws it in;
-        // a null view while the light does not follow it.
-        let around = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: 1, ..Default::default() },
+        }),
+        at,
+    );
+    let beside = D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: at.ptr + pass.step as usize,
+    };
+    host.create_srv(
+        depth.as_ref(),
+        Some(&SrvDesc {
+            format: DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS.0 as u32,
+            shader_4_component_mapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            view: SrvView::Texture2D {
+                most_detailed_mip: 0,
+                mip_levels: 1,
+                plane_slice: 0,
+                resource_min_lod_clamp: 0.0,
             },
-        };
-        let third = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at.ptr + 2 * pass.step as usize };
-        host.device.CreateShaderResourceView(sky.as_ref().map(|s| &s.0.texture), Some(&around), third);
-        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-        l.SetComputeRootSignature(&pass.root);
-        l.SetPipelineState(&pass.pso);
-        l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(
-            1,
-            D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: gpu.ptr + u64::from(slot * pass.step),
+        }),
+        beside,
+    );
+    // The sky dome's first slice in the format its program draws it in;
+    // a null view while the light does not follow it.
+    let third = D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: at.ptr + 2 * pass.step as usize,
+    };
+    host.create_srv(
+        sky.as_ref().map(|s| &s.0.texture),
+        Some(&SrvDesc {
+            format: DXGI_FORMAT_R16G16B16A16_FLOAT.0 as u32,
+            shader_4_component_mapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            view: SrvView::Texture2DArray {
+                most_detailed_mip: 0,
+                mip_levels: 1,
+                first_array_slice: 0,
+                array_size: 1,
+                plane_slice: 0,
+                resource_min_lod_clamp: 0.0,
             },
-        );
-        l.Dispatch((d.Width as u32).div_ceil(8), d.Height.div_ceil(8), 1);
-    }
-    uav_barrier(l);
+        }),
+        third,
+    );
+    list.set_descriptor_heaps(&[&pass.views]);
+    list.set_compute_root_signature(&pass.root);
+    list.set_pipeline_state(&pass.pso);
+    list.set_compute_constants(0, &constants, 0);
+    list.set_compute_descriptor_table(
+        1,
+        &D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: gpu.ptr + u64::from(slot * pass.step),
+        },
+    );
+    list.dispatch((d.Width as u32).div_ceil(8), d.Height.div_ceil(8), 1);
+    list.uav_barrier();
     true
 }
 
