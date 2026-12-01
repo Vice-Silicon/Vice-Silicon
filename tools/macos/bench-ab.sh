@@ -10,7 +10,11 @@
 #
 #   tools/macos/bench-ab.sh --exe <game executable> \
 #       --a "VICTORY_TWIN_UAV_READS=0" --b "VICTORY_TWIN_UAV_READS=1" \
-#       [--runs 4] [--frames 300] [--warmup 450] [--replay <jsonl>] [--out <dir>]
+#       [--runs 4] [--frames 300] [--warmup 450] [--replay <jsonl>] [--out <dir>] \
+#       [--console series-x|series-s]
+#
+# --console picks the console model the title sees, for both sides (the
+# zerocopy set needs series-s); the title's default, series-x, without it.
 #
 # Then: cargo xtask bench-compare <out dir> --frames <measured frames>
 set -eu
@@ -20,7 +24,7 @@ root="$PWD"
 # the world is still streaming in at fewer draws: with 120 frames the same
 # switches gave medians of 340 to 478 ms on an M5 Pro, with 450 they gave
 # 292 to 298 ms over the settled scene (docs/macos.md).
-exe="" a="" b="" runs=4 frames=300 warmup=450
+exe="" console="" a="" b="" runs=4 frames=300 warmup=450
 replay="$root/tools/macos/bench/stand-still.json"
 # The game refuses to write VICTORY_BENCH_OUT inside the repository
 # (victory_gpu::bench::ensure_outside_repo), so the reports go to the cache.
@@ -35,6 +39,7 @@ while [ $# -gt 0 ]; do
         --warmup) warmup="$2"; shift 2 ;;
         --replay) replay="$2"; shift 2 ;;
         --out) out="$2"; shift 2 ;;
+        --console) console="$2"; shift 2 ;;
         *) echo "unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -50,6 +55,7 @@ case "$out/" in
 esac
 echo "A: $a" > "$out/sets.txt"
 echo "B: $b" >> "$out/sets.txt"
+[ -z "$console" ] || echo "console: $console" >> "$out/sets.txt"
 
 # One run: $1 label, $2 switch set (space-separated NAME=value words).
 run() {
@@ -61,7 +67,7 @@ run() {
         VICTORY_BENCH_EXIT_FRAMES="$frames" \
         VICTORY_BENCH_WARMUP="$warmup" \
         VICTORY_INPUT_REPLAY="$replay" \
-        tools/macos/victory.sh run --execute "$exe" > "$out/$1.log" 2>&1 || true
+        tools/macos/victory.sh run ${console:+--console "$console"} --execute "$exe" > "$out/$1.log" 2>&1 || true
     [ -f "$report" ] || echo "   no report: see $out/$1.log" >&2
 }
 
