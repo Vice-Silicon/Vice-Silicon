@@ -252,8 +252,9 @@ cmd_claim() {
     [ "$T_STATE" = OPEN ] && [[ " $T_LABELS " == *" $(label open) "* ]] || die "#$1 is not open"
     local who next_step="tools/fleet/fleet.sh run $1"
     [ "$T_KIND" = finding ] && next_step="tools/fleet/fleet.sh repro $1"
-    who=$(me)
-    gh issue comment "$1" -R "$REPO" --body "/claim" > /dev/null
+    who=$(me) && [ -n "$who" ] || die "could not identify the GitHub account for task #$1"
+    gh issue comment "$1" -R "$REPO" --body "/claim" > /dev/null ||
+        die "could not post claim for task #$1"
     say "claim posted; waiting for the queue to answer"
     for _ in $(seq 1 36); do
         sleep 5
