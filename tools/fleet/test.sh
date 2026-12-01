@@ -645,9 +645,12 @@ set -- help
 . "$0" > /dev/null
 REPO=example/VIctory-macOS
 accepted() { return 0; }
-me() { echo worker; }
+me() { [ "$scenario" != identity-fails ] && echo worker; }
 sleep() { :; }
-gh() { printf '%s\n' "$*" >> "$case_dir/posts"; }
+gh() {
+    printf '%s\n' "$*" >> "$case_dir/posts"
+    [ "$scenario" != post-fails ]
+}
 load_count=0
 load_task() {
     load_count=$((load_count + 1))
@@ -675,7 +678,8 @@ load_task() {
 eval "fake_load() $(declare -f load_task | tail -n +2)"
 load_task() { :; }
 load_issue() { fake_load "$@"; T_KIND=task; }
-cmd_claim 1
+# Match the work loop's conditional invocation, which suppresses errexit.
+if (cmd_claim 1); then exit 0; else exit 1; fi
 EOF
 claim_case() {
     local dir="$tmp/claim-$1" status=0
@@ -684,13 +688,22 @@ claim_case() {
     eq "claim $1 exit status" "$2" "$status"
     ok "claim $1 outcome" grep -q "$3" "$dir/output"
     eq "claim $1 polling count" "$4" "$(cat "$dir/loads")"
-    eq "claim $1 posts once" 'issue comment 1 -R example/VIctory-macOS --body /claim' "$(cat "$dir/posts")"
+    if [ "$1" = identity-fails ]; then
+        no "claim $1 never posts" test -e "$dir/posts"
+    else
+        eq "claim $1 posts once" 'issue comment 1 -R example/VIctory-macOS --body /claim' "$(cat "$dir/posts")"
+    fi
+    if [ "$1" = post-fails ] || [ "$1" = identity-fails ]; then
+        no "claim $1 never reports a successful post" grep -q 'claim posted' "$dir/output"
+    fi
 }
 claim_case delayed-label 0 '#1 is yours' 4
 claim_case delayed-assignee 0 '#1 is yours' 3
 claim_case immediate 0 '#1 is yours' 2
 claim_case other-worker 1 'went to someone else' 2
 claim_case missing-label 1 'no lease after 3 minutes' 37
+claim_case post-fails 1 'could not post claim' 1
+claim_case identity-fails 1 'could not identify the GitHub account' 1
 
 echo "fleet tests: $pass passed, $fail failed"
 [ "$fail" = 0 ]
