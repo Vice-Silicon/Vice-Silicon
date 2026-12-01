@@ -238,7 +238,7 @@ fn check_placed_store(
     );
     crate::list::ensure_state(&list, placed, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
     let (readback, footprint) =
-        crate::capture::read_back(&host.device, &list.list, &texture).unwrap();
+        crate::capture::read_back(&host.device, &list, &texture).unwrap();
     list.close();
     host.execute(&[&list]);
 

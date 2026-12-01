@@ -543,6 +543,11 @@ impl Writes {
     }
 }
 
+/// Whether the current preparation has an in-flight footprint to check.
+pub(crate) fn has_ahead_footprint() -> bool {
+    AHEAD_OF.with(|footprint| footprint.borrow().is_some())
+}
+
 /// Whether refreshing any range in `ranges` of copy `copy` conflicts with the
 /// flight currently in the air (`AHEAD_OF`).
 pub(crate) fn conflicts_refresh(copy: usize, ranges: &[(usize, usize)]) -> bool {
@@ -1642,7 +1647,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::backend::{HostCommands, HostGpu, HostMemory};
+    use crate::backend::{
+        HostCommands, HostCompute, HostExecution, HostGpu, HostGraphicsBindings, HostMemory,
+    };
     use crate::host::host;
     use crate::object::{S_OK, This, slot};
     use crate::queue::Written;
@@ -2012,14 +2019,11 @@ void main(uint3 id : SV_DispatchThreadID) {
             crate::compute::pipeline(SHADER, s!("flight_worker"), 0, &[Param::Table(&[uav(0, 1), srv(0, 1)])])
                 .unwrap();
         let seg = Arc::new(host.new_list().unwrap());
-        // SAFETY: open list, live objects.
-        unsafe {
-            seg.list.SetDescriptorHeaps(&[Some(heap_host.heap.clone())]);
-            seg.list.SetComputeRootSignature(&root);
-            seg.list.SetComputeRootDescriptorTable(0, heap_host.gpu(0));
-            seg.list.SetPipelineState(&pso);
-            seg.list.Dispatch(1, 1, 1);
-        }
+        seg.set_descriptor_heaps(&[&heap_host.heap]);
+        seg.set_compute_root_signature(&root);
+        seg.set_compute_descriptor_table(0, &heap_host.gpu(0));
+        seg.set_pipeline_state(&pso);
+        seg.dispatch(1, 1, 1);
         seg.defer_heap(&heap_host.viewed);
         seg.close();
 
@@ -2659,27 +2663,24 @@ void main() {
         let writer_host = crate::list::host_list(writer).unwrap();
         let reader_host = crate::list::host_list(reader).unwrap();
         let (upload, upload_ptr) = host.upload_buffer(4).expect("write source");
-        // SAFETY: a live upload allocation, and both title lists are open.
-        unsafe {
+        // SAFETY: a live upload allocation, buffer, and shader-visible heap.
+        let (out_va, heap_start) = unsafe {
             upload_ptr.cast::<u32>().write(NEW);
-            writer_host.copy_buffer(
-                &shadow.buffer,
-                shadow.offset(write_address as u64),
-                &upload,
-                0,
-                4,
-            );
-            reader_host.list.SetDescriptorHeaps(&[Some(heap.clone())]);
-            reader_host.list.SetComputeRootSignature(&root);
-            reader_host
-                .list
-                .SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
-            reader_host
-                .list
-                .SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
-            reader_host.list.SetPipelineState(&pso);
-            reader_host.list.Dispatch(1, 1, 1);
-        }
+            (out.GetGPUVirtualAddress(), heap.GetGPUDescriptorHandleForHeapStart())
+        };
+        writer_host.copy_buffer(
+            &shadow.buffer,
+            shadow.offset(write_address as u64),
+            &upload,
+            0,
+            4,
+        );
+        reader_host.set_descriptor_heaps(&[&heap]);
+        reader_host.set_compute_root_signature(&root);
+        reader_host.set_compute_descriptor_table(0, &heap_start);
+        reader_host.set_compute_uav(1, out_va);
+        reader_host.set_pipeline_state(&pso);
+        reader_host.dispatch(1, 1, 1);
         shadow.gpu_writes(writer_host, write_address as u64, 4, false);
         crate::texture::upload(reader_host, texture, &native_texture);
 
@@ -3135,16 +3136,7 @@ void main() {
             let copy = |dst: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
                         shadow: &crate::shadow::Shadow,
                         addr: u64| {
-                // SAFETY: valid mapped host buffers.
-                unsafe {
-                    seg.list.CopyBufferRegion(
-                        dst,
-                        0,
-                        &shadow.buffer,
-                        shadow.offset(addr),
-                        4,
-                    );
-                }
+                seg.copy_buffer(dst, 0, &shadow.buffer, shadow.offset(addr), 4);
             };
             copy(&out_b, &b_copy, b);
             copy(&out_a, &a_copy, a);

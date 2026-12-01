@@ -3938,15 +3938,63 @@ impl HostPresent for MetalHost {
     }
 }
 
+/// Dedicated opt-in env switch for the [`MetalHost`] trait-backend scaffold.
+///
+/// Kept separate from `VICTORY_HOST=metal` (which loads `victory-d3d12`'s
+/// D3D12-on-Metal DLL via `tools/macos/victory.sh`) until `MetalHost`
+/// executes command lists end-to-end.
+pub(crate) const GPU_BACKEND_ENV: &str = "VICTORY_GPU_BACKEND";
+
+/// Parses a [`GPU_BACKEND_ENV`] value (`"metal"` or `"mtl"`, case-insensitive).
+pub(crate) fn metal_requested_from(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim),
+        Some(v) if v.eq_ignore_ascii_case("metal") || v.eq_ignore_ascii_case("mtl")
+    )
+}
+
+/// Returns `true` when `VICTORY_GPU_BACKEND=metal` (or `mtl`) is set.
+pub(crate) fn requested() -> bool {
+    let value = std::env::var_os(GPU_BACKEND_ENV);
+    metal_requested_from(value.as_deref().and_then(|v| v.to_str()))
+}
+
 /// The global Metal host instance, if available under Wine.
 pub(crate) fn metal_host() -> Option<&'static MetalHost> {
     static METAL: OnceLock<Option<MetalHost>> = OnceLock::new();
     METAL.get_or_init(MetalHost::new).as_ref()
 }
 
+/// Returns the global Metal host scaffold only when `VICTORY_GPU_BACKEND=metal`
+/// is set and `winemetal` initializes under Wine.
+pub(crate) fn selected_host() -> Option<&'static MetalHost> {
+    requested().then(metal_host).flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_backend_switch_parses_metal_only() {
+        assert!(!metal_requested_from(None));
+        assert!(!metal_requested_from(Some("")));
+        assert!(!metal_requested_from(Some("d3d12")));
+        assert!(!metal_requested_from(Some("vulkan")));
+        assert!(metal_requested_from(Some("metal")));
+        assert!(metal_requested_from(Some(" Metal ")));
+        assert!(metal_requested_from(Some("mtl")));
+        assert!(metal_requested_from(Some("MTL")));
+    }
+
+    #[test]
+    fn selected_host_matches_gpu_backend_env() {
+        if requested() {
+            assert_eq!(selected_host().is_some(), metal_host().is_some());
+        } else {
+            assert!(selected_host().is_none());
+        }
+    }
 
     #[test]
     fn metal_host_initializes_under_wine_or_skips_gracefully() {

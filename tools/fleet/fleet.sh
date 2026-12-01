@@ -252,8 +252,9 @@ cmd_claim() {
     [ "$T_STATE" = OPEN ] && [[ " $T_LABELS " == *" $(label open) "* ]] || die "#$1 is not open"
     local who next_step="tools/fleet/fleet.sh run $1"
     [ "$T_KIND" = finding ] && next_step="tools/fleet/fleet.sh repro $1"
-    who=$(me)
-    gh issue comment "$1" -R "$REPO" --body "/claim" > /dev/null
+    who=$(me) && [ -n "$who" ] || die "could not identify the GitHub account for task #$1"
+    gh issue comment "$1" -R "$REPO" --body "/claim" > /dev/null ||
+        die "could not post claim for task #$1"
     say "claim posted; waiting for the queue to answer"
     for _ in $(seq 1 36); do
         sleep 5
@@ -343,17 +344,20 @@ cmd_run() {
 
 cmd_submit() {
     need_number "${1:-}"
-    local n=$1 file="$CACHE/logs/$1/result.json" result
+    local n=$1 file="$CACHE/logs/$1/result.json" result done_label issue
     load_task "$n"
     require_lease "$n"
     [ -f "$file" ] || die "no result for task #$n yet; run tools/fleet/fleet.sh run $n"
-    result=$(jq -c . "$file")
+    result=$(jq -c . "$file") || die "could not read result for task #$n"
     validate_result "$result" "$T_COMMIT" "$T_CHIP" "$T_MACOS" > /dev/null || die "$file does not pass the schema"
-    gh issue comment "$n" -R "$REPO" --body "$(printf '/result\n```json\n%s\n```\n' "$result")" > /dev/null
+    done_label=$(label "done") || die "could not read the fleet done label"
+    gh issue comment "$n" -R "$REPO" --body "$(printf '/result\n```json\n%s\n```\n' "$result")" > /dev/null ||
+        die "could not post result for task #$n"
     say "result posted; waiting for the queue to check it"
     for _ in $(seq 1 24); do
         sleep 5
-        if [ "$(gh issue view "$n" -R "$REPO" --json state --jq .state)" = CLOSED ]; then
+        if issue=$(gh issue view "$n" -R "$REPO" --json state,labels) &&
+            jq -e --arg want "$done_label" '.state == "CLOSED" and any(.labels[]; .name == $want)' <<< "$issue" > /dev/null; then
             say "accepted: https://github.com/$REPO/issues/$n"
             return
         fi
@@ -393,7 +397,7 @@ nap() {
 # look before it uses the Mac any further.
 cmd_work() {
     accepted || die "the fleet terms are not accepted yet; run tools/fleet/fleet.sh doctor"
-    local chip n held tasks fails=0 done_count=0 last=""
+    local chip n leases held tasks fails=0 done_count=0 last=""
     chip=$(my_chip)
     is_chip "$chip" || die "unknown chip: $(brand)"
     mkdir -p "$CACHE"
@@ -401,10 +405,15 @@ cmd_work() {
     say "working until stopped. To stop after the current task: tools/fleet/fleet.sh stop"
     while [ ! -f "$STOP_FILE" ]; do
         accepted || die "the fleet rules changed; the person must accept them again (fleet.sh rules, then accept)"
-        # The list can still show, for a few seconds, the task whose result
-        # the queue just accepted and closed: skip the one done last.
-        held=$(gh issue list -R "$REPO" --state open --assignee @me --label "$(label task)" --label "$(label leased)" \
-            --json number --jq '.[].number' 2> /dev/null | grep -vx "${last:-0}" | head -n 1 || true)
+        # Do not look for a new task until we know whether we already hold one.
+        if ! leases=$(gh issue list -R "$REPO" --state open --assignee @me --label "$(label task)" --label "$(label leased)" \
+            --json number --jq '.[].number' 2> /dev/null); then
+            say "could not read current leases from GitHub; trying again in 5 minutes"
+            nap 300
+            continue
+        fi
+        # GitHub can briefly still list the task the queue just closed.
+        held=$(awk -v last="$last" 'NF && $0 != last { print; exit }' <<< "$leases")
         if [ -n "$held" ]; then
             n=$held
             say "resuming task #$n"

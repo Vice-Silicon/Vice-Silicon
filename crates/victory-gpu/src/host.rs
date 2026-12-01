@@ -776,18 +776,13 @@ fn create() -> windows::core::Result<Host> {
     let backend = match requested {
         BackendKind::D3D12 => BackendKind::D3D12,
         BackendKind::Metal => {
-            if crate::metal::metal_host().is_some() {
-                tracing::info!(env = BackendKind::ENV, "Metal host backend initialized via winemetal");
-                BackendKind::Metal
-            } else {
-                tracing::warn!(
-                    env = BackendKind::ENV,
-                    requested = requested.as_str(),
-                    active = BackendKind::D3D12.as_str(),
-                    "winemetal is unavailable; falling back to D3D12"
-                );
-                BackendKind::D3D12
-            }
+            tracing::warn!(
+                env = BackendKind::ENV,
+                requested = requested.as_str(),
+                active = BackendKind::D3D12.as_str(),
+                "Metal backend is not wired yet; falling back to D3D12"
+            );
+            BackendKind::D3D12
         }
     };
     tracing::info!(backend = backend.as_str(), "selected host GPU backend");
@@ -5023,7 +5018,7 @@ impl HostList {
                 // SAFETY: open command list and valid resource transition.
                 unsafe { self.list.ResourceBarrier(&[barrier]) };
             }
-            if let Some(back) = crate::texback::record(&self.list, target) {
+            if let Some(back) = crate::texback::record(self, target) {
                 self.deferred().texture_backs.push(back);
             }
         }
@@ -5243,7 +5238,7 @@ impl HostList {
         // The copies start from the real states, then the list's moves from
         // them; only after both do they become the states the list leaves.
         let mut uav_to_srv = false;
-        let mut moves = || -> Vec<D3D12_RESOURCE_BARRIER> {
+        let mut moves = || -> Vec<(&ID3D12Resource, TextureState, TextureState)> {
             states
                 .values()
                 .filter_map(|(first, _, copy)| {
@@ -5252,7 +5247,7 @@ impl HostList {
                         uav_to_srv |= detect_uav_to_srv
                             && real == D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32
                             && *first & D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE.0 as u32 != 0;
-                        transition(&copy.texture, D3D12_RESOURCE_STATES(real as i32), D3D12_RESOURCE_STATES(*first as i32))
+                        (&copy.texture, TextureState(real), TextureState(*first))
                     })
                 })
                 .collect()
@@ -5278,6 +5273,7 @@ impl HostList {
             return None;
         }
         let (allocator, list) = &self.prelude;
+        let raw = RawList(list);
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
         let recorded = unsafe {
@@ -5286,27 +5282,23 @@ impl HostList {
                 for (depth, to_depth) in &copies {
                     let Some(Some(twin)) = depth.twin.get() else { continue };
                     // From each texture's real state to the copy's and back.
-                    let mut back = Vec::new();
-                    twin.copy(list, depth, *to_depth, &mut |t, wanted| {
+                    let mut back: Vec<(ID3D12Resource, TextureState, TextureState)> = Vec::new();
+                    twin.copy(&raw, depth, *to_depth, &mut |t, wanted| {
                         let real = t.state.load(Ordering::Relaxed);
-                        let wanted = t.legal_state(wanted);
+                        let wanted = t.legal_state(wanted.0);
                         (real != wanted).then(|| {
-                            let there = transition(&t.texture, D3D12_RESOURCE_STATES(real as i32), D3D12_RESOURCE_STATES(wanted as i32));
-                            back.push(transition(
-                                &t.texture,
-                                D3D12_RESOURCE_STATES(wanted as i32),
-                                D3D12_RESOURCE_STATES(real as i32),
-                            ));
-                            there
+                            back.push((t.texture.clone(), TextureState(wanted), TextureState(real)));
+                            (TextureState(real), TextureState(wanted))
                         })
                     });
                     if !back.is_empty() {
-                        list.ResourceBarrier(&back);
+                        let barriers: Vec<_> = back.iter().map(|(r, b, a)| (r, *b, *a)).collect();
+                        raw.texture_barriers(&barriers);
                     }
                 }
                 let barriers = moves();
                 if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
+                    raw.texture_barriers(&barriers);
                 }
                 if !pending_clamps.is_empty() {
                     crate::indirect::record_batch(
@@ -7379,6 +7371,9 @@ impl Batch {
         if work.is_empty() {
             return 0;
         }
+        if !flight::has_ahead_footprint() {
+            return self.flush_work_now(work);
+        }
         let (mut safe, mut conflicting) = (Vec::new(), Vec::new());
         for item in work {
             let key = std::sync::Arc::as_ptr(&item.0) as usize;
@@ -7407,17 +7402,19 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::FlushUs);
-        let total_requested: usize = work
-            .iter()
-            .flat_map(|(_, ranges)| ranges.iter())
-            .map(|(from, to)| to - from)
-            .sum();
+        let report_refreshes = crate::shadow::refresh_report_enabled();
         let mut total = 0;
+        // Charge the frame counters when the batch finishes, not per range.
+        let mut total_us: u64 = 0;
         #[cfg(feature = "diagnostics")]
         let mut counted = crate::copystat::hold();
-        if crate::shadow::parallel_copies_enabled()
-            && work.len() >= 2
-            && total_requested >= crate::shadow::PARALLEL_REFRESH_MIN_BYTES
+        let mut remaining = crate::shadow::PARALLEL_REFRESH_MIN_BYTES;
+        if work.len() >= 2
+            && crate::shadow::parallel_copies_enabled()
+            && work.iter().flat_map(|(_, ranges)| ranges.iter()).any(|(from, to)| {
+                remaining = remaining.saturating_sub(to - from);
+                remaining == 0
+            })
         {
             type RefreshOut = Vec<(usize, usize, usize, u64)>;
             let results: Vec<Mutex<RefreshOut>> =
@@ -7436,63 +7433,12 @@ impl Batch {
                 }
                 *results[i].lock().unwrap_or_else(|e| e.into_inner()) = out;
             });
-            for ((shadow, _), done) in work.into_iter().zip(results) {
+            for ((shadow, ranges), done) in work.into_iter().zip(results) {
+                if ranges.as_slice().is_empty() {
+                    continue;
+                }
                 let key = std::sync::Arc::as_ptr(&shadow) as usize;
                 let (start, len) = shadow.range();
-                let done = done.into_inner().unwrap_or_else(|e| e.into_inner());
-                crate::shadow::note_refreshed(
-                    &shadow,
-                    done.iter().map(|d| d.2).sum(),
-                    done.iter().map(|d| d.3).sum(),
-                );
-                for (from, to, copied, us) in done {
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        counted.range(from, to - from, us, 0);
-                        self.summary
-                            .record(from as u64, (to - from) as u64, shadow.gpu(from as u64));
-                    }
-                    PREPARING[0].fetch_add(us, Ordering::Relaxed);
-                    PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
-                    total += copied;
-                    let (from, to) = taken(from, to, (start as usize, (start + len) as usize));
-                    let (_, have) = match self.current.entry(key) {
-                        std::collections::hash_map::Entry::Vacant(vacant) => {
-                            self.extents
-                                .flushed(key, start as usize, (start + len) as usize);
-                            vacant.insert((shadow.clone(), Default::default()))
-                        }
-                        std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
-                    };
-                    have.insert(from, to, 0);
-                }
-            }
-            return total;
-        }
-        for (shadow, ranges) in work {
-            let key = std::sync::Arc::as_ptr(&shadow) as usize;
-            let (start, len) = shadow.range();
-            let collected = ranges.as_slice();
-            let started = std::time::Instant::now();
-            let copied = shadow.update_ranges(collected);
-            // As above: the batch is timed as one, on its first range.
-            let us = started.elapsed().as_micros() as u64;
-            crate::shadow::note_refreshed(&shadow, copied.iter().sum(), us);
-            for (n, (&(from, to), copied)) in collected.iter().zip(copied).enumerate() {
-                let us = if n == 0 { us } else { 0 };
-                #[cfg(feature = "diagnostics")]
-                {
-                    counted.range(from, to - from, us, 0);
-                    self.summary
-                        .record(from as u64, (to - from) as u64, shadow.gpu(from as u64));
-                }
-                PREPARING[0].fetch_add(us, Ordering::Relaxed);
-                PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
-                total += copied;
-                let (from, to) = taken(from, to, (start as usize, (start + len) as usize));
-                // The copy's memory joins the index as its first range
-                // joins `current`: a later title copy reaches it by its
-                // bytes.
                 let (_, have) = match self.current.entry(key) {
                     std::collections::hash_map::Entry::Vacant(vacant) => {
                         self.extents
@@ -7501,9 +7447,69 @@ impl Batch {
                     }
                     std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
                 };
+                let done = done.into_inner().unwrap_or_else(|e| e.into_inner());
+                if report_refreshes {
+                    crate::shadow::note_refreshed(
+                        &shadow,
+                        done.iter().map(|d| d.2).sum(),
+                        done.iter().map(|d| d.3).sum(),
+                    );
+                }
+                for (from, to, copied, us) in done {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        counted.range(from, to - from, us, 0);
+                        self.summary
+                            .record(from as u64, (to - from) as u64, shadow.gpu(from as u64));
+                    }
+                    total_us = total_us.wrapping_add(us);
+                    total += copied;
+                    let (from, to) = taken(from, to, (start as usize, (start + len) as usize));
+                    have.insert(from, to, 0);
+                }
+            }
+            PREPARING[0].fetch_add(total_us, Ordering::Relaxed);
+            PREPARING[1].fetch_add(total as u64, Ordering::Relaxed);
+            return total;
+        }
+        for (shadow, ranges) in work {
+            if ranges.as_slice().is_empty() {
+                continue;
+            }
+            let key = std::sync::Arc::as_ptr(&shadow) as usize;
+            let (start, len) = shadow.range();
+            let (_, have) = match self.current.entry(key) {
+                std::collections::hash_map::Entry::Vacant(vacant) => {
+                    self.extents
+                        .flushed(key, start as usize, (start + len) as usize);
+                    vacant.insert((shadow.clone(), Default::default()))
+                }
+                std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
+            };
+            let collected = ranges.as_slice();
+            let started = std::time::Instant::now();
+            let copied = shadow.update_ranges(collected);
+            // As above: the batch is timed as one, on its first range.
+            let us = started.elapsed().as_micros() as u64;
+            if report_refreshes {
+                crate::shadow::note_refreshed(&shadow, copied.iter().sum(), us);
+            }
+            for (n, (&(from, to), copied)) in collected.iter().zip(copied).enumerate() {
+                let us = if n == 0 { us } else { 0 };
+                #[cfg(feature = "diagnostics")]
+                {
+                    counted.range(from, to - from, us, 0);
+                    self.summary
+                        .record(from as u64, (to - from) as u64, shadow.gpu(from as u64));
+                }
+                total_us = total_us.wrapping_add(us);
+                total += copied;
+                let (from, to) = taken(from, to, (start as usize, (start + len) as usize));
                 have.insert(from, to, 0);
             }
         }
+        PREPARING[0].fetch_add(total_us, Ordering::Relaxed);
+        PREPARING[1].fetch_add(total as u64, Ordering::Relaxed);
         total
     }
 
@@ -8233,7 +8239,12 @@ fn d3d_buffer_state(state: BufferState) -> D3D12_RESOURCE_STATES {
     }
 }
 
-impl HostCommands for HostList {
+/// Thin adapter borrowing a raw `ID3D12GraphicsCommandList` (such as
+/// `Host::prelude`) so callers like `twin::copy` can record through the host
+/// command traits without duplicating the D3D12 list implementations.
+struct RawList<'a>(&'a ID3D12GraphicsCommandList);
+
+impl HostCommands for RawList<'_> {
     type Buffer = ID3D12Resource;
 
     fn copy_buffer(
@@ -8246,7 +8257,7 @@ impl HostCommands for HostList {
     ) {
         // SAFETY: an open command list with live buffers and caller-checked ranges.
         unsafe {
-            self.list
+            self.0
                 .CopyBufferRegion(dst, dst_offset, src, src_offset, bytes);
         }
     }
@@ -8254,14 +8265,14 @@ impl HostCommands for HostList {
     fn copy_whole_buffer(&self, dst: &ID3D12Resource, src: &ID3D12Resource) {
         // SAFETY: an open command list with live buffers.
         unsafe {
-            self.list.CopyResource(dst, src);
+            self.0.CopyResource(dst, src);
         }
     }
 
     fn uav_barrier(&self) {
         // SAFETY: an open command list; global UAV barrier names no resource.
         unsafe {
-            self.list.ResourceBarrier(&[uav_barrier()]);
+            self.0.ResourceBarrier(&[uav_barrier()]);
         }
     }
 
@@ -8278,7 +8289,7 @@ impl HostCommands for HostList {
                 let b = transition(buffer, d3d_buffer_state(before), d3d_buffer_state(after));
                 // SAFETY: an open command list and a live buffer.
                 unsafe {
-                    self.list.ResourceBarrier(&[b]);
+                    self.0.ResourceBarrier(&[b]);
                 }
             }
             return;
@@ -8300,9 +8311,47 @@ impl HostCommands for HostList {
         if !barriers.is_empty() {
             // SAFETY: an open command list and live buffers.
             unsafe {
-                self.list.ResourceBarrier(&barriers);
+                self.0.ResourceBarrier(&barriers);
             }
         }
+    }
+
+    fn close(&self) {
+        // SAFETY: an open command list.
+        if let Err(e) = unsafe { self.0.Close() } {
+            fail(format_args!("a host command list did not close ({e})"));
+        }
+    }
+}
+
+impl HostCommands for HostList {
+    type Buffer = ID3D12Resource;
+
+    fn copy_buffer(
+        &self,
+        dst: &ID3D12Resource,
+        dst_offset: u64,
+        src: &ID3D12Resource,
+        src_offset: u64,
+        bytes: u64,
+    ) {
+        RawList(&self.list).copy_buffer(dst, dst_offset, src, src_offset, bytes);
+    }
+
+    fn copy_whole_buffer(&self, dst: &ID3D12Resource, src: &ID3D12Resource) {
+        RawList(&self.list).copy_whole_buffer(dst, src);
+    }
+
+    fn uav_barrier(&self) {
+        RawList(&self.list).uav_barrier();
+    }
+
+    fn buffer_barriers(
+        &self,
+        transitions: &[(&ID3D12Resource, BufferState, BufferState)],
+        with_uav: bool,
+    ) {
+        RawList(&self.list).buffer_barriers(transitions, with_uav);
     }
 
     fn close(&self) {
@@ -8310,18 +8359,18 @@ impl HostCommands for HostList {
     }
 }
 
-impl HostCompute for HostList {
+impl HostCompute for RawList<'_> {
     type RootSignature = ID3D12RootSignature;
     type PipelineState = ID3D12PipelineState;
 
     fn set_compute_root_signature(&self, root: &ID3D12RootSignature) {
         // SAFETY: an open command list and a live root signature.
-        unsafe { self.list.SetComputeRootSignature(root) };
+        unsafe { self.0.SetComputeRootSignature(root) };
     }
 
     fn set_pipeline_state(&self, pipeline: &ID3D12PipelineState) {
         // SAFETY: an open command list and a live pipeline state.
-        unsafe { self.list.SetPipelineState(pipeline) };
+        unsafe { self.0.SetPipelineState(pipeline) };
     }
 
     fn set_compute_constants(&self, slot: u32, words: &[u32], offset: u32) {
@@ -8330,29 +8379,62 @@ impl HostCompute for HostList {
         }
         // SAFETY: an open command list and `words` covers `words.len()` dwords.
         unsafe {
-            self.list
+            self.0
                 .SetComputeRoot32BitConstants(slot, words.len() as u32, words.as_ptr().cast(), offset);
         }
     }
 
     fn set_compute_cbv(&self, slot: u32, gpu_address: u64) {
         // SAFETY: an open command list and a live host GPU buffer address.
-        unsafe { self.list.SetComputeRootConstantBufferView(slot, gpu_address) };
+        unsafe { self.0.SetComputeRootConstantBufferView(slot, gpu_address) };
     }
 
     fn set_compute_srv(&self, slot: u32, gpu_address: u64) {
         // SAFETY: an open command list and a live host GPU buffer address.
-        unsafe { self.list.SetComputeRootShaderResourceView(slot, gpu_address) };
+        unsafe { self.0.SetComputeRootShaderResourceView(slot, gpu_address) };
     }
 
     fn set_compute_uav(&self, slot: u32, gpu_address: u64) {
         // SAFETY: an open command list and a live host GPU buffer address.
-        unsafe { self.list.SetComputeRootUnorderedAccessView(slot, gpu_address) };
+        unsafe { self.0.SetComputeRootUnorderedAccessView(slot, gpu_address) };
     }
 
     fn dispatch(&self, x: u32, y: u32, z: u32) {
         // SAFETY: an open command list with bound pipeline and root arguments.
-        unsafe { self.list.Dispatch(x, y, z) };
+        unsafe { self.0.Dispatch(x, y, z) };
+    }
+}
+
+impl HostCompute for HostList {
+    type RootSignature = ID3D12RootSignature;
+    type PipelineState = ID3D12PipelineState;
+
+    fn set_compute_root_signature(&self, root: &ID3D12RootSignature) {
+        RawList(&self.list).set_compute_root_signature(root);
+    }
+
+    fn set_pipeline_state(&self, pipeline: &ID3D12PipelineState) {
+        RawList(&self.list).set_pipeline_state(pipeline);
+    }
+
+    fn set_compute_constants(&self, slot: u32, words: &[u32], offset: u32) {
+        RawList(&self.list).set_compute_constants(slot, words, offset);
+    }
+
+    fn set_compute_cbv(&self, slot: u32, gpu_address: u64) {
+        RawList(&self.list).set_compute_cbv(slot, gpu_address);
+    }
+
+    fn set_compute_srv(&self, slot: u32, gpu_address: u64) {
+        RawList(&self.list).set_compute_srv(slot, gpu_address);
+    }
+
+    fn set_compute_uav(&self, slot: u32, gpu_address: u64) {
+        RawList(&self.list).set_compute_uav(slot, gpu_address);
+    }
+
+    fn dispatch(&self, x: u32, y: u32, z: u32) {
+        RawList(&self.list).dispatch(x, y, z);
     }
 }
 
@@ -8384,7 +8466,7 @@ fn d3d_copy_location(location: &TextureCopyLocation<'_, ID3D12Resource>) -> D3D1
     }
 }
 
-impl HostTextures for HostList {
+impl HostTextures for RawList<'_> {
     type Resource = ID3D12Resource;
 
     fn texture_barriers(&self, transitions: &[(&ID3D12Resource, TextureState, TextureState)]) {
@@ -8403,7 +8485,7 @@ impl HostTextures for HostList {
             .collect();
         // SAFETY: an open command list and live textures.
         unsafe {
-            self.list.ResourceBarrier(&barriers);
+            self.0.ResourceBarrier(&barriers);
         }
     }
 
@@ -8428,7 +8510,7 @@ impl HostTextures for HostList {
         });
         // SAFETY: an open command list and live resources described by `dst` and `src`.
         unsafe {
-            self.list
+            self.0
                 .CopyTextureRegion(&dst, x, y, z, &src, host_box.as_ref().map(std::ptr::from_ref));
         }
     }
@@ -8436,8 +8518,32 @@ impl HostTextures for HostList {
     fn copy_texture_resource(&self, dst: &ID3D12Resource, src: &ID3D12Resource) {
         // SAFETY: an open command list and live textures.
         unsafe {
-            self.list.CopyResource(dst, src);
+            self.0.CopyResource(dst, src);
         }
+    }
+}
+
+impl HostTextures for HostList {
+    type Resource = ID3D12Resource;
+
+    fn texture_barriers(&self, transitions: &[(&ID3D12Resource, TextureState, TextureState)]) {
+        RawList(&self.list).texture_barriers(transitions);
+    }
+
+    fn copy_texture_region(
+        &self,
+        dst: &TextureCopyLocation<'_, ID3D12Resource>,
+        x: u32,
+        y: u32,
+        z: u32,
+        src: &TextureCopyLocation<'_, ID3D12Resource>,
+        src_box: Option<&TextureBox>,
+    ) {
+        RawList(&self.list).copy_texture_region(dst, x, y, z, src, src_box);
+    }
+
+    fn copy_texture_resource(&self, dst: &ID3D12Resource, src: &ID3D12Resource) {
+        RawList(&self.list).copy_texture_resource(dst, src);
     }
 }
 
@@ -9565,7 +9671,7 @@ impl Host {
                     if let Some((o, ostate, _)) = overlay {
                         list.ResourceBarrier(&[transition(o, D3D12_RESOURCE_STATES(ostate as i32), READ)]);
                     }
-                    compositor.record(&self.device, list, (texture, picture_format),
+                    compositor.record(&self.device, &p.copy, (texture, picture_format),
                         overlay.map(|(o, _, f)| (o, f)), result, format);
                     if let Some((o, ostate, _)) = overlay {
                         list.ResourceBarrier(&[transition(o, READ, D3D12_RESOURCE_STATES(ostate as i32))]);
@@ -9592,10 +9698,10 @@ impl Host {
             let present_probe = present_probe::record(self, &p.copy, &back);
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
-                .then(|| crate::capture::read_back(&self.device, list, texture))
+                .then(|| crate::capture::read_back(&self.device, &p.copy, texture))
                 .flatten();
             #[cfg(feature = "diagnostics")]
-            let probe = crate::capture::probe(&self.device, list, texture);
+            let probe = crate::capture::probe(&self.device, &p.copy, texture);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             list.ResourceBarrier(&[

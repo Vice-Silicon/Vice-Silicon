@@ -80,6 +80,7 @@ mod hold;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) mod metal;
 #[cfg(windows)]
 mod indirect;

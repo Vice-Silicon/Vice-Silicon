@@ -24,10 +24,29 @@ shift
 export PATH="$(brew --prefix)/opt/rustup/bin:$PATH"
 target=x86_64-pc-windows-gnullvm
 cargo build --quiet -p victory-d3d12 -p victory-dxgi --target $target || exit 1
-# The test executables first, so the DLLs can sit by them.
-tools/macos/test-wine.sh -p "$pkg" "$@" --no-run > /dev/null 2>&1
-dir="$(cargo metadata --format-version 1 --no-deps | /usr/bin/plutil -extract target_directory raw -o - -)/$target/debug"
-cp "$dir/victory_d3d12.dll" "$dir/deps/d3d12.dll"
-cp "$dir/victory_dxgi.dll" "$dir/deps/dxgi.dll"
-trap 'rm -f "$dir/deps/d3d12.dll" "$dir/deps/dxgi.dll"' EXIT INT TERM
+# Build the test executables before putting the DLLs beside them. Keep this
+# Cargo flag ahead of any `--` in the forwarded test arguments.
+tools/macos/test-wine.sh -p "$pkg" --no-run "$@" || exit $?
+metadata=$(cargo metadata --format-version 1 --no-deps) || exit $?
+target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directory raw -o - -) || exit $?
+dir="$target_dir/$target/debug"
+deps="$dir/deps"
+lock="$deps/.victory-metal-test"
+if ! mkdir "$lock"; then
+    echo "cannot reserve $deps for Metal tests" >&2
+    exit 1
+fi
+trap 'rmdir "$lock"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+for dll in d3d12.dll dxgi.dll; do
+    if [[ -e "$deps/$dll" || -L "$deps/$dll" ]]; then
+        echo "refusing to replace existing $deps/$dll" >&2
+        exit 1
+    fi
+done
+# Clean up even if only one copy succeeds.
+trap 'rm -f "$deps/d3d12.dll" "$deps/dxgi.dll"; rmdir "$lock"' EXIT
+cp "$dir/victory_d3d12.dll" "$deps/d3d12.dll" || exit $?
+cp "$dir/victory_dxgi.dll" "$deps/dxgi.dll" || exit $?
 WINEDLLOVERRIDES="d3d12,dxgi=n;d3d12core=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}" tools/macos/test-wine.sh -p "$pkg" "$@"

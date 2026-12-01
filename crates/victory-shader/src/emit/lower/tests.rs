@@ -69,6 +69,8 @@ fn lowers(words: &[u32], rsrc2: u32) -> Result<(), crate::ShaderError> {
     lower(&Parts {
         halves_rendezvous: false,
         halves_first_meet: false,
+        halves_reduce_meet: false,
+        halves_wide_meet: false,
         native: &native,
         p: &p,
         st: &st,
@@ -130,6 +132,8 @@ fn lower_wave(
     lower(&Parts {
         halves_rendezvous: false,
         halves_first_meet: false,
+        halves_reduce_meet: false,
+        halves_wide_meet: false,
         native: &native,
         p: &p,
         st: &st,
@@ -442,6 +446,8 @@ fn perm_features(selector: u32) -> u64 {
     let emitted = lower(&Parts {
         halves_rendezvous: false,
         halves_first_meet: false,
+        halves_reduce_meet: false,
+        halves_wide_meet: false,
         native: &native,
         p: &p,
         st: &st,
@@ -1426,6 +1432,8 @@ fn lowered_result(
     lower(&Parts {
         halves_rendezvous: false,
         halves_first_meet: false,
+        halves_reduce_meet: false,
+        halves_wide_meet: false,
         native: &native,
         p: &p,
         st: &st,
@@ -1670,6 +1678,8 @@ fn lowered_halves_lds(
     lower(&Parts {
         halves_rendezvous: false,
         halves_first_meet: false,
+        halves_reduce_meet: false,
+        halves_wide_meet: false,
         native: &native,
         p: &p,
         st: &st,
@@ -1730,6 +1740,8 @@ fn lowered_literal(words: &[u32]) -> Result<Lowered, crate::ShaderError> {
             host_wave32: true,
             halves_rendezvous: false,
             halves_first_meet: false,
+            halves_reduce_meet: false,
+            halves_wide_meet: false,
             narrow_waves: false,
             uav_size_level0: false,
         },
@@ -2483,6 +2495,8 @@ fn ds_bpermute_wave64_preserves_32_lane_half() {
         let mut lowered = lower(&Parts {
             halves_rendezvous: false,
             halves_first_meet: false,
+            halves_reduce_meet: false,
+            halves_wide_meet: false,
             native: &native,
             p: &p,
             st: &st,
@@ -2585,6 +2599,8 @@ fn lower_ps_for_early_z(
     lower(&Parts {
         halves_rendezvous: false,
         halves_first_meet: false,
+        halves_reduce_meet: false,
+        halves_wide_meet: false,
         native: &native,
         p: &p,
         st: &st,
@@ -3392,6 +3408,8 @@ fn lower_halves_io(
         lower(&Parts {
             halves_rendezvous: false,
             halves_first_meet: false,
+            halves_reduce_meet: false,
+            halves_wide_meet: false,
             native: &native,
             p: &p,
             st: &st,
@@ -4815,6 +4833,8 @@ fn mask_meets(words: &[u32], threads: u32, rendezvous: bool) {
     let r = lower(&Parts {
         halves_rendezvous: rendezvous,
         halves_first_meet: false,
+        halves_reduce_meet: false,
+        halves_wide_meet: false,
         native: &native,
         p: &p,
         st: &st,

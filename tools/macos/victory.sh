@@ -118,7 +118,18 @@ case "${VICTORY_HOST:-}" in
         # victory-gpu's `a_frame_of_prelude_clamps_timed`, 1.2 and 0.8 in
         # group passes).
         export VICTORY_CLAMP_GROUPS="${VICTORY_CLAMP_GROUPS:-1}"
-        echo "VICTORY_HOST=metal: D3D12 and DXGI are VIctory's own, on Metal (VICTORY_CLAMP_GROUPS=$VICTORY_CLAMP_GROUPS)" >&2
+        # Dispatches keep D3D12's barriers only, in concurrent encoders (a
+        # barrier after every dispatch, in serial encoders, drained the GPU
+        # between GTA's ~4,300 dispatches a world frame); GPU work is not
+        # labelled (VICTORY_D3D12_GPU_DEBUG=1 labels it again, to name the
+        # work that faults); indirect dispatches share their encoder; draws
+        # and dispatches go to Metal in batches. Measured on an M3 Pro with
+        # 18 GB in GTA's world: about 590 to 300 ms a frame.
+        export VICTORY_D3D12_DISPATCH_BARRIERS="${VICTORY_D3D12_DISPATCH_BARRIERS:-d3d12}"
+        export VICTORY_D3D12_GPU_DEBUG="${VICTORY_D3D12_GPU_DEBUG:-0}"
+        export VICTORY_D3D12_INDIRECT_ENCODERS="${VICTORY_D3D12_INDIRECT_ENCODERS:-0}"
+        export VICTORY_D3D12_LEAN="${VICTORY_D3D12_LEAN:-2}"
+        echo "VICTORY_HOST=metal: D3D12 and DXGI are VIctory's own, on Metal (VICTORY_CLAMP_GROUPS=$VICTORY_CLAMP_GROUPS VICTORY_D3D12_DISPATCH_BARRIERS=$VICTORY_D3D12_DISPATCH_BARRIERS VICTORY_D3D12_GPU_DEBUG=$VICTORY_D3D12_GPU_DEBUG VICTORY_D3D12_INDIRECT_ENCODERS=$VICTORY_D3D12_INDIRECT_ENCODERS VICTORY_D3D12_LEAN=$VICTORY_D3D12_LEAN)" >&2
         ;;
     *) echo "VICTORY_HOST is metal or d3d12 (the default), not $VICTORY_HOST" >&2; exit 1 ;;
 esac
@@ -172,8 +183,16 @@ wide_lists() {
     [ "${VICTORY_FAULT_TRACKING:-}" = 1 ] || return 0
     [ "${VICTORY_WIDE_LISTS:-1}" != 0 ] || return 0
     [ -z "${VICTORY_PATCH_WIDE:-}" ] && [ -z "${VICTORY_PATCH_WIDE_DIR:-}" ] || return 0
-    case " $* " in *" --execute "*) ;; *) return 0 ;; esac
-    config="${VICTORY_CONFIG:-$caller/victory.toml}"
+    execute=
+    for arg do
+        case "$arg" in
+            --) break ;;
+            --execute) execute=1; break ;;
+        esac
+    done
+    [ -n "$execute" ] || return 0
+    # Wine launches from ROOT, so its default config is in this checkout.
+    config="${VICTORY_CONFIG:-$ROOT/victory.toml}"
     if [ -n "${VICTORY_CACHE_DIR:-}" ] || { [ -f "$config" ] && grep -Eq '^[[:space:]]*cache_dir[[:space:]]*=' "$config"; }; then
         echo "wide-store lists: the cache is moved; make them with cargo xtask wide-stores --cache <cache_dir as a Mac path>" >&2
         return 0
@@ -190,12 +209,21 @@ wide_lists() {
     }
     if [ -z "$(caches)" ] || ! ls "$(caches | head -n 1)"/images/victory-image-*.dll > /dev/null 2>&1; then
         echo "wide-store lists: binding the title once so the cache holds its images" >&2
-        # The same arguments without --execute: map and bind, then stop.
-        prime=
-        for arg in "$@"; do
-            [ "$arg" = --execute ] || prime="$prime '$(printf '%s' "$arg" | sed "s/'/'\\\\''/g")'"
+        # Append the bind-only arguments and discard the original list.
+        # The for loop iterates over its initial arguments, preserving each
+        # path exactly, including whitespace and quotes.
+        original_count=$#
+        options=1
+        for arg do
+            if [ -n "$options" ]; then
+                case "$arg" in
+                    --execute) continue ;;
+                    --) options= ;;
+                esac
+            fi
+            set -- "$@" "$arg"
         done
-        eval "set -- $prime"
+        shift "$original_count"
         "$WINE" "$target_dir/$TARGET/release/victory.exe" "$@" > /dev/null 2>&1 || true
         "$(dirname "$WINE")/wineserver" -w 2>/dev/null || true
     fi

@@ -177,13 +177,10 @@ impl Drop for Resource {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&self.gpu);
         }
+        textures::forget_views(self.texture, self.buffer);
         if let Some(g) = gpu() {
             for h in [self.buffer, self.texture] {
-                if h != 0 {
-                    residency::remove(g, h);
-                    // SAFETY: our object, released once, out of the set.
-                    unsafe { (g.wm.NSObject_release)(h) };
-                }
+                residency::release(g, h);
             }
         }
     }

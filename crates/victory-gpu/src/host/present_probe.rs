@@ -1,4 +1,7 @@
 use super::*;
+use crate::backend::{
+    HostRenderTargets, HostTextures, TextureCopyLocation, TextureFootprint, TextureState,
+};
 use crate::object::{S_OK, This};
 use std::sync::atomic::AtomicBool;
 
@@ -9,33 +12,23 @@ const PITCH: u32 = 256;
 static ARMED: AtomicBool = AtomicBool::new(false);
 static PIXELS: Mutex<Vec<[u8; 4]>> = Mutex::new(Vec::new());
 
-fn whole(texture: &ID3D12Resource) -> D3D12_TEXTURE_COPY_LOCATION {
-    D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: borrowed COM reference; the texture lives through recording.
-        pResource: unsafe { std::mem::transmute_copy(texture) },
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            SubresourceIndex: 0,
-        },
-    }
+fn whole(resource: &ID3D12Resource) -> TextureCopyLocation<'_, ID3D12Resource> {
+    TextureCopyLocation::Subresource { resource, index: 0 }
 }
 
-fn footprint(buffer: &ID3D12Resource, format: DXGI_FORMAT) -> D3D12_TEXTURE_COPY_LOCATION {
-    D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: borrowed COM reference; the buffer lives through recording.
-        pResource: unsafe { std::mem::transmute_copy(buffer) },
-        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                Offset: 0,
-                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                    Format: format,
-                    Width: SIZE,
-                    Height: SIZE,
-                    Depth: 1,
-                    RowPitch: PITCH,
-                },
-            },
+fn footprint(
+    resource: &ID3D12Resource,
+    format: DXGI_FORMAT,
+) -> TextureCopyLocation<'_, ID3D12Resource> {
+    TextureCopyLocation::PlacedFootprint {
+        resource,
+        footprint: TextureFootprint {
+            offset: 0,
+            format: format.0 as u32,
+            width: SIZE,
+            height: SIZE,
+            depth: 1,
+            row_pitch: PITCH,
         },
     }
 }
@@ -45,36 +38,25 @@ pub(super) fn record(host: &Host, list: &HostList, back: &ID3D12Resource) -> Opt
         let (readback, data) = list
             .readback(host, u64::from(SIZE * PITCH))
             .expect("mapped readback");
-        // SAFETY: live back buffer and a mapped readback, both in the
-        // expected states. Restore the state used by the presentation code.
-        unsafe {
-            let d = back.GetDesc();
-            assert_eq!((d.Width, d.Height), (u64::from(SIZE), SIZE));
-            assert!(matches!(
-                d.Format,
-                DXGI_FORMAT_R8G8B8A8_UNORM
-                    | DXGI_FORMAT_R10G10B10A2_UNORM
-                    | DXGI_FORMAT_B8G8R8A8_UNORM
-            ));
-            list.list.ResourceBarrier(&[transition(
-                back,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            list.list.CopyTextureRegion(
-                &footprint(&readback, d.Format),
-                0,
-                0,
-                0,
-                &whole(back),
-                None,
-            );
-            list.list.ResourceBarrier(&[transition(
-                back,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )]);
-        }
+        // SAFETY: live back buffer description query.
+        let d = unsafe { back.GetDesc() };
+        assert_eq!((d.Width, d.Height), (u64::from(SIZE), SIZE));
+        assert!(matches!(
+            d.Format,
+            DXGI_FORMAT_R8G8B8A8_UNORM
+                | DXGI_FORMAT_R10G10B10A2_UNORM
+                | DXGI_FORMAT_B8G8R8A8_UNORM
+        ));
+        list.texture_barrier(back, TextureState::COPY_DEST, TextureState::COPY_SOURCE);
+        list.copy_texture_region(
+            &footprint(&readback, d.Format),
+            0,
+            0,
+            0,
+            &whole(back),
+            None,
+        );
+        list.texture_barrier(back, TextureState::COPY_SOURCE, TextureState::COPY_DEST);
         data as usize
     })
 }
@@ -149,17 +131,11 @@ impl Texture {
         // SAFETY: plain live resource description.
         assert_eq!(unsafe { resource.GetDesc().Format }, format);
         let list = host.new_list().expect("actual D3D12 clear list");
-        const COMMON: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COMMON;
-        const RENDER: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        const RENDER: TextureState = TextureState(D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32);
         let rtv = host.rtv(&resource, None);
-        // SAFETY: this list and RTV own a valid texture still in its initial state.
-        unsafe {
-            list.list
-                .ResourceBarrier(&[transition(&resource, COMMON, RENDER)]);
-            list.list.ClearRenderTargetView(rtv, &color, None);
-            list.list
-                .ResourceBarrier(&[transition(&resource, RENDER, COMMON)]);
-        }
+        list.texture_barrier(&resource, TextureState::COMMON, RENDER);
+        list.clear_render_target_view(&rtv, color, &[]);
+        list.texture_barrier(&resource, RENDER, TextureState::COMMON);
         list.close();
         host.execute(&[&list]);
         Self { title }

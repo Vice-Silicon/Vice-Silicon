@@ -13,12 +13,16 @@ struct State {
     set: Handle,
     pending: Vec<Handle>,
     failed: bool,
+    /// Objects let go while work sent before may still use them: whether
+    /// each is in the set, and the work it waits for (`submit::ticket`).
+    retired: Vec<(Handle, bool, u64)>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     set: 0,
     pending: Vec::new(),
     failed: false,
+    retired: Vec::new(),
 });
 
 fn state() -> std::sync::MutexGuard<'static, State> {
@@ -43,26 +47,57 @@ pub(crate) fn add(h: Handle) {
     }
 }
 
-/// `h` leaves the set now (call before releasing it).
-pub(crate) fn remove(gpu: &Gpu, h: Handle) {
+/// `h` is let go: it leaves the set and is released, once the work sent
+/// before is done (submissions are not waited for, and Metal keeps no
+/// object alive that work reaches through argument buffers and the set).
+/// An object that never joined the set, with the set in use, no work used:
+/// it goes now.
+pub(crate) fn release(gpu: &Gpu, h: Handle) {
+    if h == 0 {
+        return;
+    }
+    let ticket = submit::ticket();
     let mut s = state();
-    if let Some(i) = s.pending.iter().position(|&p| p == h) {
-        s.pending.swap_remove(i);
-        return;
+    let active = s.set != 0 && !s.failed;
+    let was_pending = match s.pending.iter().position(|&p| p == h) {
+        Some(i) => {
+            s.pending.swap_remove(i);
+            true
+        }
+        None => false,
+    };
+    let in_set = active && !was_pending;
+    match ticket {
+        Some(t) if !(was_pending && active) => s.retired.push((h, in_set, t)),
+        _ => {
+            if in_set {
+                apply(gpu, &mut s, &[h]);
+            }
+            drop(s);
+            // SAFETY: our object, released once, out of the set and of any
+            // work.
+            unsafe { (gpu.wm.NSObject_release)(h) };
+        }
     }
-    if s.set == 0 || s.failed {
-        return;
-    }
-    apply(gpu, &mut s, &[h]);
 }
 
-/// Adds what is pending, before a submission.
+/// Adds what is pending, and lets go of what no work still uses, before
+/// a submission.
 pub(crate) fn flush(gpu: &Gpu) {
     let mut s = state();
-    if s.failed || (s.pending.is_empty() && s.set != 0) {
-        return;
+    let (ready, later): (Vec<_>, Vec<_>) = std::mem::take(&mut s.retired)
+        .into_iter()
+        .partition(|&(_, _, t)| submit::reached(t));
+    s.retired = later;
+    let remove: Vec<Handle> = ready.iter().filter(|r| r.1).map(|r| r.0).collect();
+    if !s.failed && (s.set == 0 || !s.pending.is_empty() || !remove.is_empty()) {
+        apply(gpu, &mut s, &remove);
     }
-    apply(gpu, &mut s, &[]);
+    drop(s);
+    for (h, _, _) in ready {
+        // SAFETY: our object, released once, out of the set and of any work.
+        unsafe { (gpu.wm.NSObject_release)(h) };
+    }
 }
 
 fn apply(gpu: &Gpu, s: &mut State, remove: &[Handle]) {

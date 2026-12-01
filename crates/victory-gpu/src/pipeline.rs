@@ -371,10 +371,11 @@ fn thread_cpu_since(then: (u64, u64)) -> (u64, u64) {
 }
 
 /// The translation, and whether it came from the cache. A program refused
-/// for a first-lane read in divergent code is translated again with the
-/// halves meeting ([`crate::shader_cache::host_shader_meeting_first_lanes`]):
-/// a refusal there is no host pipeline, and its draws and indirect
-/// executions are dropped whole.
+/// for a first-lane read, a whole-wave reduction or a lane mask in divergent
+/// code is translated again with the halves meeting
+/// ([`crate::shader_cache::host_shader_meeting_first_lanes`]): a refusal
+/// there is no host pipeline, and its draws and indirect executions are
+/// dropped whole.
 #[cfg(windows)]
 fn translate(container: &[u8]) -> (Result<Translated, String>, bool) {
     let (host, cached) = crate::shader_cache::host_shader_meeting_first_lanes(container);

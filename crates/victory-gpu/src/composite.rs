@@ -9,6 +9,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Result, s};
 
+use crate::backend::{HostCompute, HostExecution, HostGraphicsBindings};
+
 /// Whether to blend the overlay: on unless `VICTORY_PRESENT_COMPOSITE=0`.
 pub(crate) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -161,20 +163,25 @@ impl Compositor {
         }
     }
 
-    /// Records the pass. The picture and optional overlay must be in a non-pixel
-    /// shader resource state and the output-sized `result` (in `format`) in
-    /// the unordered access state; they stay so.
-    pub(crate) fn record(
+    /// Records the pass through host execution/compute/binding traits. The
+    /// picture and optional overlay must be in a non-pixel shader resource
+    /// state and the output-sized `result` (in `format`) in the unordered
+    /// access state; they stay so.
+    pub(crate) fn record<L>(
         &self,
         device: &ID3D12Device,
-        list: &ID3D12GraphicsCommandList,
+        list: &L,
         picture: (&ID3D12Resource, DXGI_FORMAT),
         overlay: Option<(&ID3D12Resource, DXGI_FORMAT)>,
         result: &ID3D12Resource,
         format: DXGI_FORMAT,
-    ) {
+    ) where
+        L: HostExecution<DescriptorHeap = ID3D12DescriptorHeap>
+            + HostCompute<RootSignature = ID3D12RootSignature, PipelineState = ID3D12PipelineState>
+            + HostGraphicsBindings<GpuView = D3D12_GPU_DESCRIPTOR_HANDLE>,
+    {
         // SAFETY: live resources and our heap of three views.
-        unsafe {
+        let (constants, groups_x, groups_y, heap_gpu) = unsafe {
             let at = self.heap.GetCPUDescriptorHandleForHeapStart();
             let slot = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: at.ptr + (i * self.step) as usize,
@@ -209,13 +216,19 @@ impl Compositor {
             let output = (out.Width as u32, out.Height);
             let fit = fit_picture(picture, output);
             let constants = [picture.0, picture.1, ow, oh, output.0, output.1, fit.0, fit.1];
-            list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
-            list.SetComputeRootSignature(&self.root);
-            list.SetPipelineState(&self.pso);
-            list.SetComputeRootDescriptorTable(0, self.heap.GetGPUDescriptorHandleForHeapStart());
-            list.SetComputeRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-            list.Dispatch((out.Width as u32).div_ceil(8), out.Height.div_ceil(8), 1);
-        }
+            (
+                constants,
+                (out.Width as u32).div_ceil(8),
+                out.Height.div_ceil(8),
+                self.heap.GetGPUDescriptorHandleForHeapStart(),
+            )
+        };
+        list.set_descriptor_heaps(&[&self.heap]);
+        list.set_compute_root_signature(&self.root);
+        list.set_pipeline_state(&self.pso);
+        list.set_compute_descriptor_table(0, &heap_gpu);
+        list.set_compute_constants(1, &constants, 0);
+        list.dispatch(groups_x, groups_y, 1);
     }
 }
 
@@ -272,8 +285,9 @@ pub(crate) fn result_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::HostGpu;
-    use crate::host::transition;
+    use crate::backend::{
+        HostGpu, HostTextures, TextureCopyLocation, TextureFootprint, TextureState,
+    };
 
     /// A buffer of `len` bytes in `heap`, in `state`.
     fn buffer(heap: D3D12_HEAP_TYPE, len: u64, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
@@ -310,46 +324,24 @@ mod tests {
         buffer.unwrap()
     }
 
-    /// A copy location for `texture`'s first subresource.
-    fn whole(texture: &ID3D12Resource) -> D3D12_TEXTURE_COPY_LOCATION {
-        D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(texture) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: 0,
-            },
-        }
-    }
-
-    /// A copy location for 8-bit RGBA rows at a 256-byte pitch in `buffer`.
-    fn rows(buffer: &ID3D12Resource, width: u32, height: u32) -> D3D12_TEXTURE_COPY_LOCATION {
-        D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(buffer) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: 0,
-                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                        Width: width,
-                        Height: height,
-                        Depth: 1,
-                        RowPitch: (width * 4).next_multiple_of(256),
-                    },
-                },
-            },
+    fn rgba8_footprint(width: u32, height: u32) -> TextureFootprint {
+        TextureFootprint {
+            offset: 0,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32,
+            width,
+            height,
+            depth: 1,
+            row_pitch: (width * 4).next_multiple_of(256),
         }
     }
 
     /// An 8-bit RGBA texture of `width` x `height` holding `texels`, left
     /// in the non-pixel shader resource state; its upload buffer is kept.
-    fn texture(
+    fn texture<L: HostTextures<Resource = ID3D12Resource>>(
         width: u32,
         height: u32,
         texels: &[[u8; 4]],
-        list: &ID3D12GraphicsCommandList,
+        list: &L,
         keep: &mut Vec<ID3D12Resource>,
     ) -> ID3D12Resource {
         let device = &crate::host::host().unwrap().device;
@@ -361,8 +353,7 @@ mod tests {
             D3D12_RESOURCE_STATE_GENERIC_READ,
         );
         let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
-        // SAFETY: a mapped upload buffer written in bounds; an open list and
-        // copy locations naming live resources.
+        // SAFETY: a mapped upload buffer written in bounds.
         unsafe {
             upload.Map(0, None, Some(&mut data)).unwrap();
             for y in 0..height {
@@ -371,25 +362,31 @@ mod tests {
                     std::ptr::copy_nonoverlapping(texels[(y * width + x) as usize].as_ptr(), at, 4);
                 }
             }
-            list.ResourceBarrier(&[transition(
-                &texture,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )]);
-            list.CopyTextureRegion(
-                &whole(&texture),
-                0,
-                0,
-                0,
-                &rows(&upload, width, height),
-                None,
-            );
-            list.ResourceBarrier(&[transition(
-                &texture,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )]);
         }
+        list.texture_barrier(
+            &texture,
+            TextureState::UNORDERED_ACCESS,
+            TextureState::COPY_DEST,
+        );
+        list.copy_texture_region(
+            &TextureCopyLocation::Subresource {
+                resource: &texture,
+                index: 0,
+            },
+            0,
+            0,
+            0,
+            &TextureCopyLocation::PlacedFootprint {
+                resource: &upload,
+                footprint: rgba8_footprint(width, height),
+            },
+            None,
+        );
+        list.texture_barrier(
+            &texture,
+            TextureState::COPY_DEST,
+            TextureState::NON_PIXEL_SHADER_RESOURCE,
+        );
         keep.push(upload);
         texture
     }
@@ -439,18 +436,15 @@ mod tests {
         let mut keep = Vec::new();
         let picture_texels: Vec<_> = (0..128).map(|n| picture_pixel(n % 16, n / 16)).collect();
         let overlay_texels: Vec<_> = (0..512).map(|n| overlay_pixel(n % 32, n / 32)).collect();
-        let picture = texture(16, 8, &picture_texels, &upload.list, &mut keep);
-        let overlay = texture(32, 16, &overlay_texels, &upload.list, &mut keep);
+        let picture = texture(16, 8, &picture_texels, &upload, &mut keep);
+        let overlay = texture(32, 16, &overlay_texels, &upload, &mut keep);
         upload.close();
         host.execute(&[&upload]);
         for blend in [false, true] {
             let run = host.new_list().unwrap();
             let result = result_texture(&host.device, u64::from(w), h, format).unwrap();
-            compositor.record(&host.device, &run.list, (&picture, format),
+            compositor.record(&host.device, &run, (&picture, format),
                 blend.then_some((&overlay, format)), &result, format);
-            use crate::backend::{
-                HostTextures, TextureCopyLocation, TextureFootprint, TextureState,
-            };
             let back = buffer(D3D12_HEAP_TYPE_READBACK, u64::from(stride) * u64::from(h), D3D12_RESOURCE_STATE_COPY_DEST);
             run.texture_barrier(
                 &result,
@@ -460,14 +454,7 @@ mod tests {
             run.copy_texture_region(
                 &TextureCopyLocation::PlacedFootprint {
                     resource: &back,
-                    footprint: TextureFootprint {
-                        offset: 0,
-                        format: format.0 as u32,
-                        width: w,
-                        height: h,
-                        depth: 1,
-                        row_pitch: stride,
-                    },
+                    footprint: rgba8_footprint(w, h),
                 },
                 0,
                 0,
@@ -522,22 +509,21 @@ mod tests {
         let device = &host.device;
         let compositor = Compositor::new(device).expect("the pass compiles");
         let run = host.new_list().unwrap();
-        let list = &run.list;
         let mut keep = Vec::new();
-        let picture = texture(4, 4, &[[255, 0, 0, 255]; 16], list, &mut keep);
+        let picture = texture(4, 4, &[[255, 0, 0, 255]; 16], &run, &mut keep);
         let clear = [255, 255, 255, 0];
         let overlay = texture(
             2,
             2,
             &[[0, 255, 0, 255], [0, 0, 255, 128], clear, clear],
-            list,
+            &run,
             &mut keep,
         );
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
         let result = result_texture(device, 4, 4, format).unwrap();
         compositor.record(
             device,
-            list,
+            &run,
             (&picture, format),
             Some((&overlay, format)),
             &result,
@@ -548,15 +534,25 @@ mod tests {
             256 * 4,
             D3D12_RESOURCE_STATE_COPY_DEST,
         );
-        // SAFETY: an open list and live resources.
-        unsafe {
-            list.ResourceBarrier(&[transition(
-                &result,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            list.CopyTextureRegion(&rows(&back, 4, 4), 0, 0, 0, &whole(&result), None);
-        }
+        run.texture_barrier(
+            &result,
+            TextureState::UNORDERED_ACCESS,
+            TextureState::COPY_SOURCE,
+        );
+        run.copy_texture_region(
+            &TextureCopyLocation::PlacedFootprint {
+                resource: &back,
+                footprint: rgba8_footprint(4, 4),
+            },
+            0,
+            0,
+            0,
+            &TextureCopyLocation::Subresource {
+                resource: &result,
+                index: 0,
+            },
+            None,
+        );
         run.close();
         host.execute(&[&run]);
         let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
