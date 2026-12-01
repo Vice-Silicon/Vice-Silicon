@@ -7402,17 +7402,16 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::FlushUs);
-        let total_requested: usize = work
-            .iter()
-            .flat_map(|(_, ranges)| ranges.iter())
-            .map(|(from, to)| to - from)
-            .sum();
         let mut total = 0;
         #[cfg(feature = "diagnostics")]
         let mut counted = crate::copystat::hold();
-        if crate::shadow::parallel_copies_enabled()
-            && work.len() >= 2
-            && total_requested >= crate::shadow::PARALLEL_REFRESH_MIN_BYTES
+        let mut remaining = crate::shadow::PARALLEL_REFRESH_MIN_BYTES;
+        if work.len() >= 2
+            && crate::shadow::parallel_copies_enabled()
+            && work.iter().flat_map(|(_, ranges)| ranges.iter()).any(|(from, to)| {
+                remaining = remaining.saturating_sub(to - from);
+                remaining == 0
+            })
         {
             type RefreshOut = Vec<(usize, usize, usize, u64)>;
             let results: Vec<Mutex<RefreshOut>> =
