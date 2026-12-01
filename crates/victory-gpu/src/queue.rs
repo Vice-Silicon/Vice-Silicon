@@ -2130,15 +2130,15 @@ fn show(planes: u32, found: &[Vec<This>], sdr_alternate: bool, drained: bool) {
             .then(|| found[1 - shown].first().copied())
             .flatten()
             .filter(|&o| o != resource && crate::composite::wanted())
-            .and_then(|o| Some((o, crate::resource::host_resource(o)?)));
-        let overlay_state = other.as_ref().map(|(o, _)| {
-            crate::resource::host_transition(*o, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before)
-        });
-        let overlay = other.as_ref().zip(overlay_state).map(|((_, t), s)| (t, s));
+            .and_then(crate::resource::host_copy);
+        // Keep the overlay copy and its state together as for the picture:
+        // eviction can replace the title resource's cached copy at any time.
+        let overlay_state = other.as_ref().map(|copy| copy.state.swap(COPY_SOURCE, Relaxed));
+        let overlay = other.as_ref().zip(overlay_state).map(|(copy, before)| (&copy.texture, before));
         let shown = crate::backend::HostPresent::present(host, &texture, state, overlay, frame);
         black_frame = shown.unwrap_or(false);
-        if let Some(((o, _), s)) = other.as_ref().zip(overlay_state) {
-            crate::resource::host_transition(*o, s);
+        if let Some((copy, before)) = other.as_ref().zip(overlay_state) {
+            copy.state.store(before, Relaxed);
         }
         picture.state.store(state, Relaxed);
         // The frame recorder's end of a frame (`VICTORY_RECORD`): the picture
