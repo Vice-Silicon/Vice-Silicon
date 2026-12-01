@@ -28,9 +28,10 @@ use windows::Win32::Graphics::Direct3D12::{
 use crate::backend::{
     BackendKind, BufferState, ClearRect, DescriptorHeapKind, GraphicsPipelineDesc,
     GraphicsPipelineStages, HostBackend, HostCommands, HostCompute, HostDescriptors,
-    HostExecution, HostGpu, HostMemory, HostPipelines, HostRenderTargets, HostTextures,
-    InputElementDesc, SamplerDesc, SrvDesc, SrvView, TextureBox, TextureCopyLocation,
-    TextureFootprint, TextureState, TitleBuffer, UavDesc, UavView,
+    HostExecution, HostGpu, HostGraphics, HostGraphicsBindings, HostMemory, HostPipelines,
+    HostRect, HostRenderTargets, HostTextures, IndexBufferView, InputElementDesc, SamplerDesc,
+    SrvDesc, SrvView, TextureBox, TextureCopyLocation, TextureFootprint, TextureState,
+    TitleBuffer, UavDesc, UavView, VertexBufferView, Viewport,
 };
 use crate::host::MeshSupport;
 
@@ -159,33 +160,94 @@ enum MetalOp {
         groups: [u32; 3],
         indirect: Option<(Handle, u64)>,
     },
+    Draw(Box<MetalDrawOp>),
+}
+
+#[derive(Debug, Clone)]
+enum MetalDrawKind {
+    Draw {
+        vertex_count: u32,
+        instance_count: u32,
+        start_vertex: u32,
+        start_instance: u32,
+    },
+    DrawIndexed {
+        index_count: u32,
+        instance_count: u32,
+        start_index: u32,
+        base_vertex: i32,
+        start_instance: u32,
+    },
+    DrawMesh {
+        groups: [u32; 3],
+    },
+    Indirect {
+        kind: MetalIndirectKind,
+        buffer: Handle,
+        offset: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct MetalDrawOp {
+    pipeline: MetalPipelineState,
+    roots: BTreeMap<u32, MetalRootArg>,
+    rtvs: Vec<MetalRenderTargetView>,
+    dsv: Option<MetalDepthStencilView>,
+    resource_heap: Handle,
+    sampler_heap: Handle,
+    topology: u32,
+    viewports: Vec<Viewport>,
+    scissors: Vec<HostRect>,
+    blend_factor: [f32; 4],
+    stencil_ref: u32,
+    vertex_buffers: BTreeMap<u32, VertexBufferView>,
+    index_buffer: Option<IndexBufferView>,
+    kind: MetalDrawKind,
 }
 
 impl MetalOp {
-    fn retained_handles(&self) -> (Handle, Handle, Handle) {
+    fn release_retained(&self, mut release: impl FnMut(Handle)) {
         match self {
             Self::CopyBuffer { src, dst, .. }
             | Self::CopyBufferToTexture { src, dst, .. }
             | Self::CopyTextureToBuffer { src, dst, .. }
-            | Self::CopyTextureToTexture { src, dst, .. } => (*src, *dst, 0),
-            Self::FillBuffer { buffer, .. } => (*buffer, 0, 0),
-            Self::RenderPassClear { target, .. } => (*target, 0, 0),
-            Self::MemoryBarrier { .. } => (0, 0, 0),
+            | Self::CopyTextureToTexture { src, dst, .. } => {
+                release(*src);
+                release(*dst);
+            }
+            Self::FillBuffer { buffer, .. } => release(*buffer),
+            Self::RenderPassClear { target, .. } => release(*target),
+            Self::MemoryBarrier { .. } => {}
             Self::Dispatch {
                 resource_heap,
                 sampler_heap,
                 indirect,
                 ..
-            } => (
-                *resource_heap,
-                *sampler_heap,
-                indirect.map_or(0, |(buf, _)| buf),
-            ),
+            } => {
+                release(*resource_heap);
+                release(*sampler_heap);
+                if let Some((buf, _)) = indirect {
+                    release(*buf);
+                }
+            }
+            Self::Draw(draw) => {
+                for rtv in &draw.rtvs {
+                    release(rtv.texture);
+                }
+                if let Some(dsv) = draw.dsv {
+                    release(dsv.texture);
+                }
+                release(draw.resource_heap);
+                release(draw.sampler_heap);
+                if let MetalDrawKind::Indirect { buffer, .. } = draw.kind {
+                    release(buffer);
+                }
+            }
         }
     }
 }
 
-#[derive(Default)]
 struct MetalListState {
     closed: bool,
     ops: Vec<MetalOp>,
@@ -198,7 +260,45 @@ struct MetalListState {
     compute_pipeline: Option<MetalPipelineState>,
     compute_roots: BTreeMap<u32, MetalRootArg>,
     #[allow(dead_code)]
+    graphics_root: Option<MetalRootSignature>,
     graphics_pipeline: Option<MetalPipelineState>,
+    graphics_roots: BTreeMap<u32, MetalRootArg>,
+    primitive_topology: u32,
+    viewports: Vec<Viewport>,
+    scissors: Vec<HostRect>,
+    blend_factor: Option<[f32; 4]>,
+    stencil_ref: u32,
+    #[allow(dead_code)]
+    depth_bounds: Option<(f32, f32)>,
+    vertex_buffers: BTreeMap<u32, VertexBufferView>,
+    index_buffer: Option<IndexBufferView>,
+}
+
+impl Default for MetalListState {
+    fn default() -> Self {
+        Self {
+            closed: false,
+            ops: Vec::new(),
+            rtvs: Vec::new(),
+            dsv: None,
+            resource_heap: 0,
+            sampler_heap: 0,
+            compute_root: None,
+            compute_pipeline: None,
+            compute_roots: BTreeMap::new(),
+            graphics_root: None,
+            graphics_pipeline: None,
+            graphics_roots: BTreeMap::new(),
+            primitive_topology: 4, // D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+            viewports: Vec::new(),
+            scissors: Vec::new(),
+            blend_factor: None,
+            stencil_ref: 0,
+            depth_bounds: None,
+            vertex_buffers: BTreeMap::new(),
+            index_buffer: None,
+        }
+    }
 }
 
 /// Command list recorded for Metal execution.
@@ -280,10 +380,7 @@ impl Drop for MetalList {
             )
         };
         for op in ops {
-            let (h0, h1, h2) = op.retained_handles();
-            self.release(h0);
-            self.release(h1);
-            self.release(h2);
+            op.release_retained(|h| self.release(h));
         }
         for rtv in rtvs {
             self.release(rtv.texture);
@@ -992,6 +1089,74 @@ fn build_depth_stencil_info(desc: &GraphicsPipelineDesc<'_>) -> rm::DepthStencil
     }
 }
 
+fn metal_primitive_type(topology: u32) -> Option<u8> {
+    // D3D_PRIMITIVE_TOPOLOGY: 1=PointList, 2=LineList, 3=LineStrip, 4=TriangleList, 5=TriangleStrip.
+    match topology {
+        1 => Some(0),
+        2 => Some(1),
+        3 => Some(2),
+        4 => Some(3),
+        5 => Some(4),
+        _ => None,
+    }
+}
+
+fn build_draw_render_pass_info(draw: &MetalDrawOp) -> RenderPassInfo {
+    let mut info = RenderPassInfo::default();
+    let mut width = 0u32;
+    let mut height = 0u32;
+    for (slot, rtv) in draw.rtvs.iter().take(8).enumerate() {
+        if rtv.texture == 0 {
+            continue;
+        }
+        if width == 0 {
+            width = rtv.width;
+            height = rtv.height;
+        }
+        info.colors[slot] = ColorAttachment {
+            texture: rtv.texture,
+            load_action: rm::LOAD,
+            store_action: rm::STORE,
+            level: rtv.level,
+            slice: rtv.slice,
+            depth_plane: rtv.depth_plane,
+            ..Default::default()
+        };
+    }
+    if let Some(dsv) = draw.dsv
+        && dsv.texture != 0
+    {
+        if width == 0 {
+            width = dsv.width;
+            height = dsv.height;
+        }
+        info.depth = DepthAttachment {
+            texture: dsv.texture,
+            load_action: rm::LOAD,
+            store_action: rm::STORE,
+            level: dsv.level,
+            slice: dsv.slice,
+            depth_plane: dsv.depth_plane,
+            clear_depth: 1.0,
+        };
+        if dsv.has_stencil {
+            info.stencil = StencilAttachment {
+                texture: dsv.texture,
+                load_action: rm::LOAD,
+                store_action: rm::STORE,
+                level: dsv.level,
+                slice: dsv.slice,
+                depth_plane: dsv.depth_plane,
+                clear_stencil: 0,
+            };
+        }
+    }
+    info.render_target_width = width;
+    info.render_target_height = height;
+    info.default_raster_sample_count = draw.pipeline.inner.sample_count.min(255) as u8;
+    info
+}
+
 /// A render-target view pointing at a [`MetalTexture`] subresource.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1160,6 +1325,18 @@ impl MetalDescriptorHeap {
         }
     }
 
+    /// Shader-visible GPU descriptor handle for `slot` (`None` when out of bounds).
+    pub(crate) fn gpu_handle(&self, slot: u32) -> Option<MetalGpuDescriptor> {
+        if slot >= self.count || self.buffer.gpu_address == 0 {
+            return None;
+        }
+        let stride = size_of::<DescriptorEntry>() as u64;
+        Some(MetalGpuDescriptor {
+            gpu_va: self.buffer.gpu_address + u64::from(slot) * stride,
+            size: stride,
+        })
+    }
+
     /// Reads the converter descriptor entry stored at `slot`.
     pub(crate) fn read_slot(&self, slot: u32) -> Option<DescriptorEntry> {
         let handle = self.cpu_handle(slot);
@@ -1211,15 +1388,21 @@ impl MetalHost {
         }
     }
 
-    /// Finds the live buffer [`Handle`] containing `gpu_address`, if registered.
-    fn lookup_buffer(&self, gpu_address: u64) -> Option<Handle> {
+    /// Finds the live buffer [`Handle`] and byte offset containing `gpu_address`, if registered.
+    fn lookup_buffer_span(&self, gpu_address: u64) -> Option<(Handle, u64)> {
         if gpu_address == 0 {
             return None;
         }
         let guard = self.buffer_vas.lock().unwrap_or_else(|e| e.into_inner());
         guard.iter().find_map(|(&handle, &(start, end))| {
-            (gpu_address >= start && gpu_address < end).then_some(handle)
+            (gpu_address >= start && gpu_address < end)
+                .then_some((handle, gpu_address - start))
         })
+    }
+
+    /// Finds the live buffer [`Handle`] containing `gpu_address`, if registered.
+    fn lookup_buffer(&self, gpu_address: u64) -> Option<Handle> {
+        self.lookup_buffer_span(gpu_address).map(|(handle, _)| handle)
     }
 
     /// Allocates a host Metal buffer reusing [`Winemetal::new_buffer`].
@@ -1638,6 +1821,362 @@ impl HostGpu for MetalHost {
                                     (self.wm.MTLComputeCommandEncoder_encodeCommands)(enc, first);
                                 }
                                 (self.wm.MTLCommandEncoder_endEncoding)(enc);
+                            }
+                        }
+                        MetalOp::Draw(draw) => {
+                            flush_blit(&mut blit_chain);
+                            if draw.pipeline.inner.graphics_pso == 0 {
+                                continue;
+                            }
+                            let arg_len = draw.pipeline.inner.args_len.max(16);
+                            let Some((arg_buf, _arg_va, arg_cpu)) =
+                                self.wm.new_buffer(self.device, arg_len, STORAGE_SHARED)
+                            else {
+                                continue;
+                            };
+                            transient_buffers.push(arg_buf);
+                            let Some((params_buf, _params_va, params_cpu)) =
+                                self.wm.new_buffer(self.device, 512, STORAGE_SHARED)
+                            else {
+                                continue;
+                            };
+                            transient_buffers.push(params_buf);
+
+                            let mut used = Vec::new();
+                            pack_argument_buffer(
+                                arg_cpu,
+                                arg_len,
+                                &draw.pipeline,
+                                &draw.roots,
+                                |va| self.lookup_buffer(va),
+                                &mut used,
+                            );
+
+                            let (words, index_type, indirect_override) = match &draw.kind {
+                                MetalDrawKind::Draw {
+                                    vertex_count,
+                                    instance_count,
+                                    start_vertex,
+                                    start_instance,
+                                } => (
+                                    [*vertex_count, *instance_count, *start_vertex, *start_instance, 0],
+                                    0u16,
+                                    None,
+                                ),
+                                MetalDrawKind::DrawIndexed {
+                                    index_count,
+                                    instance_count,
+                                    start_index,
+                                    base_vertex,
+                                    start_instance,
+                                } => {
+                                    let wide = draw
+                                        .index_buffer
+                                        .is_some_and(|ib| ib.format == 42); // R32_UINT
+                                    (
+                                        [
+                                            *index_count,
+                                            *instance_count,
+                                            *start_index,
+                                            *base_vertex as u32,
+                                            *start_instance,
+                                        ],
+                                        if wide { 2 } else { 1 },
+                                        None,
+                                    )
+                                }
+                                MetalDrawKind::DrawMesh { .. } => ([0; 5], 0, None),
+                                MetalDrawKind::Indirect { buffer, offset, .. } => {
+                                    let wide = draw
+                                        .index_buffer
+                                        .is_some_and(|ib| ib.format == 42);
+                                    ([0; 5], if wide { 2 } else { 1 }, Some((*buffer, *offset)))
+                                }
+                            };
+                            std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), params_cpu, 20);
+                            params_cpu.add(256).cast::<u16>().write(index_type);
+
+                            let mut pass_info = build_draw_render_pass_info(&draw);
+                            let enc = (self.wm.MTLCommandBuffer_renderCommandEncoder)(
+                                cmdbuf,
+                                &mut pass_info,
+                            );
+                            if enc == 0 {
+                                continue;
+                            }
+
+                            let mut dsso = 0;
+                            if let Some(info) = &draw.pipeline.inner.dsso_info {
+                                let mut ds_copy = *info;
+                                dsso = (self.wm.MTLDevice_newDepthStencilState)(
+                                    self.device,
+                                    &mut ds_copy,
+                                );
+                            }
+
+                            let mut chain = Chain::default();
+                            chain.push(rm::SetPso {
+                                base: CmdBase::new(rm::cmd::SET_PSO),
+                                pso: draw.pipeline.inner.graphics_pso,
+                            });
+                            if dsso != 0 {
+                                chain.push(rm::SetDsso {
+                                    base: CmdBase::new(rm::cmd::SET_DSSO),
+                                    dsso,
+                                    stencil_ref: draw.stencil_ref.min(u32::from(u8::MAX)) as u8,
+                                });
+                            }
+                            chain.push(rm::SetBlendColor {
+                                base: CmdBase::new(rm::cmd::SET_BLEND_FACTOR_AND_STENCIL_REF),
+                                red: draw.blend_factor[0],
+                                green: draw.blend_factor[1],
+                                blue: draw.blend_factor[2],
+                                alpha: draw.blend_factor[3],
+                                stencil_ref: draw.stencil_ref.min(u32::from(u8::MAX)) as u8,
+                            });
+
+                            if !draw.viewports.is_empty() {
+                                let vps: Vec<rm::Viewport> = draw
+                                    .viewports
+                                    .iter()
+                                    .map(|v| rm::Viewport {
+                                        origin_x: f64::from(v.top_left_x),
+                                        origin_y: f64::from(v.top_left_y),
+                                        width: f64::from(v.width.max(0.0)),
+                                        height: f64::from(v.height.max(0.0)),
+                                        znear: f64::from(v.min_depth),
+                                        zfar: f64::from(v.max_depth),
+                                    })
+                                    .collect();
+                                let count = vps.len().min(usize::from(u8::MAX)) as u8;
+                                let viewports = chain.keep(vps);
+                                chain.push(rm::SetViewports {
+                                    base: CmdBase::new(rm::cmd::SET_VIEWPORTS),
+                                    viewports,
+                                    viewport_count: count,
+                                });
+                            }
+                            if !draw.scissors.is_empty() {
+                                let scs: Vec<rm::ScissorRect> = draw
+                                    .scissors
+                                    .iter()
+                                    .map(|r| rm::ScissorRect {
+                                        x: r.left.max(0) as u64,
+                                        y: r.top.max(0) as u64,
+                                        width: r.right.saturating_sub(r.left).max(0) as u64,
+                                        height: r.bottom.saturating_sub(r.top).max(0) as u64,
+                                    })
+                                    .collect();
+                                let count = scs.len().min(usize::from(u8::MAX)) as u8;
+                                let scissor_rects = chain.keep(scs);
+                                chain.push(rm::SetScissorRects {
+                                    base: CmdBase::new(rm::cmd::SET_SCISSOR_RECTS),
+                                    scissor_rects,
+                                    rect_count: count,
+                                });
+                            }
+
+                            let stages = [
+                                rm::cmd::SET_VERTEX_BUFFER,
+                                rm::cmd::SET_FRAGMENT_BUFFER,
+                                rm::cmd::SET_MESH_BUFFER,
+                                rm::cmd::SET_OBJECT_BUFFER,
+                            ];
+                            for cmd_kind in stages {
+                                chain.push(rm::SetBuffer {
+                                    base: CmdBase::new(cmd_kind),
+                                    buffer: arg_buf,
+                                    offset: 0,
+                                    index: bind::ARGUMENT_BUFFER,
+                                });
+                                if draw.resource_heap != 0 {
+                                    chain.push(rm::SetBuffer {
+                                        base: CmdBase::new(cmd_kind),
+                                        buffer: draw.resource_heap,
+                                        offset: 0,
+                                        index: bind::RESOURCE_HEAP,
+                                    });
+                                }
+                                if draw.sampler_heap != 0 {
+                                    chain.push(rm::SetBuffer {
+                                        base: CmdBase::new(cmd_kind),
+                                        buffer: draw.sampler_heap,
+                                        offset: 0,
+                                        index: bind::SAMPLER_HEAP,
+                                    });
+                                }
+                            }
+                            let (draw_args_buf, draw_args_off) =
+                                indirect_override.unwrap_or((params_buf, 0));
+                            chain.push(rm::SetBuffer {
+                                base: CmdBase::new(rm::cmd::SET_VERTEX_BUFFER),
+                                buffer: draw_args_buf,
+                                offset: draw_args_off,
+                                index: 4, // kIRArgumentBufferDrawArgumentsBindPoint
+                            });
+                            chain.push(rm::SetBuffer {
+                                base: CmdBase::new(rm::cmd::SET_VERTEX_BUFFER),
+                                buffer: params_buf,
+                                offset: 256,
+                                index: 5, // kIRArgumentBufferUniformsBindPoint
+                            });
+                            for (&slot, vb) in &draw.vertex_buffers {
+                                if let Some((vb_buf, vb_off)) =
+                                    self.lookup_buffer_span(vb.gpu_address)
+                                {
+                                    chain.push(rm::SetBuffer {
+                                        base: CmdBase::new(rm::cmd::SET_VERTEX_BUFFER),
+                                        buffer: vb_buf,
+                                        offset: vb_off,
+                                        index: (6 + slot).min(u32::from(u8::MAX)) as u8,
+                                    });
+                                    used.push((vb_buf, USAGE_READ));
+                                }
+                            }
+                            if draw.resource_heap != 0 {
+                                used.push((draw.resource_heap, USAGE_READ));
+                            }
+                            if draw.sampler_heap != 0 {
+                                used.push((draw.sampler_heap, USAGE_READ));
+                            }
+                            for (res, usage) in used {
+                                chain.push(rm::UseResource {
+                                    base: CmdBase::new(rm::cmd::USE_RESOURCE),
+                                    resource: res,
+                                    usage,
+                                    stages: rm::stage::ALL,
+                                });
+                            }
+
+                            let prim = metal_primitive_type(draw.topology);
+                            match &draw.kind {
+                                MetalDrawKind::Draw {
+                                    vertex_count,
+                                    instance_count,
+                                    start_vertex,
+                                    start_instance,
+                                } => {
+                                    if let Some(primitive_type) = prim {
+                                        chain.push(rm::Draw {
+                                            base: CmdBase::new(rm::cmd::DRAW),
+                                            primitive_type,
+                                            vertex_start: u64::from(*start_vertex),
+                                            vertex_count: u64::from(*vertex_count),
+                                            instance_count: *instance_count,
+                                            base_instance: *start_instance,
+                                        });
+                                    }
+                                }
+                                MetalDrawKind::DrawIndexed {
+                                    index_count,
+                                    instance_count,
+                                    start_index,
+                                    base_vertex,
+                                    start_instance,
+                                } => {
+                                    if let (Some(primitive_type), Some(ib)) =
+                                        (prim, draw.index_buffer)
+                                        && let Some((ib_buf, ib_off)) =
+                                            self.lookup_buffer_span(ib.gpu_address)
+                                    {
+                                        let wide = ib.format == 42;
+                                        let elem_size = if wide { 4u64 } else { 2u64 };
+                                        chain.push(rm::DrawIndexed {
+                                            base: CmdBase::new(rm::cmd::DRAW_INDEXED),
+                                            primitive_type,
+                                            index_type: u8::from(wide),
+                                            index_count: u64::from(*index_count),
+                                            index_buffer: ib_buf,
+                                            index_buffer_offset: ib_off
+                                                + u64::from(*start_index) * elem_size,
+                                            instance_count: *instance_count,
+                                            base_vertex: *base_vertex,
+                                            base_instance: *start_instance,
+                                        });
+                                    }
+                                }
+                                MetalDrawKind::DrawMesh { groups } => {
+                                    chain.push(rm::DrawMesh {
+                                        base: CmdBase::new(rm::cmd::DRAW_MESH_THREADGROUPS),
+                                        threadgroup_per_grid: Size {
+                                            width: u64::from(groups[0]),
+                                            height: u64::from(groups[1]),
+                                            depth: u64::from(groups[2]),
+                                        },
+                                        object_threadgroup_size: Size {
+                                            width: 1,
+                                            height: 1,
+                                            depth: 1,
+                                        },
+                                        mesh_threadgroup_size: Size {
+                                            width: 32,
+                                            height: 1,
+                                            depth: 1,
+                                        },
+                                    });
+                                }
+                                MetalDrawKind::Indirect {
+                                    kind,
+                                    buffer,
+                                    offset,
+                                } => match kind {
+                                    MetalIndirectKind::Draw => {
+                                        if let Some(primitive_type) = prim {
+                                            chain.push(rm::DrawIndirect {
+                                                base: CmdBase::new(rm::cmd::DRAW_INDIRECT),
+                                                primitive_type,
+                                                buffer: *buffer,
+                                                offset: *offset,
+                                            });
+                                        }
+                                    }
+                                    MetalIndirectKind::DrawIndexed => {
+                                        if let (Some(primitive_type), Some(ib)) =
+                                            (prim, draw.index_buffer)
+                                            && let Some((ib_buf, ib_off)) =
+                                                self.lookup_buffer_span(ib.gpu_address)
+                                        {
+                                            chain.push(rm::DrawIndexedIndirect {
+                                                base: CmdBase::new(
+                                                    rm::cmd::DRAW_INDEXED_INDIRECT,
+                                                ),
+                                                primitive_type,
+                                                index_type: u8::from(ib.format == 42),
+                                                index_buffer: ib_buf,
+                                                index_buffer_offset: ib_off,
+                                                buffer: *buffer,
+                                                offset: *offset,
+                                            });
+                                        }
+                                    }
+                                    MetalIndirectKind::DispatchMesh => {
+                                        chain.push(rm::DrawMeshIndirect {
+                                            base: CmdBase::new(
+                                                rm::cmd::DRAW_MESH_THREADGROUPS_INDIRECT,
+                                            ),
+                                            buffer: *buffer,
+                                            offset: *offset,
+                                            object_threadgroup_size: Size {
+                                                width: 1,
+                                                height: 1,
+                                                depth: 1,
+                                            },
+                                            mesh_threadgroup_size: Size {
+                                                width: 32,
+                                                height: 1,
+                                                depth: 1,
+                                            },
+                                        });
+                                    }
+                                    MetalIndirectKind::Dispatch => {}
+                                },
+                            }
+                            if let Some(first) = chain.link() {
+                                (self.wm.MTLRenderCommandEncoder_encodeCommands)(enc, first);
+                            }
+                            (self.wm.MTLCommandEncoder_endEncoding)(enc);
+                            if dsso != 0 {
+                                (self.wm.NSObject_release)(dsso);
                             }
                         }
                     }
@@ -2515,37 +3054,47 @@ impl HostExecution for MetalList {
         args_offset: u64,
         count: Option<(&Self::Buffer, u64)>,
     ) {
-        if signature.kind != MetalIndirectKind::Dispatch
-            || max_count == 0
-            || count.is_some()
-            || args.handle == 0
-        {
+        if max_count == 0 || count.is_some() || args.handle == 0 {
             return;
         }
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.closed {
-            return;
-        }
-        let Some(pipeline) = state.compute_pipeline.clone() else {
-            return;
-        };
-        let roots = state.compute_roots.clone();
-        let resource_heap = state.resource_heap;
-        let sampler_heap = state.sampler_heap;
         let stride = u64::from(signature.byte_stride.max(12));
+        if signature.kind == MetalIndirectKind::Dispatch {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed {
+                return;
+            }
+            let Some(pipeline) = state.compute_pipeline.clone() else {
+                return;
+            };
+            let roots = state.compute_roots.clone();
+            let resource_heap = state.resource_heap;
+            let sampler_heap = state.sampler_heap;
+            for index in 0..max_count {
+                let offset = args_offset.saturating_add(u64::from(index).saturating_mul(stride));
+                self.retain(resource_heap);
+                self.retain(sampler_heap);
+                self.retain(args.handle);
+                state.ops.push(MetalOp::Dispatch {
+                    pipeline: pipeline.clone(),
+                    roots: roots.clone(),
+                    resource_heap,
+                    sampler_heap,
+                    groups: [1, 1, 1],
+                    indirect: Some((args.handle, offset)),
+                });
+            }
+            return;
+        }
         for index in 0..max_count {
             let offset = args_offset.saturating_add(u64::from(index).saturating_mul(stride));
-            self.retain(resource_heap);
-            self.retain(sampler_heap);
-            self.retain(args.handle);
-            state.ops.push(MetalOp::Dispatch {
-                pipeline: pipeline.clone(),
-                roots: roots.clone(),
-                resource_heap,
-                sampler_heap,
-                groups: [1, 1, 1],
-                indirect: Some((args.handle, offset)),
-            });
+            self.record_draw(
+                false,
+                MetalDrawKind::Indirect {
+                    kind: signature.kind,
+                    buffer: args.handle,
+                    offset,
+                },
+            );
         }
     }
 
@@ -2900,6 +3449,75 @@ fn populate_vertex_layout(params: &mut rm::PipelineParams, inputs: &[InputElemen
     params.layouts = layout_count as u32;
 }
 
+fn set_root_constants(
+    roots: &mut BTreeMap<u32, MetalRootArg>,
+    slot: u32,
+    words: &[u32],
+    offset: u32,
+) {
+    if words.is_empty() {
+        return;
+    }
+    let needed = (offset as usize).saturating_add(words.len());
+    match roots.get_mut(&slot) {
+        Some(MetalRootArg::Constants(existing)) => {
+            if existing.len() < needed {
+                existing.resize(needed, 0);
+            }
+            existing[offset as usize..needed].copy_from_slice(words);
+        }
+        _ => {
+            let mut buf = vec![0u32; needed];
+            buf[offset as usize..needed].copy_from_slice(words);
+            roots.insert(slot, MetalRootArg::Constants(buf));
+        }
+    }
+}
+
+impl MetalList {
+    fn record_draw(&self, require_mesh: bool, kind: MetalDrawKind) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return false;
+        }
+        let Some(pipeline) = state.graphics_pipeline.clone() else {
+            return false;
+        };
+        if require_mesh && pipeline.inner.object_fn == 0 {
+            return false;
+        }
+        for rtv in &state.rtvs {
+            self.retain(rtv.texture);
+        }
+        if let Some(dsv) = state.dsv {
+            self.retain(dsv.texture);
+        }
+        self.retain(state.resource_heap);
+        self.retain(state.sampler_heap);
+        if let MetalDrawKind::Indirect { buffer, .. } = &kind {
+            self.retain(*buffer);
+        }
+        let draw = MetalDrawOp {
+            pipeline,
+            roots: state.graphics_roots.clone(),
+            rtvs: state.rtvs.clone(),
+            dsv: state.dsv,
+            resource_heap: state.resource_heap,
+            sampler_heap: state.sampler_heap,
+            topology: state.primitive_topology,
+            viewports: state.viewports.clone(),
+            scissors: state.scissors.clone(),
+            blend_factor: state.blend_factor.unwrap_or([0.0; 4]),
+            stencil_ref: state.stencil_ref,
+            vertex_buffers: state.vertex_buffers.clone(),
+            index_buffer: state.index_buffer,
+            kind,
+        };
+        state.ops.push(MetalOp::Draw(Box::new(draw)));
+        true
+    }
+}
+
 impl HostCompute for MetalList {
     type RootSignature = MetalRootSignature;
     type PipelineState = MetalPipelineState;
@@ -2924,26 +3542,9 @@ impl HostCompute for MetalList {
     }
 
     fn set_compute_constants(&self, slot: u32, words: &[u32], offset: u32) {
-        if words.is_empty() {
-            return;
-        }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.closed {
-            return;
-        }
-        let needed = (offset as usize).saturating_add(words.len());
-        match state.compute_roots.get_mut(&slot) {
-            Some(MetalRootArg::Constants(existing)) => {
-                if existing.len() < needed {
-                    existing.resize(needed, 0);
-                }
-                existing[offset as usize..needed].copy_from_slice(words);
-            }
-            _ => {
-                let mut buf = vec![0u32; needed];
-                buf[offset as usize..needed].copy_from_slice(words);
-                state.compute_roots.insert(slot, MetalRootArg::Constants(buf));
-            }
+        if !state.closed {
+            set_root_constants(&mut state.compute_roots, slot, words, offset);
         }
     }
 
@@ -2998,6 +3599,189 @@ impl HostCompute for MetalList {
             groups: [x, y, z],
             indirect: None,
         });
+    }
+}
+
+impl HostGraphicsBindings for MetalList {
+    type RootSignature = MetalRootSignature;
+    type GpuView = MetalGpuDescriptor;
+
+    fn set_graphics_root_signature(&self, root: &Self::RootSignature) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.closed {
+            state.graphics_root = Some(root.clone());
+        }
+    }
+
+    fn set_graphics_constants(&self, slot: u32, words: &[u32], offset: u32) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.closed {
+            set_root_constants(&mut state.graphics_roots, slot, words, offset);
+        }
+    }
+
+    fn set_graphics_cbv(&self, slot: u32, gpu_address: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.closed {
+            state
+                .graphics_roots
+                .insert(slot, MetalRootArg::GpuAddress(gpu_address));
+        }
+    }
+
+    fn set_graphics_srv(&self, slot: u32, gpu_address: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.closed {
+            state
+                .graphics_roots
+                .insert(slot, MetalRootArg::GpuAddress(gpu_address));
+        }
+    }
+
+    fn set_graphics_uav(&self, slot: u32, gpu_address: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.closed {
+            state
+                .graphics_roots
+                .insert(slot, MetalRootArg::GpuAddress(gpu_address));
+        }
+    }
+
+    fn set_graphics_descriptor_table(&self, slot: u32, base: &Self::GpuView) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.closed {
+            state
+                .graphics_roots
+                .insert(slot, MetalRootArg::GpuAddress(base.gpu_va));
+        }
+    }
+
+    fn set_compute_descriptor_table(&self, slot: u32, base: &Self::GpuView) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.closed {
+            state
+                .compute_roots
+                .insert(slot, MetalRootArg::GpuAddress(base.gpu_va));
+        }
+    }
+}
+
+impl HostGraphics for MetalList {
+    fn set_primitive_topology(&self, topology: u32) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.closed {
+            state.primitive_topology = topology;
+        }
+    }
+
+    fn set_viewports(&self, viewports: &[Viewport]) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.closed {
+            state.viewports.clear();
+            state.viewports.extend_from_slice(viewports);
+        }
+    }
+
+    fn set_scissor_rects(&self, rects: &[HostRect]) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.closed {
+            state.scissors.clear();
+            state.scissors.extend_from_slice(rects);
+        }
+    }
+
+    fn set_blend_factor(&self, factor: Option<[f32; 4]>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.closed {
+            state.blend_factor = factor;
+        }
+    }
+
+    fn set_stencil_ref(&self, reference: u32) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.closed {
+            state.stencil_ref = reference;
+        }
+    }
+
+    fn set_depth_bounds(&self, min: f32, max: f32) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.closed {
+            state.depth_bounds = Some((min, max));
+        }
+    }
+
+    fn set_vertex_buffers(&self, start_slot: u32, views: &[VertexBufferView]) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return;
+        }
+        for (i, view) in views.iter().enumerate() {
+            let slot = start_slot.saturating_add(i as u32);
+            if view.gpu_address == 0 {
+                state.vertex_buffers.remove(&slot);
+            } else {
+                state.vertex_buffers.insert(slot, *view);
+            }
+        }
+    }
+
+    fn set_index_buffer(&self, view: Option<&IndexBufferView>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.closed {
+            state.index_buffer = view.copied();
+        }
+    }
+
+    fn draw_instanced(
+        &self,
+        vertex_count: u32,
+        instance_count: u32,
+        start_vertex: u32,
+        start_instance: u32,
+    ) {
+        if vertex_count == 0 || instance_count == 0 {
+            return;
+        }
+        self.record_draw(
+            false,
+            MetalDrawKind::Draw {
+                vertex_count,
+                instance_count,
+                start_vertex,
+                start_instance,
+            },
+        );
+    }
+
+    fn draw_indexed_instanced(
+        &self,
+        index_count: u32,
+        instance_count: u32,
+        start_index: u32,
+        base_vertex: i32,
+        start_instance: u32,
+    ) {
+        if index_count == 0 || instance_count == 0 {
+            return;
+        }
+        self.record_draw(
+            false,
+            MetalDrawKind::DrawIndexed {
+                index_count,
+                instance_count,
+                start_index,
+                base_vertex,
+                start_instance,
+            },
+        );
+    }
+
+    fn dispatch_mesh(&self, x: u32, y: u32, z: u32) -> bool {
+        if x == 0 || y == 0 || z == 0 {
+            return false;
+        }
+        self.record_draw(true, MetalDrawKind::DrawMesh { groups: [x, y, z] })
     }
 }
 
@@ -3756,6 +4540,130 @@ mod tests {
         );
         assert!(used.iter().any(|&(h, _)| h == cbv_buf.handle));
         assert!(used.iter().any(|&(h, _)| h == uav_buf.handle));
+
+        list.close();
+        metal.execute(&[&list]);
+    }
+
+    #[test]
+    fn metal_graphics_bindings_and_draw_roundtrip() {
+        let Some(metal) = metal_host() else {
+            return;
+        };
+
+        let mut vrs1_words: Vec<u32> = Vec::new();
+        vrs1_words.push(u32::from_le_bytes(*b"VRS1"));
+        vrs1_words.extend([0, 3, 0]);
+        vrs1_words.extend([1, 0, 0, 0, 2]); // slot 0: 2 constants
+        vrs1_words.extend([0, 0, 1, 0, 1, 0, 0, 0, 0]); // slot 1: descriptor table
+        vrs1_words.extend([2, 0, 1, 0, 0]); // slot 2: root CBV
+        let vrs1_blob: Vec<u8> = vrs1_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let root = metal
+            .create_root_signature(&vrs1_blob)
+            .expect("graphics root signature");
+
+        let gfx_pso = MetalPipelineState {
+            inner: Arc::new(MetalPipelineStateInner {
+                wm: metal.wm,
+                is_graphics: true,
+                compute_pso: 0,
+                graphics_pso: 0,
+                threads: [1, 1, 1],
+                args: root.layout(),
+                args_len: root.args_len(),
+                static_samplers: None,
+                vertex_fn: 0,
+                fragment_fn: 0,
+                object_fn: 0,
+                dsso_info: None,
+                topology_type: 3,
+                sample_count: 1,
+            }),
+        };
+
+        const DXGI_RGBA8: u32 = 28;
+        let rt = metal
+            .render_target_2d(DXGI_RGBA8, 8, 8)
+            .expect("render target");
+        let rtv = rt.rtv(0);
+        let heap = metal
+            .create_descriptor_heap(DescriptorHeapKind::Resource, 4, true)
+            .expect("shader-visible heap");
+        let gpu_view = heap.gpu_handle(1).expect("gpu handle");
+        let vb_buf = metal.default_buffer(128).expect("vertex buffer");
+        let ib_buf = metal.default_buffer(64).expect("index buffer");
+        let cbv_buf = metal.default_buffer(64).expect("cbv buffer");
+
+        let list = metal.new_list().expect("MetalList");
+        list.set_descriptor_heaps(&[&heap]);
+        list.set_render_targets(&[rtv], None);
+        list.set_graphics_root_signature(&root);
+        list.set_pipeline_state(&gfx_pso);
+        list.set_graphics_constants(0, &[0x1234_5678, 0x9ABC_DEF0], 0);
+        list.set_graphics_descriptor_table(1, &gpu_view);
+        list.set_graphics_cbv(2, cbv_buf.gpu_address);
+        list.set_primitive_topology(4);
+        list.set_viewports(&[Viewport {
+            top_left_x: 0.0,
+            top_left_y: 0.0,
+            width: 8.0,
+            height: 8.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }]);
+        list.set_scissor_rects(&[HostRect {
+            left: 0,
+            top: 0,
+            right: 8,
+            bottom: 8,
+        }]);
+        list.set_blend_factor(Some([0.25, 0.5, 0.75, 1.0]));
+        list.set_stencil_ref(7);
+        list.set_depth_bounds(0.1, 0.9);
+        list.set_vertex_buffers(
+            0,
+            &[VertexBufferView {
+                gpu_address: vb_buf.gpu_address + 16,
+                size_bytes: 64,
+                stride_bytes: 16,
+            }],
+        );
+        list.set_index_buffer(Some(&IndexBufferView {
+            gpu_address: ib_buf.gpu_address + 8,
+            size_bytes: 32,
+            format: 42,
+        }));
+        list.draw_instanced(3, 1, 0, 0);
+        list.draw_indexed_instanced(6, 1, 0, 0, 0);
+        // Without a mesh object function bound, `dispatch_mesh` cleanly returns false.
+        assert!(!list.dispatch_mesh(1, 1, 1));
+        list.set_compute_descriptor_table(1, &gpu_view);
+
+        {
+            let state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(state.ops.len(), 2);
+            assert_eq!(
+                state.compute_roots.get(&1),
+                Some(&MetalRootArg::GpuAddress(gpu_view.gpu_va))
+            );
+            match &state.ops[1] {
+                MetalOp::Draw(draw) => {
+                    assert_eq!(draw.rtvs.len(), 1);
+                    assert_eq!(draw.viewports.len(), 1);
+                    assert_eq!(draw.scissors.len(), 1);
+                    assert_eq!(draw.stencil_ref, 7);
+                    assert_eq!(
+                        metal.lookup_buffer_span(draw.vertex_buffers[&0].gpu_address),
+                        Some((vb_buf.handle, 16))
+                    );
+                    let pass = build_draw_render_pass_info(draw);
+                    assert_eq!(pass.render_target_width, 8);
+                    assert_eq!(pass.render_target_height, 8);
+                    assert_eq!(pass.colors[0].texture, rt.handle);
+                }
+                other => panic!("expected MetalOp::Draw, got {other:?}"),
+            }
+        }
 
         list.close();
         metal.execute(&[&list]);
