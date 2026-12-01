@@ -33,6 +33,7 @@ pub const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
 pub const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 pub const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 pub const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
+const E_GAMERUNTIME_INVALID_HANDLE: HRESULT = 0x8924_010C_u32 as i32;
 pub const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
 pub const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 pub const E_NOT_SUFFICIENT_BUFFER: HRESULT = 0x8007_007A_u32 as i32;
@@ -461,14 +462,20 @@ pub fn XTaskQueueCreateComposite(
 }
 
 pub fn XTaskQueueDuplicateHandle(handle: *const Queue, out: *mut *const Queue) -> HRESULT {
-    match queue(handle) {
-        Some(queue) if !out.is_null() => {
-            // SAFETY: checked non-null.
-            unsafe { out.write(Arc::into_raw(queue)) };
-            S_OK
-        }
-        _ => E_INVALIDARG,
+    if out.is_null() {
+        return E_POINTER;
     }
+    // SAFETY: checked non-null. A failed duplicate leaves a null handle.
+    unsafe { out.write(std::ptr::null()) };
+    if handle.is_null() {
+        return E_GAMERUNTIME_INVALID_HANDLE;
+    }
+    let Some(queue) = queue(handle) else {
+        return E_GAMERUNTIME_INVALID_HANDLE;
+    };
+    // SAFETY: checked non-null.
+    unsafe { out.write(Arc::into_raw(queue)) };
+    S_OK
 }
 
 pub fn XTaskQueueCloseHandle(handle: *const Queue) {
@@ -1514,6 +1521,27 @@ mod tests {
         assert_eq!(RAN.load(Ordering::SeqCst), 5);
         assert!(!slot::<Dispatch>(0x80)(this, q, COMPLETION, 0));
         slot::<Close>(0x88)(this, q);
+    }
+
+    #[test]
+    fn duplicate_handle_requires_a_queue_and_an_output_slot() {
+        let mut original = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut original), S_OK);
+        assert_eq!(XTaskQueueDuplicateHandle(original, std::ptr::null_mut()), E_POINTER);
+
+        let mut duplicate = original;
+        assert_eq!(
+            XTaskQueueDuplicateHandle(std::ptr::null(), &mut duplicate),
+            E_GAMERUNTIME_INVALID_HANDLE
+        );
+        assert!(duplicate.is_null());
+        assert_eq!(XTaskQueueDuplicateHandle(original, &mut duplicate), S_OK);
+        XTaskQueueCloseHandle(original);
+
+        let mut port = std::ptr::null();
+        assert_eq!(XTaskQueueGetPort(duplicate, WORK, &mut port), S_OK);
+        assert!(!port.is_null());
+        XTaskQueueCloseHandle(duplicate);
     }
 
     /// A provider that schedules its work and returns a u64 result.
