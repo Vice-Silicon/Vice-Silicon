@@ -252,25 +252,17 @@ pub(crate) fn copy_all(runs: &[(usize, usize, usize)]) {
         }
     }
     drop(dirty);
-    // What the sources view, gathered under each source heap's lock, then
-    // put down under each destination heap's: no two heaps' locks at once.
-    let mut moved: Vec<Option<Handle>> = Vec::with_capacity(runs.iter().map(|r| r.2).sum());
+    // What the sources view, put down beside the copies. No source lies in
+    // a heap written here (else the runs went one at a time above), so each
+    // run's are read and written in place, without a list of them all and
+    // one of each run's (a host heap sync's copy is thousands of runs of
+    // one descriptor).
     for (&(_, _, n), (from, to)) in runs.iter().zip(&at) {
-        match (from, to) {
-            (Some((f, i)), Some(_)) => moved.extend(f.resources.range(*i, n).into_iter().map(Some)),
-            _ => moved.extend(std::iter::repeat_n(None, n)),
-        }
-    }
-    let mut k = 0;
-    for (&(_, _, n), (from, to)) in runs.iter().zip(&at) {
-        if let (Some(_), Some((t, j))) = (from, to) {
-            for (slot, handle) in (*j..*j + n).zip(&moved[k..k + n]) {
-                if let Some(handle) = handle {
-                    t.resources.set(slot, *handle);
-                }
+        if let (Some((f, i)), Some((t, j))) = (from, to) {
+            for k in 0..n {
+                t.resources.set(j + k, f.resources.get(i + k));
             }
         }
-        k += n;
     }
 }
 
