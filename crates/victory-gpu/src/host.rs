@@ -8936,6 +8936,9 @@ impl Meter {
             crate::twin::log(report_frames);
             crate::census::log(report_frames);
             crate::draw::table_memo_line(report_frames);
+            if let Some(line) = crate::list::defer_line(report_frames) {
+                tracing::info!("{line}");
+            }
             // How long the threads that ran held work were held by it: a
             // title thread waits there instead of going on with its frame.
             let ms = |us: u64| us as f64 / 1e3 / report_frames;

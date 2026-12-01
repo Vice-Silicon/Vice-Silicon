@@ -141,6 +141,11 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         title_submits();
+        // Lists recorded for a later translation are translated before the
+        // queues' lock is taken: the translation may want it.
+        for &l in lists {
+            crate::list::settle(l);
+        }
         let mut held = held_for(Why::Submission);
         let entered = std::time::Instant::now();
         for &l in lists {
