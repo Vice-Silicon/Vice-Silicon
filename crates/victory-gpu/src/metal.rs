@@ -3,23 +3,38 @@
 //! Under Wine on macOS, talks to Metal via `winemetal` (DXMT's builtin DLL),
 //! enabling zero-copy title buffers (`newBufferWithBytesNoCopy`) on Apple Silicon unified memory.
 
-use std::sync::{Mutex, OnceLock};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
 use victory_metal::render::{
     self as rm, Chain, ColorAttachment, DepthAttachment, RenderPassInfo, StencilAttachment,
 };
 use victory_metal::{
     CmdBase, CmdCopyBuffer, CmdCopyBufferToTexture, CmdCopyTextureToBuffer,
-    CmdCopyTextureToTexture, CmdFillBuffer, CmdMemoryBarrier, CommandBufferStatus, DescriptorEntry,
-    Handle, Origin, STORAGE_PRIVATE, STORAGE_SHARED, SamplerInfo, Size, TextureInfo, Winemetal,
-    blit, compute, scope, texture_type, texture_usage,
+    CmdCopyTextureToTexture, CmdDispatch, CmdDispatchIndirect, CmdFillBuffer, CmdMemoryBarrier,
+    CmdSetBuffer, CmdSetPso, CmdUseResource, CommandBufferStatus, DescriptorEntry, Handle, Msc,
+    Origin, Purpose, STORAGE_PRIVATE, STORAGE_SHARED, SamplerInfo, Size, TextureInfo, USAGE_READ,
+    USAGE_WRITE, Winemetal, bind, blit, compute, scope, texture_type, texture_usage,
+};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D_ROOT_SIGNATURE_VERSION_1_1, D3D12_COMPARISON_FUNC, D3D12_DESCRIPTOR_RANGE_FLAGS,
+    D3D12_DESCRIPTOR_RANGE_TYPE, D3D12_DESCRIPTOR_RANGE1, D3D12_FILTER, D3D12_ROOT_CONSTANTS,
+    D3D12_ROOT_DESCRIPTOR_FLAGS, D3D12_ROOT_DESCRIPTOR_TABLE1, D3D12_ROOT_DESCRIPTOR1,
+    D3D12_ROOT_PARAMETER_TYPE, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER1, D3D12_ROOT_PARAMETER1_0,
+    D3D12_ROOT_SIGNATURE_DESC1, D3D12_ROOT_SIGNATURE_FLAGS, D3D12_SHADER_VISIBILITY,
+    D3D12_STATIC_BORDER_COLOR, D3D12_STATIC_SAMPLER_DESC, D3D12_TEXTURE_ADDRESS_MODE,
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC, D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0,
 };
 use crate::backend::{
-    BackendKind, BufferState, ClearRect, DescriptorHeapKind, HostBackend, HostCommands,
-    HostDescriptors, HostExecution, HostGpu, HostMemory, HostRenderTargets, HostTextures,
-    SamplerDesc, SrvDesc, SrvView, TextureBox, TextureCopyLocation, TextureFootprint,
-    TextureState, TitleBuffer, UavDesc, UavView,
+    BackendKind, BufferState, ClearRect, DescriptorHeapKind, GraphicsPipelineDesc,
+    GraphicsPipelineStages, HostBackend, HostCommands, HostCompute, HostDescriptors,
+    HostExecution, HostGpu, HostMemory, HostPipelines, HostRenderTargets, HostTextures,
+    InputElementDesc, SamplerDesc, SrvDesc, SrvView, TextureBox, TextureCopyLocation,
+    TextureFootprint, TextureState, TitleBuffer, UavDesc, UavView,
 };
 use crate::host::MeshSupport;
+
+type BufferVaRegistry = Arc<Mutex<HashMap<Handle, (u64, u64)>>>;
 
 /// A host buffer allocated or wrapped by Metal.
 pub(crate) struct MetalBuffer {
@@ -28,6 +43,7 @@ pub(crate) struct MetalBuffer {
     pub(crate) gpu_address: u64,
     pub(crate) size: u64,
     pub(crate) cpu_ptr: *mut u8,
+    registry: Option<BufferVaRegistry>,
 }
 
 impl std::fmt::Debug for MetalBuffer {
@@ -44,6 +60,11 @@ impl std::fmt::Debug for MetalBuffer {
 impl Drop for MetalBuffer {
     fn drop(&mut self) {
         if self.handle != 0 {
+            if let Some(reg) = &self.registry {
+                reg.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.handle);
+            }
             // SAFETY: releasing our winemetal buffer handle.
             unsafe { (self.wm.NSObject_release)(self.handle) };
         }
@@ -67,6 +88,12 @@ pub(crate) struct MetalResidency {
 /// A quiet token holding off Metal submissions while active.
 pub(crate) struct MetalQuiet<'a> {
     _host: &'a MetalHost,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MetalRootArg {
+    Constants(Vec<u32>),
+    GpuAddress(u64),
 }
 
 #[derive(Debug, Clone)]
@@ -124,18 +151,36 @@ enum MetalOp {
     MemoryBarrier {
         scope: u8,
     },
+    Dispatch {
+        pipeline: MetalPipelineState,
+        roots: BTreeMap<u32, MetalRootArg>,
+        resource_heap: Handle,
+        sampler_heap: Handle,
+        groups: [u32; 3],
+        indirect: Option<(Handle, u64)>,
+    },
 }
 
 impl MetalOp {
-    fn retained_handles(&self) -> (Handle, Handle) {
+    fn retained_handles(&self) -> (Handle, Handle, Handle) {
         match self {
             Self::CopyBuffer { src, dst, .. }
             | Self::CopyBufferToTexture { src, dst, .. }
             | Self::CopyTextureToBuffer { src, dst, .. }
-            | Self::CopyTextureToTexture { src, dst, .. } => (*src, *dst),
-            Self::FillBuffer { buffer, .. } => (*buffer, 0),
-            Self::RenderPassClear { target, .. } => (*target, 0),
-            Self::MemoryBarrier { .. } => (0, 0),
+            | Self::CopyTextureToTexture { src, dst, .. } => (*src, *dst, 0),
+            Self::FillBuffer { buffer, .. } => (*buffer, 0, 0),
+            Self::RenderPassClear { target, .. } => (*target, 0, 0),
+            Self::MemoryBarrier { .. } => (0, 0, 0),
+            Self::Dispatch {
+                resource_heap,
+                sampler_heap,
+                indirect,
+                ..
+            } => (
+                *resource_heap,
+                *sampler_heap,
+                indirect.map_or(0, |(buf, _)| buf),
+            ),
         }
     }
 }
@@ -148,6 +193,12 @@ struct MetalListState {
     dsv: Option<MetalDepthStencilView>,
     resource_heap: Handle,
     sampler_heap: Handle,
+    #[allow(dead_code)]
+    compute_root: Option<MetalRootSignature>,
+    compute_pipeline: Option<MetalPipelineState>,
+    compute_roots: BTreeMap<u32, MetalRootArg>,
+    #[allow(dead_code)]
+    graphics_pipeline: Option<MetalPipelineState>,
 }
 
 /// Command list recorded for Metal execution.
@@ -229,9 +280,10 @@ impl Drop for MetalList {
             )
         };
         for op in ops {
-            let (h0, h1) = op.retained_handles();
+            let (h0, h1, h2) = op.retained_handles();
             self.release(h0);
             self.release(h1);
+            self.release(h2);
         }
         for rtv in rtvs {
             self.release(rtv.texture);
@@ -260,6 +312,684 @@ pub(crate) enum MetalIndirectKind {
 pub(crate) struct MetalCommandSignature {
     pub(crate) kind: MetalIndirectKind,
     pub(crate) byte_stride: u32,
+}
+
+/// Errors produced when parsing a root signature or compiling a Metal PSO.
+#[derive(Debug, Clone)]
+pub(crate) enum MetalPipelineError {
+    InvalidRootSignature(&'static str),
+    Unsupported(String),
+    Compile(String),
+}
+
+impl std::fmt::Display for MetalPipelineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidRootSignature(msg) => write!(f, "invalid Metal root signature: {msg}"),
+            Self::Unsupported(msg) => write!(f, "unsupported Metal pipeline configuration: {msg}"),
+            Self::Compile(msg) => write!(f, "Metal pipeline compilation failed: {msg}"),
+        }
+    }
+}
+
+struct MetalRootSignatureInner {
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
+    params: Box<[D3D12_ROOT_PARAMETER1]>,
+    _ranges: Vec<Box<[D3D12_DESCRIPTOR_RANGE1]>>,
+    samplers: Box<[D3D12_STATIC_SAMPLER_DESC]>,
+}
+
+// SAFETY: pointer fields inside `params` address immutable heap-allocated slices
+// owned by `MetalRootSignatureInner` that never move or mutate after creation.
+unsafe impl Send for MetalRootSignatureInner {}
+// SAFETY: inner descriptor range slices are immutable after construction.
+unsafe impl Sync for MetalRootSignatureInner {}
+
+/// Parsed root signature and top-level argument buffer layout for Metal.
+#[derive(Clone)]
+pub(crate) struct MetalRootSignature {
+    inner: Arc<MetalRootSignatureInner>,
+}
+
+impl std::fmt::Debug for MetalRootSignature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetalRootSignature")
+            .field("params", &self.inner.params.len())
+            .field("static_samplers", &self.inner.samplers.len())
+            .finish()
+    }
+}
+
+impl MetalRootSignature {
+    /// Returns `(byte_offset, byte_size)` for each root parameter in top-level
+    /// Metal argument-buffer layout order (constants 4-byte aligned, addresses 8-byte aligned).
+    pub(crate) fn layout(&self) -> Vec<(u64, u64)> {
+        let mut at = 0u64;
+        self.inner
+            .params
+            .iter()
+            .map(|p| {
+                let (align, size) = if p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS
+                {
+                    // SAFETY: `p.ParameterType` selects the `Constants` union field.
+                    let n = unsafe { p.Anonymous.Constants.Num32BitValues };
+                    (4u64, 4 * u64::from(n))
+                } else {
+                    (8u64, 8u64)
+                };
+                at = at.next_multiple_of(align);
+                let here = at;
+                at += size;
+                (here, size)
+            })
+            .collect()
+    }
+
+    /// Top-level argument buffer offset where the static sampler table pointer
+    /// is appended, or `None` when the root signature declares no static samplers.
+    pub(crate) fn static_sampler_table_offset(&self) -> Option<u64> {
+        if self.inner.samplers.is_empty() {
+            return None;
+        }
+        let end = self.layout().last().map_or(0, |&(at, size)| at + size);
+        Some(end.next_multiple_of(8))
+    }
+
+    /// Total 8-byte-aligned size of the top-level argument buffer for this signature.
+    pub(crate) fn args_len(&self) -> u64 {
+        let args_end = self.layout().last().map_or(0, |&(at, size)| at + size);
+        let sampler_end = self.static_sampler_table_offset().map_or(0, |at| at + 8);
+        args_end.max(sampler_end).next_multiple_of(8).max(8)
+    }
+
+    fn as_d3d12_desc(&self) -> D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: self.inner.params.len() as u32,
+                    pParameters: self.inner.params.as_ptr().cast_mut(),
+                    NumStaticSamplers: self.inner.samplers.len() as u32,
+                    pStaticSamplers: self.inner.samplers.as_ptr().cast_mut(),
+                    Flags: self.inner.flags,
+                },
+            },
+        }
+    }
+}
+
+type StaticSamplerTable = (u64, u64, Handle, Vec<Handle>);
+
+struct MetalPipelineStateInner {
+    wm: &'static Winemetal,
+    is_graphics: bool,
+    compute_pso: Handle,
+    graphics_pso: Handle,
+    threads: [u64; 3],
+    args: Vec<(u64, u64)>,
+    args_len: u64,
+    static_samplers: Option<StaticSamplerTable>,
+    vertex_fn: Handle,
+    fragment_fn: Handle,
+    object_fn: Handle,
+    #[allow(dead_code)]
+    dsso_info: Option<rm::DepthStencilInfo>,
+    #[allow(dead_code)]
+    topology_type: i32,
+    #[allow(dead_code)]
+    sample_count: u32,
+}
+
+impl Drop for MetalPipelineStateInner {
+    fn drop(&mut self) {
+        // SAFETY: releasing retained winemetal pipeline, shader, and sampler handles
+        // owned by this pipeline state.
+        unsafe {
+            for h in [
+                self.compute_pso,
+                self.graphics_pso,
+                self.vertex_fn,
+                self.fragment_fn,
+                self.object_fn,
+            ] {
+                if h != 0 {
+                    (self.wm.NSObject_release)(h);
+                }
+            }
+            if let Some((_, _, table_buf, samplers)) = &self.static_samplers {
+                if *table_buf != 0 {
+                    (self.wm.NSObject_release)(*table_buf);
+                }
+                for &sampler in samplers {
+                    if sampler != 0 {
+                        (self.wm.NSObject_release)(sampler);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Compiled compute or graphics pipeline state for [`MetalHost`].
+#[derive(Clone)]
+pub(crate) struct MetalPipelineState {
+    inner: Arc<MetalPipelineStateInner>,
+}
+
+impl std::fmt::Debug for MetalPipelineState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetalPipelineState")
+            .field("is_graphics", &self.inner.is_graphics)
+            .field("compute_pso", &self.inner.compute_pso)
+            .field("graphics_pso", &self.inner.graphics_pso)
+            .field("threads", &self.inner.threads)
+            .field("args_len", &self.inner.args_len)
+            .finish()
+    }
+}
+
+fn read_le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let chunk: [u8; 4] = bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_le_bytes(chunk))
+}
+
+fn decode_standard_root_signature(blob: &[u8]) -> Option<Vec<u32>> {
+    const VRS1_MAGIC: u32 = u32::from_le_bytes(*b"VRS1");
+    let part = if blob.starts_with(b"DXBC") {
+        let part_count = read_le_u32(blob, 28)? as usize;
+        (0..part_count.min(64)).find_map(|i| {
+            let at = read_le_u32(blob, 32 + 4 * i)? as usize;
+            if blob.get(at..at + 4)? != b"RTS0" {
+                return None;
+            }
+            let size = read_le_u32(blob, at + 4)? as usize;
+            blob.get(at + 8..at + 8 + size)
+        })?
+    } else {
+        blob
+    };
+    let version = read_le_u32(part, 0)?;
+    if !(1..=3).contains(&version) {
+        return None;
+    }
+    let (count, params_at, samplers, samplers_at, flags) = (
+        read_le_u32(part, 4)?,
+        read_le_u32(part, 8)?,
+        read_le_u32(part, 12)?,
+        read_le_u32(part, 16)?,
+        read_le_u32(part, 20)?,
+    );
+    let mut words = vec![VRS1_MAGIC, flags, count, samplers];
+    for i in 0..count as usize {
+        let at = (params_at as usize).checked_add(12 * i)?;
+        let kind = read_le_u32(part, at)?;
+        let visibility = read_le_u32(part, at + 4)?;
+        let payload = read_le_u32(part, at + 8)? as usize;
+        words.extend([kind, visibility]);
+        match D3D12_ROOT_PARAMETER_TYPE(kind as i32) {
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                let n = read_le_u32(part, payload)?;
+                let ranges = read_le_u32(part, payload + 4)? as usize;
+                words.push(n);
+                for k in 0..n as usize {
+                    if version == 1 {
+                        let r_at = ranges.checked_add(20 * k)?;
+                        words.extend([
+                            read_le_u32(part, r_at)?,
+                            read_le_u32(part, r_at + 4)?,
+                            read_le_u32(part, r_at + 8)?,
+                            read_le_u32(part, r_at + 12)?,
+                            0,
+                            read_le_u32(part, r_at + 16)?,
+                        ]);
+                    } else {
+                        let r_at = ranges.checked_add(24 * k)?;
+                        words.extend([
+                            read_le_u32(part, r_at)?,
+                            read_le_u32(part, r_at + 4)?,
+                            read_le_u32(part, r_at + 8)?,
+                            read_le_u32(part, r_at + 12)?,
+                            read_le_u32(part, r_at + 16)?,
+                            read_le_u32(part, r_at + 20)?,
+                        ]);
+                    }
+                }
+            }
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                words.extend([
+                    read_le_u32(part, payload)?,
+                    read_le_u32(part, payload + 4)?,
+                    read_le_u32(part, payload + 8)?,
+                ]);
+            }
+            _ => {
+                words.extend([
+                    read_le_u32(part, payload)?,
+                    read_le_u32(part, payload + 4)?,
+                    if version == 1 {
+                        0
+                    } else {
+                        read_le_u32(part, payload + 8)?
+                    },
+                ]);
+            }
+        }
+    }
+    let sampler_stride = if version == 3 { 56 } else { 52 };
+    for i in 0..samplers as usize {
+        let s_at = (samplers_at as usize).checked_add(sampler_stride * i)?;
+        for k in 0..13 {
+            words.push(read_le_u32(part, s_at + 4 * k)?);
+        }
+    }
+    Some(words)
+}
+
+fn parse_root_signature(blob: &[u8]) -> Result<MetalRootSignature, MetalPipelineError> {
+    const VRS1_MAGIC: u32 = u32::from_le_bytes(*b"VRS1");
+    let words: Vec<u32> = if blob.starts_with(b"VRS1") {
+        if !blob.len().is_multiple_of(4) {
+            return Err(MetalPipelineError::InvalidRootSignature(
+                "unaligned VRS1 root signature blob",
+            ));
+        }
+        blob.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
+            .collect()
+    } else {
+        decode_standard_root_signature(blob)
+            .ok_or(MetalPipelineError::InvalidRootSignature("unrecognized DXBC/RTS0 root signature"))?
+    };
+
+    let mut it = words.into_iter();
+    if it.next() != Some(VRS1_MAGIC) {
+        return Err(MetalPipelineError::InvalidRootSignature("bad root signature magic"));
+    }
+    let flags = D3D12_ROOT_SIGNATURE_FLAGS(
+        it.next()
+            .ok_or(MetalPipelineError::InvalidRootSignature("truncated root flags"))? as i32,
+    );
+    let nparams = it
+        .next()
+        .ok_or(MetalPipelineError::InvalidRootSignature("truncated param count"))?;
+    let nsamplers = it
+        .next()
+        .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler count"))?;
+
+    let mut params = Vec::with_capacity(nparams as usize);
+    let mut ranges: Vec<Box<[D3D12_DESCRIPTOR_RANGE1]>> = Vec::new();
+    for _ in 0..nparams {
+        let kind = D3D12_ROOT_PARAMETER_TYPE(
+            it.next()
+                .ok_or(MetalPipelineError::InvalidRootSignature("truncated param type"))?
+                as i32,
+        );
+        let vis = D3D12_SHADER_VISIBILITY(
+            it.next()
+                .ok_or(MetalPipelineError::InvalidRootSignature("truncated visibility"))?
+                as i32,
+        );
+        let anon = match kind {
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                let count = it
+                    .next()
+                    .ok_or(MetalPipelineError::InvalidRootSignature("truncated table count"))?;
+                let mut table = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    table.push(D3D12_DESCRIPTOR_RANGE1 {
+                        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE(
+                            it.next().ok_or(MetalPipelineError::InvalidRootSignature(
+                                "truncated range type",
+                            ))? as i32,
+                        ),
+                        NumDescriptors: it.next().ok_or(
+                            MetalPipelineError::InvalidRootSignature("truncated range count"),
+                        )?,
+                        BaseShaderRegister: it.next().ok_or(
+                            MetalPipelineError::InvalidRootSignature("truncated range register"),
+                        )?,
+                        RegisterSpace: it.next().ok_or(
+                            MetalPipelineError::InvalidRootSignature("truncated range space"),
+                        )?,
+                        Flags: D3D12_DESCRIPTOR_RANGE_FLAGS(
+                            it.next().ok_or(MetalPipelineError::InvalidRootSignature(
+                                "truncated range flags",
+                            ))? as i32,
+                        ),
+                        OffsetInDescriptorsFromTableStart: it.next().ok_or(
+                            MetalPipelineError::InvalidRootSignature("truncated range offset"),
+                        )?,
+                    });
+                }
+                let boxed = table.into_boxed_slice();
+                let ptr = boxed.as_ptr().cast_mut();
+                ranges.push(boxed);
+                D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                        NumDescriptorRanges: count,
+                        pDescriptorRanges: ptr,
+                    },
+                }
+            }
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: it.next().ok_or(MetalPipelineError::InvalidRootSignature(
+                        "truncated constant register",
+                    ))?,
+                    RegisterSpace: it.next().ok_or(MetalPipelineError::InvalidRootSignature(
+                        "truncated constant space",
+                    ))?,
+                    Num32BitValues: it.next().ok_or(MetalPipelineError::InvalidRootSignature(
+                        "truncated constant count",
+                    ))?,
+                },
+            },
+            _ => D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: it.next().ok_or(MetalPipelineError::InvalidRootSignature(
+                        "truncated view register",
+                    ))?,
+                    RegisterSpace: it.next().ok_or(MetalPipelineError::InvalidRootSignature(
+                        "truncated view space",
+                    ))?,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAGS(
+                        it.next().ok_or(MetalPipelineError::InvalidRootSignature(
+                            "truncated view flags",
+                        ))? as i32,
+                    ),
+                },
+            },
+        };
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: kind,
+            Anonymous: anon,
+            ShaderVisibility: vis,
+        });
+    }
+
+    let mut samplers = Vec::with_capacity(nsamplers as usize);
+    for _ in 0..nsamplers {
+        let filter = it
+            .next()
+            .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler filter"))?;
+        let address_u = it
+            .next()
+            .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler U"))?;
+        let address_v = it
+            .next()
+            .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler V"))?;
+        let address_w = it
+            .next()
+            .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler W"))?;
+        let mip_lod_bias = f32::from_bits(
+            it.next()
+                .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler bias"))?,
+        );
+        let max_anisotropy = it
+            .next()
+            .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler aniso"))?;
+        let comparison_func = it
+            .next()
+            .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler cmp"))?;
+        let border_color = it
+            .next()
+            .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler border"))?;
+        let min_lod = f32::from_bits(
+            it.next()
+                .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler min lod"))?,
+        );
+        let max_lod = f32::from_bits(
+            it.next()
+                .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler max lod"))?,
+        );
+        let shader_register = it
+            .next()
+            .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler reg"))?;
+        let register_space = it
+            .next()
+            .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler space"))?;
+        let shader_visibility = it
+            .next()
+            .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler vis"))?;
+        samplers.push(D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER(filter as i32),
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE(address_u as i32),
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE(address_v as i32),
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE(address_w as i32),
+            MipLODBias: mip_lod_bias,
+            MaxAnisotropy: max_anisotropy,
+            ComparisonFunc: D3D12_COMPARISON_FUNC(comparison_func as i32),
+            BorderColor: D3D12_STATIC_BORDER_COLOR(border_color as i32),
+            MinLOD: min_lod,
+            MaxLOD: max_lod,
+            ShaderRegister: shader_register,
+            RegisterSpace: register_space,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY(shader_visibility as i32),
+        });
+    }
+
+    Ok(MetalRootSignature {
+        inner: Arc::new(MetalRootSignatureInner {
+            flags,
+            params: params.into_boxed_slice(),
+            _ranges: ranges,
+            samplers: samplers.into_boxed_slice(),
+        }),
+    })
+}
+
+fn pack_argument_buffer(
+    cpu: *mut u8,
+    len: u64,
+    pipeline: &MetalPipelineState,
+    roots: &BTreeMap<u32, MetalRootArg>,
+    mut lookup_buffer: impl FnMut(u64) -> Option<Handle>,
+    used: &mut Vec<(Handle, u32)>,
+) {
+    if cpu.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: `cpu` points to a newly allocated shared Metal buffer of `len` bytes.
+    unsafe { std::ptr::write_bytes(cpu, 0, len as usize) };
+    if let Some((offset, va, table_buf, _)) = &pipeline.inner.static_samplers
+        && offset + 8 <= len
+    {
+        // SAFETY: `offset + 8 <= len` guarantees write fits within the argument buffer.
+        unsafe { cpu.add(*offset as usize).cast::<u64>().write_unaligned(*va) };
+        if *table_buf != 0 {
+            used.push((*table_buf, USAGE_READ));
+        }
+    }
+    for (&slot, arg) in roots {
+        let Some(&(offset, size)) = pipeline.inner.args.get(slot as usize) else {
+            continue;
+        };
+        if offset + size > len {
+            continue;
+        }
+        match arg {
+            MetalRootArg::Constants(words) => {
+                let n = words.len().min(size as usize / 4);
+                if n > 0 {
+                    // SAFETY: `offset + n * 4 <= offset + size <= len` fits inside `cpu`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            words.as_ptr().cast::<u8>(),
+                            cpu.add(offset as usize),
+                            n * 4,
+                        );
+                    }
+                }
+            }
+            MetalRootArg::GpuAddress(va) => {
+                if size >= 8 {
+                    // SAFETY: `offset + 8 <= offset + size <= len` fits inside `cpu`.
+                    unsafe { cpu.add(offset as usize).cast::<u64>().write_unaligned(*va) };
+                    if let Some(handle) = lookup_buffer(*va) {
+                        used.push((handle, USAGE_READ | USAGE_WRITE));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn static_sampler_to_desc(sampler: &D3D12_STATIC_SAMPLER_DESC) -> SamplerDesc {
+    let border_color = match sampler.BorderColor.0 {
+        0 => [0.0, 0.0, 0.0, 0.0],
+        1 => [0.0, 0.0, 0.0, 1.0],
+        _ => [1.0, 1.0, 1.0, 1.0],
+    };
+    SamplerDesc {
+        filter: sampler.Filter.0,
+        address_u: sampler.AddressU.0,
+        address_v: sampler.AddressV.0,
+        address_w: sampler.AddressW.0,
+        mip_lod_bias: sampler.MipLODBias,
+        max_anisotropy: sampler.MaxAnisotropy,
+        comparison_func: sampler.ComparisonFunc.0,
+        border_color,
+        min_lod: sampler.MinLOD,
+        max_lod: sampler.MaxLOD,
+    }
+}
+
+fn metal_blend_factor(factor: i32, alpha: bool) -> u32 {
+    // MTLBlendFactor: 0=Zero, 1=One, 2=SrcColor, 3=1-SrcColor, 4=SrcAlpha,
+    // 5=1-SrcAlpha, 6=DstColor, 7=1-DstColor, 8=DstAlpha, 9=1-DstAlpha,
+    // 10=SrcAlphaSaturated, 11=BlendColor, 12=1-BlendColor, 13=BlendAlpha, 14=1-BlendAlpha,
+    // 15=Source1Color, 16=1-Source1Color, 17=Source1Alpha, 18=1-Source1Alpha.
+    match factor {
+        1 => 0,
+        2 => 1,
+        3 => if alpha { 4 } else { 2 },
+        4 => if alpha { 5 } else { 3 },
+        5 => 4,
+        6 => 5,
+        7 => 8,
+        8 => 9,
+        9 => if alpha { 8 } else { 6 },
+        10 => if alpha { 9 } else { 7 },
+        11 => 10,
+        14 => if alpha { 13 } else { 11 },
+        15 => if alpha { 14 } else { 12 },
+        16 => 15,
+        17 => 16,
+        18 => 17,
+        19 => 18,
+        _ => 1,
+    }
+}
+
+fn metal_blend_op(op: i32) -> u32 {
+    // MTLBlendOperation: 0=Add, 1=Subtract, 2=ReverseSubtract, 3=Min, 4=Max.
+    match op {
+        2 => 1,
+        3 => 2,
+        4 => 3,
+        5 => 4,
+        _ => 0,
+    }
+}
+
+fn metal_color_mask(write_mask: u8) -> u32 {
+    let mut out = 0u32;
+    if write_mask & 1 != 0 {
+        out |= 8; // Red
+    }
+    if write_mask & 2 != 0 {
+        out |= 4; // Green
+    }
+    if write_mask & 4 != 0 {
+        out |= 2; // Blue
+    }
+    if write_mask & 8 != 0 {
+        out |= 1; // Alpha
+    }
+    out
+}
+
+fn metal_compare_function(func: i32) -> u8 {
+    // D3D12_COMPARISON_FUNC 1..=8 -> MTLCompareFunction 0..=7.
+    (func - 1).clamp(0, 7) as u8
+}
+
+fn metal_stencil_op(op: i32) -> u8 {
+    // D3D12_STENCIL_OP 1..=8 -> MTLStencilOperation 0..=7.
+    (op - 1).clamp(0, 7) as u8
+}
+
+fn metal_topology_class(topology_type: i32) -> u32 {
+    // D3D12_PRIMITIVE_TOPOLOGY_TYPE: 1=Point, 2=Line, 3=Triangle, 4=Patch.
+    match topology_type {
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        _ => 0,
+    }
+}
+
+fn metal_vertex_format(dxgi_format: u32) -> u32 {
+    // MTLVertexFormat constants matching D3D12 input elements.
+    match dxgi_format {
+        2 => 31,  // R32G32B32A32_FLOAT -> Float4
+        3 => 36,  // R32G32B32A32_UINT -> UInt4
+        4 => 40,  // R32G32B32A32_SINT -> Int4
+        6 => 30,  // R32G32B32_FLOAT -> Float3
+        7 => 35,  // R32G32B32_UINT -> UInt3
+        8 => 39,  // R32G32B32_SINT -> Int3
+        10 => 22, // R16G16B16A16_FLOAT -> Half4
+        11 => 10, // R16G16B16A16_UNORM -> UShort4Normalized
+        12 => 18, // R16G16B16A16_UINT -> UShort4
+        16 => 29, // R32G32_FLOAT -> Float2
+        17 => 34, // R32G32_UINT -> UInt2
+        18 => 38, // R32G32_SINT -> Int2
+        24 => 44, // R10G10B10A2_UNORM -> UInt1010102Normalized
+        28 => 4,  // R8G8B8A8_UNORM -> UChar4Normalized
+        30 => 1,  // R8G8B8A8_UINT -> UChar4
+        35 => 20, // R16G16_FLOAT -> Half2
+        36 => 8,  // R16G16_UNORM -> UShort2Normalized
+        41 => 28, // R32_FLOAT -> Float
+        42 => 33, // R32_UINT -> UInt
+        43 => 37, // R32_SINT -> Int
+        _ => 31,
+    }
+}
+
+fn build_depth_stencil_info(desc: &GraphicsPipelineDesc<'_>) -> rm::DepthStencilInfo {
+    let stencil_face = |face: crate::backend::StencilOpDesc, enabled: bool| -> rm::StencilInfo {
+        if !enabled {
+            return rm::StencilInfo::default();
+        }
+        rm::StencilInfo {
+            stencil_fail_op: metal_stencil_op(face.fail_op),
+            depth_fail_op: metal_stencil_op(face.depth_fail_op),
+            depth_stencil_pass_op: metal_stencil_op(face.pass_op),
+            stencil_compare_function: metal_compare_function(face.func),
+            read_mask: desc.depth_stencil.stencil_read_mask,
+            write_mask: desc.depth_stencil.stencil_write_mask,
+            enabled: true,
+        }
+    };
+    rm::DepthStencilInfo {
+        depth_compare_function: if desc.depth_stencil.depth_enable {
+            metal_compare_function(desc.depth_stencil.depth_func)
+        } else {
+            7 // Always
+        },
+        depth_write_enabled: desc.depth_stencil.depth_enable
+            && desc.depth_stencil.depth_write_mask != 0,
+        front_stencil: stencil_face(
+            desc.depth_stencil.front_face,
+            desc.depth_stencil.stencil_enable,
+        ),
+        back_stencil: stencil_face(
+            desc.depth_stencil.back_face,
+            desc.depth_stencil.stencil_enable,
+        ),
+    }
 }
 
 /// A render-target view pointing at a [`MetalTexture`] subresource.
@@ -444,6 +1174,7 @@ pub(crate) struct MetalHost {
     pub(crate) queue: Handle,
     backend: BackendKind,
     samplers: Mutex<Vec<Handle>>,
+    buffer_vas: BufferVaRegistry,
 }
 
 impl MetalHost {
@@ -466,6 +1197,28 @@ impl MetalHost {
             queue,
             backend: BackendKind::Metal,
             samplers: Mutex::new(Vec::new()),
+            buffer_vas: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    /// Registers a live Metal buffer's `[gpu_address, gpu_address + size)` range.
+    fn register_buffer(&self, handle: Handle, gpu_address: u64, size: u64) {
+        if handle != 0 && gpu_address != 0 {
+            self.buffer_vas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(handle, (gpu_address, gpu_address.saturating_add(size)));
+        }
+    }
+
+    /// Finds the live buffer [`Handle`] containing `gpu_address`, if registered.
+    fn lookup_buffer(&self, gpu_address: u64) -> Option<Handle> {
+        if gpu_address == 0 {
+            return None;
+        }
+        let guard = self.buffer_vas.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().find_map(|(&handle, &(start, end))| {
+            (gpu_address >= start && gpu_address < end).then_some(handle)
         })
     }
 
@@ -473,12 +1226,14 @@ impl MetalHost {
     fn alloc_buffer(&self, size: u64, options: u64) -> Option<MetalBuffer> {
         let len = size.max(1);
         let (handle, gpu_address, cpu_ptr) = self.wm.new_buffer(self.device, len, options)?;
+        self.register_buffer(handle, gpu_address, len);
         Some(MetalBuffer {
             wm: self.wm,
             handle,
             gpu_address,
             size: len,
             cpu_ptr,
+            registry: Some(Arc::clone(&self.buffer_vas)),
         })
     }
 
@@ -660,6 +1415,7 @@ impl HostGpu for MetalHost {
                 };
 
                 let mut blit_chain = Chain::default();
+                let mut transient_buffers: Vec<Handle> = Vec::new();
                 for op in all_ops {
                     match op {
                         MetalOp::CopyBuffer {
@@ -784,12 +1540,117 @@ impl HostGpu for MetalHost {
                                 (self.wm.MTLCommandEncoder_endEncoding)(enc);
                             }
                         }
+                        MetalOp::Dispatch {
+                            pipeline,
+                            roots,
+                            resource_heap,
+                            sampler_heap,
+                            groups,
+                            indirect,
+                        } => {
+                            flush_blit(&mut blit_chain);
+                            if pipeline.inner.compute_pso == 0 {
+                                continue;
+                            }
+                            let arg_len = pipeline.inner.args_len.max(16);
+                            let Some((arg_buf, _arg_va, arg_cpu)) =
+                                self.wm.new_buffer(self.device, arg_len, STORAGE_SHARED)
+                            else {
+                                continue;
+                            };
+                            transient_buffers.push(arg_buf);
+                            let mut used = Vec::new();
+                            pack_argument_buffer(
+                                arg_cpu,
+                                arg_len,
+                                &pipeline,
+                                &roots,
+                                |va| self.lookup_buffer(va),
+                                &mut used,
+                            );
+                            let enc = (self.wm.MTLCommandBuffer_computeCommandEncoder)(cmdbuf, false);
+                            if enc != 0 {
+                                let mut chain = Chain::default();
+                                chain.push(CmdSetPso {
+                                    base: CmdBase::new(compute::SET_PSO),
+                                    pso: pipeline.inner.compute_pso,
+                                    threadgroup_size: Size {
+                                        width: pipeline.inner.threads[0].max(1),
+                                        height: pipeline.inner.threads[1].max(1),
+                                        depth: pipeline.inner.threads[2].max(1),
+                                    },
+                                });
+                                chain.push(CmdSetBuffer {
+                                    base: CmdBase::new(compute::SET_BUFFER),
+                                    buffer: arg_buf,
+                                    offset: 0,
+                                    index: bind::ARGUMENT_BUFFER,
+                                });
+                                if resource_heap != 0 {
+                                    chain.push(CmdSetBuffer {
+                                        base: CmdBase::new(compute::SET_BUFFER),
+                                        buffer: resource_heap,
+                                        offset: 0,
+                                        index: bind::RESOURCE_HEAP,
+                                    });
+                                    chain.push(CmdUseResource {
+                                        base: CmdBase::new(compute::USE_RESOURCE),
+                                        resource: resource_heap,
+                                        usage: USAGE_READ,
+                                    });
+                                }
+                                if sampler_heap != 0 {
+                                    chain.push(CmdSetBuffer {
+                                        base: CmdBase::new(compute::SET_BUFFER),
+                                        buffer: sampler_heap,
+                                        offset: 0,
+                                        index: bind::SAMPLER_HEAP,
+                                    });
+                                    chain.push(CmdUseResource {
+                                        base: CmdBase::new(compute::USE_RESOURCE),
+                                        resource: sampler_heap,
+                                        usage: USAGE_READ,
+                                    });
+                                }
+                                for (res, usage) in used {
+                                    chain.push(CmdUseResource {
+                                        base: CmdBase::new(compute::USE_RESOURCE),
+                                        resource: res,
+                                        usage,
+                                    });
+                                }
+                                match indirect {
+                                    Some((buffer, offset)) => chain.push(CmdDispatchIndirect {
+                                        base: CmdBase::new(compute::DISPATCH_INDIRECT),
+                                        buffer,
+                                        offset,
+                                    }),
+                                    None => chain.push(CmdDispatch {
+                                        base: CmdBase::new(compute::DISPATCH),
+                                        size: Size {
+                                            width: u64::from(groups[0]),
+                                            height: u64::from(groups[1]),
+                                            depth: u64::from(groups[2]),
+                                        },
+                                    }),
+                                }
+                                if let Some(first) = chain.link() {
+                                    (self.wm.MTLComputeCommandEncoder_encodeCommands)(enc, first);
+                                }
+                                (self.wm.MTLCommandEncoder_endEncoding)(enc);
+                            }
+                        }
                     }
                 }
                 flush_blit(&mut blit_chain);
 
                 (self.wm.MTLCommandBuffer_commit)(cmdbuf);
                 (self.wm.MTLCommandBuffer_waitUntilCompleted)(cmdbuf);
+                for buf in transient_buffers {
+                    if buf != 0 {
+                        (self.wm.NSObject_release)(buf);
+                    }
+                }
                 let status = (self.wm.MTLCommandBuffer_status)(cmdbuf);
                 if status != CommandBufferStatus::Completed {
                     let detail = self.wm.command_buffer_error(cmdbuf);
@@ -903,6 +1764,7 @@ impl HostMemory for MetalHost {
                 len as u64,
             )
         }?;
+        self.register_buffer(handle, gpu_address, len as u64);
 
         let buffer = MetalBuffer {
             wm: self.wm,
@@ -910,6 +1772,7 @@ impl HostMemory for MetalHost {
             gpu_address,
             size: len as u64,
             cpu_ptr: address as *mut u8,
+            registry: Some(Arc::clone(&self.buffer_vas)),
         };
 
         Some(TitleBuffer {
@@ -1646,13 +2509,44 @@ impl HostExecution for MetalList {
 
     fn execute_indirect(
         &self,
-        _signature: &Self::CommandSignature,
-        _max_count: u32,
-        _args: &Self::Buffer,
-        _args_offset: u64,
-        _count: Option<(&Self::Buffer, u64)>,
+        signature: &Self::CommandSignature,
+        max_count: u32,
+        args: &Self::Buffer,
+        args_offset: u64,
+        count: Option<(&Self::Buffer, u64)>,
     ) {
-        // Indirect draw/dispatch encoding activates once PSO & root bindings are bound.
+        if signature.kind != MetalIndirectKind::Dispatch
+            || max_count == 0
+            || count.is_some()
+            || args.handle == 0
+        {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return;
+        }
+        let Some(pipeline) = state.compute_pipeline.clone() else {
+            return;
+        };
+        let roots = state.compute_roots.clone();
+        let resource_heap = state.resource_heap;
+        let sampler_heap = state.sampler_heap;
+        let stride = u64::from(signature.byte_stride.max(12));
+        for index in 0..max_count {
+            let offset = args_offset.saturating_add(u64::from(index).saturating_mul(stride));
+            self.retain(resource_heap);
+            self.retain(sampler_heap);
+            self.retain(args.handle);
+            state.ops.push(MetalOp::Dispatch {
+                pipeline: pipeline.clone(),
+                roots: roots.clone(),
+                resource_heap,
+                sampler_heap,
+                groups: [1, 1, 1],
+                indirect: Some((args.handle, offset)),
+            });
+        }
     }
 
     fn resolve_subresource(
@@ -1682,6 +2576,427 @@ impl HostExecution for MetalList {
             dst_slice,
             dst_level,
             dst_origin: Origin::default(),
+        });
+    }
+}
+
+impl MetalHost {
+    fn build_static_sampler_table(
+        &self,
+        root: &MetalRootSignature,
+    ) -> Result<Option<StaticSamplerTable>, MetalPipelineError> {
+        let Some(offset) = root.static_sampler_table_offset() else {
+            return Ok(None);
+        };
+        let count = root.inner.samplers.len();
+        let entry_bytes = size_of::<DescriptorEntry>() as u64;
+        let table_bytes = (count as u64).saturating_mul(entry_bytes).max(entry_bytes);
+        let Some((table_buf, table_va, table_cpu)) =
+            self.wm.new_buffer(self.device, table_bytes, STORAGE_SHARED)
+        else {
+            return Err(MetalPipelineError::Compile(
+                "failed to allocate Metal static sampler table".into(),
+            ));
+        };
+        let mut samplers = Vec::with_capacity(count);
+        for (i, sampler) in root.inner.samplers.iter().enumerate() {
+            let mut info = metal_sampler_info(&static_sampler_to_desc(sampler));
+            // SAFETY: `info` is stack-pinned for synchronous winemetal sampler creation.
+            let handle = unsafe { (self.wm.MTLDevice_newSamplerState)(self.device, &mut info) };
+            if handle == 0 {
+                // SAFETY: clean up previously created handles if sampler creation fails.
+                unsafe {
+                    for s in samplers {
+                        (self.wm.NSObject_release)(s);
+                    }
+                    (self.wm.NSObject_release)(table_buf);
+                }
+                return Err(MetalPipelineError::Compile(
+                    "failed to create static Metal sampler state".into(),
+                ));
+            }
+            samplers.push(handle);
+            let entry = DescriptorEntry::sampler(info.gpu_resource_id, sampler.MipLODBias);
+            // SAFETY: `table_cpu` covers `count` sequential `DescriptorEntry` values.
+            unsafe {
+                table_cpu
+                    .add(i * size_of::<DescriptorEntry>())
+                    .cast::<DescriptorEntry>()
+                    .write_unaligned(entry);
+            }
+        }
+        Ok(Some((offset, table_va, table_buf, samplers)))
+    }
+}
+
+impl HostPipelines for MetalHost {
+    type RootSignature = MetalRootSignature;
+    type PipelineState = MetalPipelineState;
+    type PipelineError = MetalPipelineError;
+
+    fn create_root_signature(&self, blob: &[u8]) -> Result<Self::RootSignature, Self::PipelineError> {
+        parse_root_signature(blob)
+    }
+
+    fn create_compute_pipeline(
+        &self,
+        root: &Self::RootSignature,
+        bytecode: &[u8],
+    ) -> Result<Self::PipelineState, Self::PipelineError> {
+        let msc = Msc::get().ok_or_else(|| {
+            MetalPipelineError::Unsupported(
+                "victorymsc.dll is unavailable for DXIL-to-Metal compute compilation".into(),
+            )
+        })?;
+        let d3d_desc = root.as_d3d12_desc();
+        // SAFETY: `d3d_desc` and the slices inside `root` outlive `msc.convert`.
+        let converted = unsafe {
+            msc.convert(
+                bytecode,
+                c"main",
+                (&raw const d3d_desc).cast(),
+            )
+        }
+        .map_err(MetalPipelineError::Compile)?;
+        let compute_pso = self
+            .wm
+            .compute_pipeline(self.device, &converted.metallib, c"main")
+            .map_err(|err| MetalPipelineError::Compile(err.into()))?;
+        let static_samplers = match self.build_static_sampler_table(root) {
+            Ok(table) => table,
+            Err(err) => {
+                // SAFETY: releasing just-created `compute_pso` on error.
+                unsafe { (self.wm.NSObject_release)(compute_pso) };
+                return Err(err);
+            }
+        };
+        Ok(MetalPipelineState {
+            inner: Arc::new(MetalPipelineStateInner {
+                wm: self.wm,
+                is_graphics: false,
+                compute_pso,
+                graphics_pso: 0,
+                threads: converted.threads().unwrap_or([1, 1, 1]),
+                args: root.layout(),
+                args_len: root.args_len(),
+                static_samplers,
+                vertex_fn: 0,
+                fragment_fn: 0,
+                object_fn: 0,
+                dsso_info: None,
+                topology_type: 0,
+                sample_count: 1,
+            }),
+        })
+    }
+
+    fn create_graphics_pipeline(
+        &self,
+        root: &Self::RootSignature,
+        desc: &GraphicsPipelineDesc<'_>,
+    ) -> Result<Self::PipelineState, Self::PipelineError> {
+        let msc = Msc::get().ok_or_else(|| {
+            MetalPipelineError::Unsupported(
+                "victorymsc.dll is unavailable for DXIL-to-Metal graphics compilation".into(),
+            )
+        })?;
+        let d3d_desc = root.as_d3d12_desc();
+        let sig_ptr = (&raw const d3d_desc).cast();
+
+        let mut params = rm::PipelineParams {
+            device: self.device,
+            samples: desc.sample_count.max(1),
+            topology: metal_topology_class(desc.topology_type),
+            alpha_to_coverage: u32::from(desc.blend.alpha_to_coverage_enable),
+            depth: metal_pixel_format(desc.dsv_format).unwrap_or(0),
+            stencil: if matches!(desc.dsv_format, 20 | 45) {
+                metal_pixel_format(desc.dsv_format).unwrap_or(0)
+            } else {
+                0
+            },
+            ..Default::default()
+        };
+
+        let target_count = (desc.num_render_targets as usize).min(8);
+        for (i, rt) in params.colors.iter_mut().take(target_count).enumerate() {
+            let blend_idx = if desc.blend.independent_blend_enable { i } else { 0 };
+            let b = desc.blend.render_targets[blend_idx];
+            rt.format = metal_pixel_format(desc.rtv_formats[i]).unwrap_or(0);
+            rt.blend = u32::from(b.blend_enable);
+            rt.src_rgb = metal_blend_factor(b.src_blend, false);
+            rt.dst_rgb = metal_blend_factor(b.dst_blend, false);
+            rt.op_rgb = metal_blend_op(b.blend_op);
+            rt.src_alpha = metal_blend_factor(b.src_blend_alpha, true);
+            rt.dst_alpha = metal_blend_factor(b.dst_blend_alpha, true);
+            rt.op_alpha = metal_blend_op(b.blend_op_alpha);
+            rt.mask = metal_color_mask(b.write_mask);
+        }
+
+        let fragment_fn = if desc.ps.is_empty() {
+            0
+        } else {
+            let ps_uses_dual = desc.blend.render_targets[..target_count.max(1)]
+                .iter()
+                .any(|b| matches!(b.src_blend, 16..=19) || matches!(b.dst_blend, 16..=19));
+            // SAFETY: `sig_ptr` points to live `d3d_desc`.
+            let ps_conv = unsafe {
+                if ps_uses_dual && msc.converts_ex() {
+                    msc.convert_ex(desc.ps, c"main", sig_ptr, Purpose::DualSourcePixel)
+                } else {
+                    msc.convert(desc.ps, c"main", sig_ptr)
+                }
+            }
+            .map_err(MetalPipelineError::Compile)?;
+            self.wm
+                .function(self.device, &ps_conv.metallib, c"main")
+                .map_err(|err| MetalPipelineError::Compile(err.into()))?
+        };
+        params.fragment = fragment_fn;
+
+        let mut vertex_fn: Handle = 0;
+        let mut object_fn: Handle = 0;
+        match desc.stages {
+            GraphicsPipelineStages::Vertex { vs, gs, inputs, .. } => {
+                if !gs.is_empty() {
+                    if fragment_fn != 0 {
+                        // SAFETY: cleanup on unsupported geometry path without `convert_ex`.
+                        unsafe { (self.wm.NSObject_release)(fragment_fn) };
+                    }
+                    return Err(MetalPipelineError::Unsupported(
+                        "geometry shaders on Metal graphics pipelines require stage-in linkage"
+                            .into(),
+                    ));
+                }
+                // SAFETY: `sig_ptr` points to live `d3d_desc`.
+                let vs_conv = unsafe { msc.convert(vs, c"main", sig_ptr) }.map_err(|err| {
+                    if fragment_fn != 0 {
+                        // SAFETY: releasing already-created fragment function on error.
+                        unsafe { (self.wm.NSObject_release)(fragment_fn) };
+                    }
+                    MetalPipelineError::Compile(err)
+                })?;
+                vertex_fn = self
+                    .wm
+                    .function(self.device, &vs_conv.metallib, c"main")
+                    .map_err(|err| {
+                        if fragment_fn != 0 {
+                            // SAFETY: releasing already-created fragment function on error.
+                            unsafe { (self.wm.NSObject_release)(fragment_fn) };
+                        }
+                        MetalPipelineError::Compile(err.into())
+                    })?;
+                params.kind = 0;
+                params.vertex = vertex_fn;
+                populate_vertex_layout(&mut params, inputs);
+            }
+            GraphicsPipelineStages::Mesh { ms } => {
+                // SAFETY: `sig_ptr` points to live `d3d_desc`.
+                let ms_conv = unsafe { msc.convert(ms, c"main", sig_ptr) }.map_err(|err| {
+                    if fragment_fn != 0 {
+                        // SAFETY: releasing already-created fragment function on error.
+                        unsafe { (self.wm.NSObject_release)(fragment_fn) };
+                    }
+                    MetalPipelineError::Compile(err)
+                })?;
+                object_fn = self
+                    .wm
+                    .function(self.device, &ms_conv.metallib, c"main")
+                    .map_err(|err| {
+                        if fragment_fn != 0 {
+                            // SAFETY: releasing already-created fragment function on error.
+                            unsafe { (self.wm.NSObject_release)(fragment_fn) };
+                        }
+                        MetalPipelineError::Compile(err.into())
+                    })?;
+                params.kind = 1;
+                params.object = object_fn;
+            }
+        }
+
+        // SAFETY: `self.device` and compiled shader functions are live Metal handles.
+        let graphics_pso = unsafe { msc.render_pipeline(&mut params) }.map_err(|err| {
+            // SAFETY: releasing shader function handles when PSO creation fails.
+            unsafe {
+                for h in [vertex_fn, fragment_fn, object_fn] {
+                    if h != 0 {
+                        (self.wm.NSObject_release)(h);
+                    }
+                }
+            }
+            MetalPipelineError::Compile(err)
+        })?;
+
+        let static_samplers = match self.build_static_sampler_table(root) {
+            Ok(table) => table,
+            Err(err) => {
+                // SAFETY: releasing render pipeline & shader handles when sampler table fails.
+                unsafe {
+                    for h in [graphics_pso, vertex_fn, fragment_fn, object_fn] {
+                        if h != 0 {
+                            (self.wm.NSObject_release)(h);
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        Ok(MetalPipelineState {
+            inner: Arc::new(MetalPipelineStateInner {
+                wm: self.wm,
+                is_graphics: true,
+                compute_pso: 0,
+                graphics_pso,
+                threads: [1, 1, 1],
+                args: root.layout(),
+                args_len: root.args_len(),
+                static_samplers,
+                vertex_fn,
+                fragment_fn,
+                object_fn,
+                dsso_info: Some(build_depth_stencil_info(desc)),
+                topology_type: desc.topology_type,
+                sample_count: desc.sample_count.max(1),
+            }),
+        })
+    }
+}
+
+fn populate_vertex_layout(params: &mut rm::PipelineParams, inputs: &[InputElementDesc<'_>]) {
+    let mut slot_offsets = [0u32; 31];
+    let mut slot_strides = [0u32; 31];
+    let mut slot_used = [false; 31];
+    for (idx, elem) in inputs.iter().enumerate().take(31) {
+        let slot = (elem.input_slot as usize).min(30);
+        let offset = if elem.aligned_byte_offset == u32::MAX {
+            slot_offsets[slot]
+        } else {
+            elem.aligned_byte_offset
+        };
+        let elem_bytes = crate::resource::element(elem.format).map_or(16, |(b, _)| b as u32);
+        slot_offsets[slot] = offset.saturating_add(elem_bytes);
+        slot_strides[slot] = slot_strides[slot].max(slot_offsets[slot]);
+        slot_used[slot] = true;
+        params.attribute[idx] = rm::Attribute {
+            index: idx as u32,
+            format: metal_vertex_format(elem.format),
+            offset,
+            buffer: 6 + slot as u32,
+        };
+        params.attributes = (idx + 1) as u32;
+    }
+    let mut layout_count = 0usize;
+    for (slot, used) in slot_used.iter().enumerate() {
+        if *used && layout_count < 31 {
+            params.layout[layout_count] = rm::Layout {
+                index: 6 + slot as u32,
+                stride: slot_strides[slot],
+                step: 1,
+                rate: 0,
+            };
+            layout_count += 1;
+        }
+    }
+    params.layouts = layout_count as u32;
+}
+
+impl HostCompute for MetalList {
+    type RootSignature = MetalRootSignature;
+    type PipelineState = MetalPipelineState;
+
+    fn set_compute_root_signature(&self, root: &Self::RootSignature) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.closed {
+            state.compute_root = Some(root.clone());
+        }
+    }
+
+    fn set_pipeline_state(&self, pipeline: &Self::PipelineState) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return;
+        }
+        if pipeline.inner.is_graphics {
+            state.graphics_pipeline = Some(pipeline.clone());
+        } else {
+            state.compute_pipeline = Some(pipeline.clone());
+        }
+    }
+
+    fn set_compute_constants(&self, slot: u32, words: &[u32], offset: u32) {
+        if words.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return;
+        }
+        let needed = (offset as usize).saturating_add(words.len());
+        match state.compute_roots.get_mut(&slot) {
+            Some(MetalRootArg::Constants(existing)) => {
+                if existing.len() < needed {
+                    existing.resize(needed, 0);
+                }
+                existing[offset as usize..needed].copy_from_slice(words);
+            }
+            _ => {
+                let mut buf = vec![0u32; needed];
+                buf[offset as usize..needed].copy_from_slice(words);
+                state.compute_roots.insert(slot, MetalRootArg::Constants(buf));
+            }
+        }
+    }
+
+    fn set_compute_cbv(&self, slot: u32, gpu_address: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.closed {
+            state
+                .compute_roots
+                .insert(slot, MetalRootArg::GpuAddress(gpu_address));
+        }
+    }
+
+    fn set_compute_srv(&self, slot: u32, gpu_address: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.closed {
+            state
+                .compute_roots
+                .insert(slot, MetalRootArg::GpuAddress(gpu_address));
+        }
+    }
+
+    fn set_compute_uav(&self, slot: u32, gpu_address: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.closed {
+            state
+                .compute_roots
+                .insert(slot, MetalRootArg::GpuAddress(gpu_address));
+        }
+    }
+
+    fn dispatch(&self, x: u32, y: u32, z: u32) {
+        if x == 0 || y == 0 || z == 0 {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return;
+        }
+        let Some(pipeline) = state.compute_pipeline.clone() else {
+            return;
+        };
+        let roots = state.compute_roots.clone();
+        let resource_heap = state.resource_heap;
+        let sampler_heap = state.sampler_heap;
+        self.retain(resource_heap);
+        self.retain(sampler_heap);
+        state.ops.push(MetalOp::Dispatch {
+            pipeline,
+            roots,
+            resource_heap,
+            sampler_heap,
+            groups: [x, y, z],
+            indirect: None,
         });
     }
 }
@@ -2307,5 +3622,142 @@ mod tests {
                 assert_eq!(px, &[255, 128, 64, 255], "resolved pixel mismatch at ({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn metal_pipelines_and_compute_roundtrip() {
+        let Some(metal) = metal_host() else {
+            return;
+        };
+
+        // Build a VRS1 root signature covering constants, a descriptor table, root CBV,
+        // 4-byte-aligned constants followed by an 8-byte-aligned root UAV.
+        let mut vrs1_words: Vec<u32> = Vec::new();
+        vrs1_words.push(u32::from_le_bytes(*b"VRS1"));
+        vrs1_words.extend([0, 5, 0]); // flags=0, 5 params, 0 samplers
+        // Param 0: 2x 32-bit constants (type 1, visibility 0)
+        vrs1_words.extend([1, 0, 0, 0, 2]);
+        // Param 1: Descriptor table with 1 SRV range (type 0, visibility 0)
+        vrs1_words.extend([0, 0, 1, 0, 4, 0, 0, 0, 0]);
+        // Param 2: Root CBV (type 2, visibility 0)
+        vrs1_words.extend([2, 0, 1, 0, 0]);
+        // Param 3: 1x 32-bit constant (type 1, visibility 0) -> offset 24, size 4
+        vrs1_words.extend([1, 0, 2, 0, 1]);
+        // Param 4: Root UAV (type 4, visibility 0) -> aligned to offset 32, size 8
+        vrs1_words.extend([4, 0, 0, 0, 0]);
+        let vrs1_blob: Vec<u8> = vrs1_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+        let root = metal
+            .create_root_signature(&vrs1_blob)
+            .expect("VRS1 root signature");
+        assert_eq!(
+            root.layout(),
+            vec![(0, 8), (8, 8), (16, 8), (24, 4), (32, 8)]
+        );
+        assert_eq!(root.static_sampler_table_offset(), None);
+        assert_eq!(root.args_len(), 40);
+
+        // Also validate standard RTS0 (version 2) root signature decoding.
+        // Header: version=2, count=1, params_at=24, samplers=0, samplers_at=0, flags=0.
+        // Param 0 at 24 (12 bytes): kind=1 (CONSTANTS), vis=0, payload=36.
+        // Payload at 36: reg=0, space=0, num_32bit_values=3.
+        let rts0_words: [u32; 12] = [2, 1, 24, 0, 0, 0, 1, 0, 36, 0, 0, 3];
+        let rts0_blob: Vec<u8> = rts0_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let rts0_root = metal
+            .create_root_signature(&rts0_blob)
+            .expect("RTS0 root signature");
+        assert_eq!(rts0_root.layout(), vec![(0, 12)]);
+        assert_eq!(rts0_root.args_len(), 16);
+
+        // Without victorymsc.dll loaded in test Wine prefix, invalid DXIL cleanly yields Err
+        // rather than panicking.
+        assert!(metal.create_compute_pipeline(&root, &[0u8; 16]).is_err());
+
+        // Construct a synthetic pipeline carrying `root`'s layout to exercise HostCompute state
+        // tracking, argument-buffer packing into a real shared Metal buffer, and execution.
+        let pso = MetalPipelineState {
+            inner: Arc::new(MetalPipelineStateInner {
+                wm: metal.wm,
+                is_graphics: false,
+                compute_pso: 0,
+                graphics_pso: 0,
+                threads: [8, 1, 1],
+                args: root.layout(),
+                args_len: root.args_len(),
+                static_samplers: None,
+                vertex_fn: 0,
+                fragment_fn: 0,
+                object_fn: 0,
+                dsso_info: None,
+                topology_type: 0,
+                sample_count: 1,
+            }),
+        };
+
+        let cbv_buf = metal.default_buffer(64).expect("cbv buffer");
+        let uav_buf = metal.default_buffer(64).expect("uav buffer");
+        let (arg_buf, arg_ptr) = metal.shared_buffer(pso.inner.args_len).expect("arg buffer");
+
+        let list = metal.new_list().expect("MetalList");
+        list.set_compute_root_signature(&root);
+        list.set_pipeline_state(&pso);
+        list.set_compute_constant(0, 0x1122_3344, 0);
+        list.set_compute_constant(0, 0x5566_7788, 1);
+        list.set_compute_cbv(2, cbv_buf.gpu_address);
+        list.set_compute_constants(3, &[0xAABB_CCDD], 0);
+        list.set_compute_uav(4, uav_buf.gpu_address);
+        list.dispatch(2, 1, 1);
+        list.execute_indirect(
+            &MetalCommandSignature {
+                kind: MetalIndirectKind::Dispatch,
+                byte_stride: 12,
+            },
+            1,
+            &uav_buf,
+            0,
+            None,
+        );
+
+        let captured_roots = {
+            let state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(state.ops.len(), 2);
+            match &state.ops[0] {
+                MetalOp::Dispatch { groups, roots, .. } => {
+                    assert_eq!(*groups, [2, 1, 1]);
+                    roots.clone()
+                }
+                other => panic!("expected MetalOp::Dispatch, got {other:?}"),
+            }
+        };
+
+        let mut used = Vec::new();
+        pack_argument_buffer(
+            arg_ptr,
+            arg_buf.size,
+            &pso,
+            &captured_roots,
+            |va| metal.lookup_buffer(va),
+            &mut used,
+        );
+        // SAFETY: `arg_ptr` backs `arg_buf.size` (40) readable bytes.
+        let packed = unsafe { std::slice::from_raw_parts(arg_ptr, 40) };
+        assert_eq!(read_le_u32(packed, 0), Some(0x1122_3344));
+        assert_eq!(read_le_u32(packed, 4), Some(0x5566_7788));
+        assert_eq!(read_le_u32(packed, 8), Some(0)); // untouched table slot zeroed
+        assert_eq!(
+            packed[16..24],
+            cbv_buf.gpu_address.to_le_bytes()
+        );
+        assert_eq!(read_le_u32(packed, 24), Some(0xAABB_CCDD));
+        assert_eq!(read_le_u32(packed, 28), Some(0)); // alignment padding before slot 4
+        assert_eq!(
+            packed[32..40],
+            uav_buf.gpu_address.to_le_bytes()
+        );
+        assert!(used.iter().any(|&(h, _)| h == cbv_buf.handle));
+        assert!(used.iter().any(|&(h, _)| h == uav_buf.handle));
+
+        list.close();
+        metal.execute(&[&list]);
     }
 }
