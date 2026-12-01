@@ -4,17 +4,20 @@
 //! enabling zero-copy title buffers (`newBufferWithBytesNoCopy`) on Apple Silicon unified memory.
 
 use std::sync::{Mutex, OnceLock};
-use victory_metal::render::Chain;
+use victory_metal::render::{
+    self as rm, Chain, ColorAttachment, DepthAttachment, RenderPassInfo, StencilAttachment,
+};
 use victory_metal::{
     CmdBase, CmdCopyBuffer, CmdCopyBufferToTexture, CmdCopyTextureToBuffer,
-    CmdCopyTextureToTexture, CmdMemoryBarrier, CommandBufferStatus, DescriptorEntry, Handle, Origin,
-    STORAGE_PRIVATE, STORAGE_SHARED, SamplerInfo, Size, TextureInfo, Winemetal, blit, compute,
-    scope, texture_type, texture_usage,
+    CmdCopyTextureToTexture, CmdFillBuffer, CmdMemoryBarrier, CommandBufferStatus, DescriptorEntry,
+    Handle, Origin, STORAGE_PRIVATE, STORAGE_SHARED, SamplerInfo, Size, TextureInfo, Winemetal,
+    blit, compute, scope, texture_type, texture_usage,
 };
 use crate::backend::{
-    BackendKind, BufferState, DescriptorHeapKind, HostBackend, HostCommands, HostDescriptors,
-    HostGpu, HostMemory, HostTextures, SamplerDesc, SrvDesc, SrvView, TextureBox,
-    TextureCopyLocation, TextureFootprint, TextureState, TitleBuffer, UavDesc, UavView,
+    BackendKind, BufferState, ClearRect, DescriptorHeapKind, HostBackend, HostCommands,
+    HostDescriptors, HostGpu, HostMemory, HostRenderTargets, HostTextures, SamplerDesc, SrvDesc,
+    SrvView, TextureBox, TextureCopyLocation, TextureFootprint, TextureState, TitleBuffer, UavDesc,
+    UavView,
 };
 use crate::host::MeshSupport;
 
@@ -108,19 +111,31 @@ enum MetalOp {
         dst_level: u32,
         dst_origin: Origin,
     },
+    FillBuffer {
+        buffer: Handle,
+        offset: u64,
+        length: u64,
+        value: u8,
+    },
+    RenderPassClear {
+        target: Handle,
+        info: Box<RenderPassInfo>,
+    },
     MemoryBarrier {
         scope: u8,
     },
 }
 
 impl MetalOp {
-    fn retained_handles(&self) -> Option<(Handle, Handle)> {
-        match *self {
+    fn retained_handles(&self) -> (Handle, Handle) {
+        match self {
             Self::CopyBuffer { src, dst, .. }
             | Self::CopyBufferToTexture { src, dst, .. }
             | Self::CopyTextureToBuffer { src, dst, .. }
-            | Self::CopyTextureToTexture { src, dst, .. } => Some((src, dst)),
-            Self::MemoryBarrier { .. } => None,
+            | Self::CopyTextureToTexture { src, dst, .. } => (*src, *dst),
+            Self::FillBuffer { buffer, .. } => (*buffer, 0),
+            Self::RenderPassClear { target, .. } => (*target, 0),
+            Self::MemoryBarrier { .. } => (0, 0),
         }
     }
 }
@@ -129,6 +144,8 @@ impl MetalOp {
 struct MetalListState {
     closed: bool,
     ops: Vec<MetalOp>,
+    rtvs: Vec<MetalRenderTargetView>,
+    dsv: Option<MetalDepthStencilView>,
 }
 
 /// Command list recorded for Metal execution.
@@ -164,6 +181,18 @@ impl MetalList {
         state.ops.push(MetalOp::MemoryBarrier { scope: mask });
     }
 
+    fn push_retained(&self, handle: Handle, make_op: impl FnOnce() -> MetalOp) {
+        if handle == 0 {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return;
+        }
+        self.retain(handle);
+        state.ops.push(make_op());
+    }
+
     fn record_pair(&self, src: Handle, dst: Handle, make_op: impl FnOnce() -> MetalOp) {
         if src == 0 || dst == 0 {
             return;
@@ -180,21 +209,66 @@ impl MetalList {
 
 impl Drop for MetalList {
     fn drop(&mut self) {
-        let ops = std::mem::take(&mut self.state.get_mut().unwrap_or_else(|e| e.into_inner()).ops);
-        for op in ops {
-            if let Some((src, dst)) = op.retained_handles() {
-                // SAFETY: releasing the handles retained when the op was recorded.
-                unsafe {
-                    if src != 0 {
-                        (self.wm.NSObject_release)(src);
-                    }
-                    if dst != 0 {
-                        (self.wm.NSObject_release)(dst);
-                    }
+        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        let ops = std::mem::take(&mut state.ops);
+        let rtvs = std::mem::take(&mut state.rtvs);
+        let dsv = state.dsv.take();
+        // SAFETY: releasing all retained handles held by recorded ops and bound views.
+        unsafe {
+            for op in ops {
+                let (h0, h1) = op.retained_handles();
+                if h0 != 0 {
+                    (self.wm.NSObject_release)(h0);
                 }
+                if h1 != 0 {
+                    (self.wm.NSObject_release)(h1);
+                }
+            }
+            for rtv in rtvs {
+                if rtv.texture != 0 {
+                    (self.wm.NSObject_release)(rtv.texture);
+                }
+            }
+            if let Some(dsv) = dsv
+                && dsv.texture != 0
+            {
+                (self.wm.NSObject_release)(dsv.texture);
             }
         }
     }
+}
+
+/// A render-target view pointing at a [`MetalTexture`] subresource.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MetalRenderTargetView {
+    pub(crate) texture: Handle,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) level: u16,
+    pub(crate) slice: u16,
+    pub(crate) depth_plane: u32,
+}
+
+/// A depth-stencil view pointing at a [`MetalTexture`] subresource.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MetalDepthStencilView {
+    pub(crate) texture: Handle,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) level: u16,
+    pub(crate) slice: u16,
+    pub(crate) depth_plane: u32,
+    pub(crate) has_stencil: bool,
+}
+
+/// A shader-visible GPU descriptor location in a Metal descriptor heap.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct MetalGpuDescriptor {
+    pub(crate) gpu_va: u64,
+    pub(crate) size: u64,
 }
 
 /// A host Metal texture wrapping an `MTLTexture` handle.
@@ -251,6 +325,36 @@ impl MetalTexture {
             width: u64::from((self.width >> level).max(1)),
             height: u64::from((self.height >> level).max(1)),
             depth: u64::from((self.depth >> level).max(1)),
+        }
+    }
+
+    /// Creates a [`MetalRenderTargetView`] for subresource `index`.
+    #[allow(dead_code)]
+    pub(crate) fn rtv(&self, index: u32) -> MetalRenderTargetView {
+        let (level, slice) = self.subresource(index);
+        MetalRenderTargetView {
+            texture: self.handle,
+            width: (self.width >> level).max(1),
+            height: (self.height >> level).max(1),
+            level: level as u16,
+            slice: slice as u16,
+            depth_plane: 0,
+        }
+    }
+
+    /// Creates a [`MetalDepthStencilView`] for subresource `index`.
+    #[allow(dead_code)]
+    pub(crate) fn dsv(&self, index: u32) -> MetalDepthStencilView {
+        let (level, slice) = self.subresource(index);
+        let has_stencil = matches!(self.pixel_format, 255 | 260);
+        MetalDepthStencilView {
+            texture: self.handle,
+            width: (self.width >> level).max(1),
+            height: (self.height >> level).max(1),
+            level: level as u16,
+            slice: slice as u16,
+            depth_plane: 0,
+            has_stencil,
         }
     }
 }
@@ -354,15 +458,16 @@ impl MetalHost {
         })
     }
 
-    /// Creates a GPU-private 2D Metal texture for `dxgi_format`.
+    /// Creates a GPU-private 2D Metal texture for `dxgi_format` with `usage`.
     #[allow(dead_code)]
-    pub(crate) fn texture_2d(
+    fn create_texture_2d(
         &self,
         dxgi_format: u32,
         width: u32,
         height: u32,
         mip_levels: u32,
         array_length: u32,
+        usage: u32,
     ) -> Option<MetalTexture> {
         let pixel_format = metal_pixel_format(dxgi_format)?;
         let width = width.max(1);
@@ -374,7 +479,6 @@ impl MetalHost {
         } else {
             texture_type::D2
         };
-        let usage = texture_usage::SHADER_READ | texture_usage::SHADER_WRITE;
         let mut info = TextureInfo {
             pixel_format,
             width,
@@ -398,6 +502,44 @@ impl MetalHost {
             mip_levels,
             array_length,
         })
+    }
+
+    /// Creates a GPU-private 2D Metal texture for `dxgi_format`.
+    #[allow(dead_code)]
+    pub(crate) fn texture_2d(
+        &self,
+        dxgi_format: u32,
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        array_length: u32,
+    ) -> Option<MetalTexture> {
+        self.create_texture_2d(
+            dxgi_format,
+            width,
+            height,
+            mip_levels,
+            array_length,
+            texture_usage::SHADER_READ | texture_usage::SHADER_WRITE,
+        )
+    }
+
+    /// Creates a GPU-private 2D render-target / depth-stencil Metal texture.
+    #[allow(dead_code)]
+    pub(crate) fn render_target_2d(
+        &self,
+        dxgi_format: u32,
+        width: u32,
+        height: u32,
+    ) -> Option<MetalTexture> {
+        self.create_texture_2d(
+            dxgi_format,
+            width,
+            height,
+            1,
+            1,
+            texture_usage::RENDER_TARGET | texture_usage::SHADER_READ,
+        )
     }
 }
 
@@ -583,6 +725,28 @@ impl HostGpu for MetalHost {
                                 dst_level,
                                 dst_origin,
                             });
+                        }
+                        MetalOp::FillBuffer {
+                            buffer,
+                            offset,
+                            length,
+                            value,
+                        } => {
+                            blit_chain.push(CmdFillBuffer {
+                                base: CmdBase::new(blit::FILL_BUFFER),
+                                buffer,
+                                offset,
+                                length,
+                                value,
+                            });
+                        }
+                        MetalOp::RenderPassClear { mut info, .. } => {
+                            flush_blit(&mut blit_chain);
+                            let enc =
+                                (self.wm.MTLCommandBuffer_renderCommandEncoder)(cmdbuf, info.as_mut());
+                            if enc != 0 {
+                                (self.wm.MTLCommandEncoder_endEncoding)(enc);
+                            }
                         }
                         MetalOp::MemoryBarrier { scope: mask } => {
                             flush_blit(&mut blit_chain);
@@ -1044,11 +1208,14 @@ fn metal_pixel_format(dxgi_format: u32) -> Option<u32> {
     Some(match dxgi_format {
         2 | 4 => 125,          // R32G32B32A32_FLOAT / TYPELESS
         10..=15 => 115,        // R16G16B16A16_FLOAT / UNORM / UINT / SNORM / SINT
+        20 => 260,             // D32_FLOAT_S8X24_UINT
         24 | 25 => 90,         // R10G10B10A2_UNORM
         26 => 92,              // R11G11B10_FLOAT
         27 | 28 => 70,         // R8G8B8A8_TYPELESS / UNORM
         29 => 71,              // R8G8B8A8_UNORM_SRGB
-        39..=41 => 55,         // R32_FLOAT / TYPELESS / D32_FLOAT
+        39 | 41 => 55,         // R32_TYPELESS / R32_FLOAT
+        40 => 252,             // D32_FLOAT
+        45 => 255,             // D24_UNORM_S8_UINT
         48 | 49 => 30,         // R8G8_TYPELESS / UNORM
         53..=55 => 25,         // R16_FLOAT / TYPELESS / UNORM
         60 | 61 => 10,         // R8_TYPELESS / UNORM
@@ -1249,6 +1416,179 @@ impl HostTextures for MetalList {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+fn uniform_clear_byte(values: [u32; 4]) -> Option<u8> {
+    let first = values[0].to_ne_bytes()[0];
+    values
+        .into_iter()
+        .all(|w| w.to_ne_bytes() == [first; 4])
+        .then_some(first)
+}
+
+impl MetalList {
+    fn clear_buffer_uav_bytes(&self, resource: &MetalResource, value: u8) {
+        if let MetalResource::Buffer(buf) = resource
+            && buf.size > 0
+        {
+            self.push_retained(buf.handle, || MetalOp::FillBuffer {
+                buffer: buf.handle,
+                offset: 0,
+                length: buf.size,
+                value,
+            });
+        }
+    }
+}
+
+impl HostRenderTargets for MetalList {
+    type Resource = MetalResource;
+    type RenderTargetView = MetalRenderTargetView;
+    type DepthStencilView = MetalDepthStencilView;
+    type CpuView = MetalCpuDescriptor;
+    type GpuView = MetalGpuDescriptor;
+
+    fn set_render_targets(
+        &self,
+        rtvs: &[Self::RenderTargetView],
+        dsv: Option<&Self::DepthStencilView>,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return;
+        }
+        let old_rtvs = std::mem::take(&mut state.rtvs);
+        let old_dsv = state.dsv.take();
+        for rtv in rtvs.iter().take(8) {
+            self.retain(rtv.texture);
+            state.rtvs.push(*rtv);
+        }
+        if let Some(&dsv) = dsv {
+            self.retain(dsv.texture);
+            state.dsv = Some(dsv);
+        }
+        drop(state);
+
+        // SAFETY: releasing previously bound target handles after dropping list lock.
+        unsafe {
+            for rtv in old_rtvs {
+                if rtv.texture != 0 {
+                    (self.wm.NSObject_release)(rtv.texture);
+                }
+            }
+            if let Some(dsv) = old_dsv
+                && dsv.texture != 0
+            {
+                (self.wm.NSObject_release)(dsv.texture);
+            }
+        }
+    }
+
+    fn clear_render_target_view(
+        &self,
+        rtv: &Self::RenderTargetView,
+        color: [f32; 4],
+        _rects: &[ClearRect],
+    ) {
+        let mut info = RenderPassInfo {
+            default_raster_sample_count: 1,
+            render_target_array_length: 1,
+            render_target_width: rtv.width.max(1),
+            render_target_height: rtv.height.max(1),
+            ..Default::default()
+        };
+        info.colors[0] = ColorAttachment {
+            texture: rtv.texture,
+            load_action: rm::LOAD_CLEAR,
+            store_action: rm::STORE,
+            level: rtv.level,
+            slice: rtv.slice,
+            depth_plane: rtv.depth_plane,
+            clear_color: rm::ClearColor {
+                r: f64::from(color[0]),
+                g: f64::from(color[1]),
+                b: f64::from(color[2]),
+                a: f64::from(color[3]),
+            },
+            ..Default::default()
+        };
+        self.push_retained(rtv.texture, || MetalOp::RenderPassClear {
+            target: rtv.texture,
+            info: Box::new(info),
+        });
+    }
+
+    fn clear_depth_stencil_view(
+        &self,
+        dsv: &Self::DepthStencilView,
+        clear_flags: u32,
+        depth: f32,
+        stencil: u8,
+        _rects: &[ClearRect],
+    ) {
+        let clear_depth = clear_flags & 1 != 0;
+        let clear_stencil = dsv.has_stencil && (clear_flags & 2 != 0);
+        if !clear_depth && !clear_stencil {
+            return;
+        }
+        let mut info = RenderPassInfo {
+            default_raster_sample_count: 1,
+            render_target_array_length: 1,
+            render_target_width: dsv.width.max(1),
+            render_target_height: dsv.height.max(1),
+            ..Default::default()
+        };
+        info.depth = DepthAttachment {
+            texture: dsv.texture,
+            load_action: if clear_depth { rm::LOAD_CLEAR } else { rm::LOAD },
+            store_action: rm::STORE,
+            level: dsv.level,
+            slice: dsv.slice,
+            depth_plane: dsv.depth_plane,
+            clear_depth: depth,
+        };
+        if clear_stencil {
+            info.stencil = StencilAttachment {
+                texture: dsv.texture,
+                load_action: rm::LOAD_CLEAR,
+                store_action: rm::STORE,
+                level: dsv.level,
+                slice: dsv.slice,
+                depth_plane: dsv.depth_plane,
+                clear_stencil: stencil,
+            };
+        }
+        self.push_retained(dsv.texture, || MetalOp::RenderPassClear {
+            target: dsv.texture,
+            info: Box::new(info),
+        });
+    }
+
+    fn clear_unordered_access_view_float(
+        &self,
+        _gpu: &Self::GpuView,
+        _cpu: &Self::CpuView,
+        resource: &Self::Resource,
+        values: [f32; 4],
+        _rects: &[ClearRect],
+    ) {
+        if let Some(byte) = uniform_clear_byte(values.map(f32::to_bits)) {
+            self.clear_buffer_uav_bytes(resource, byte);
+        }
+    }
+
+    fn clear_unordered_access_view_uint(
+        &self,
+        _gpu: &Self::GpuView,
+        _cpu: &Self::CpuView,
+        resource: &Self::Resource,
+        values: [u32; 4],
+        _rects: &[ClearRect],
+    ) {
+        if let Some(byte) = uniform_clear_byte(values) {
+            self.clear_buffer_uav_bytes(resource, byte);
         }
     }
 }
@@ -1684,6 +2024,102 @@ mod tests {
                 let got = unsafe { readback_ptr.add(byte_off).cast::<u32>().read_volatile() };
                 assert_eq!(got, expected, "texel mismatch at ({x}, {y})");
             }
+        }
+    }
+
+    #[test]
+    fn metal_render_targets_clear_and_uav_fill_roundtrip() {
+        let Some(metal) = metal_host() else {
+            eprintln!("winemetal is unavailable in this environment: test skipped");
+            return;
+        };
+
+        const W: u32 = 4;
+        const H: u32 = 4;
+        const ROW_PITCH: u32 = 256;
+        const TEX_BUF_BYTES: u64 = (ROW_PITCH * H) as u64;
+        const DXGI_RGBA8: u32 = 28;
+        const DXGI_D32_FLOAT: u32 = 40;
+
+        let rt_tex = metal
+            .render_target_2d(DXGI_RGBA8, W, H)
+            .expect("Metal render-target texture");
+        let ds_tex = metal
+            .render_target_2d(DXGI_D32_FLOAT, W, H)
+            .expect("Metal depth texture");
+        let rtv = rt_tex.rtv(0);
+        let dsv = ds_tex.dsv(0);
+        let rt_res: MetalResource = rt_tex.into();
+
+        let (tex_rb_buf, tex_rb_ptr) = metal
+            .readback_buffer(TEX_BUF_BYTES)
+            .expect("texture readback buffer");
+        let tex_rb_res: MetalResource = tex_rb_buf.into();
+
+        let priv_uav: MetalResource = metal.default_buffer(4096).expect("UAV GPU buffer").into();
+        let (buf_rb, buf_rb_ptr) = metal
+            .readback_buffer(4096)
+            .expect("UAV buffer readback");
+        let buf_rb_res: MetalResource = buf_rb.into();
+
+        let list = metal.new_list().expect("MetalList");
+        list.set_render_targets(&[rtv], Some(&dsv));
+        list.clear_render_target_view(&rtv, [0.2, 0.4, 0.6, 1.0], &[]);
+        list.clear_depth_stencil_view(&dsv, 1, 1.0, 0, &[]);
+        list.clear_unordered_access_view_uint(
+            &MetalGpuDescriptor::default(),
+            &MetalCpuDescriptor::default(),
+            &priv_uav,
+            [0xABAB_ABAB; 4],
+            &[],
+        );
+        list.texture_barriers(&[(
+            &rt_res,
+            TextureState::COPY_DEST,
+            TextureState::COPY_SOURCE,
+        )]);
+        list.copy_texture_region(
+            &TextureCopyLocation::PlacedFootprint {
+                resource: &tex_rb_res,
+                footprint: TextureFootprint {
+                    offset: 0,
+                    format: DXGI_RGBA8,
+                    width: W,
+                    height: H,
+                    depth: 1,
+                    row_pitch: ROW_PITCH,
+                },
+            },
+            0,
+            0,
+            0,
+            &TextureCopyLocation::Subresource {
+                resource: &rt_res,
+                index: 0,
+            },
+            None,
+        );
+        list.uav_barrier();
+        list.copy_texture_resource(&buf_rb_res, &priv_uav);
+        list.close();
+        metal.execute(&[&list]);
+
+        // Verify hardware Metal render-target clear ([0.2, 0.4, 0.6, 1.0] -> [51, 102, 153, 255]).
+        for y in 0..H {
+            for x in 0..W {
+                let off = (y * ROW_PITCH + x * 4) as usize;
+                // SAFETY: `tex_rb_ptr` spans `TEX_BUF_BYTES` after completed GPU execution.
+                let px = unsafe { std::slice::from_raw_parts(tex_rb_ptr.add(off), 4) };
+                assert_eq!(px, &[51, 102, 153, 255], "clear mismatch at ({x}, {y})");
+            }
+        }
+
+        // Verify UAV buffer fill (0xABAB_ABAB) copied back cleanly.
+        let rb_words = buf_rb_ptr.cast::<u32>();
+        for i in 0..1024 {
+            // SAFETY: `buf_rb_ptr` spans 4096 bytes after completed GPU execution.
+            let word = unsafe { rb_words.add(i).read_volatile() };
+            assert_eq!(word, 0xABAB_ABAB, "UAV fill mismatch at word {i}");
         }
     }
 }
