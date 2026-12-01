@@ -33,9 +33,12 @@
 //!   +0x28f1e78 (so 2560x1440 for 4K, 1280x720 for 1080p);
 //!   `VICTORY_RENDER_SCALE` replaces that constant (Series X; run res-4 at
 //!   1.0). FidelityFX's (+0x28ef680, Series S) multiplies by 1.0 on Series X,
-//!   2/3 on Series S. The fork also changes that one (`VICTORY_FFX_SCALE`),
-//!   but it is left out here: at 0.5 on Series S FidelityFX's jitter phase
-//!   count came back 0 and the title divided by it (+0x28f03e8).
+//!   2/3 on Series S. More pixels rendered than the console's (2560x1440 on
+//!   Series X) need the title's render target pool and its shared target
+//!   pages made larger ([`crate::target_pool`]). The fork also changes
+//!   FidelityFX's scale (`VICTORY_FFX_SCALE`), but it is left out here: at
+//!   0.5 on Series S FidelityFX's jitter phase count came back 0 and the
+//!   title divided by it (+0x28f03e8).
 //! - **Upscaler.** `VICTORY_UPSCALER=<kind>` makes the picker return
 //!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
 // Ported from avatarmanz/VIctory-7900XTX (crates/victory-loader/src/resolution.rs,
@@ -191,6 +194,29 @@ pub fn asked_upscaler() -> Option<u32> {
         );
     }
     kind
+}
+
+/// The size the title renders at for what the switches ask: the output
+/// size (the largest mode when the title's own is left, which the settings
+/// carry) times the scale of the upscaler it picks, truncated as the title
+/// does. Its own upscaler (6) renders at 2/3 or `own`, never below 2/3;
+/// FidelityFX (7) at 1.0 on Series X and 2/3 on Series S. Without
+/// `upscaler` Series X picks its own; Series S picks by a flag of the
+/// title's, so the larger of the two is given.
+pub fn render_size(output: Asked, upscaler: Option<u32>, own: Option<f32>, series_s: bool) -> (u32, u32) {
+    let (w, h) = match output {
+        Asked::Size(size) => size,
+        Asked::Title => MODES[MODES.len() - 1],
+    };
+    let own = own.unwrap_or(2.0 / 3.0).max(2.0 / 3.0);
+    let ffx = if series_s { 2.0 / 3.0 } else { 1.0 };
+    let scale = match upscaler {
+        Some(7) => ffx,
+        Some(_) => own,
+        None if series_s => own.max(ffx),
+        None => own,
+    };
+    ((w as f32 * scale) as u32, (h as f32 * scale) as u32)
 }
 
 /// A place to change: its offset in the image and the bytes there
@@ -436,29 +462,31 @@ pub unsafe fn write_together(base: usize, size: usize, parts: &[(&Site, &[u8])])
 #[cfg(windows)]
 type Group = Vec<(&'static Site, Vec<u8>)>;
 
-/// Applies what the switches ask for; a line each in the log and on
-/// standard output.
+/// Applies what the switches ask for, on the console the title is told it
+/// runs on; a line each in the log and on standard output.
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
 #[cfg(windows)]
-pub unsafe fn apply_asked(base: usize, size: usize) {
+pub unsafe fn apply_asked(base: usize, size: usize, series_s: bool) {
     // Sites that only make sense together go in one group, written all or
     // none: a smaller output with the pool check left in stops the title,
     // and the check gone without a smaller output is pointless.
     let mut asked: Vec<(Group, String)> = Vec::new();
-    if let Asked::Size((w, h)) = asked_output() {
+    let output = asked_output();
+    let (own, upscaler) = (asked_render_scale(), asked_upscaler());
+    if let Asked::Size((w, h)) = output {
         let mut group = vec![(&OUTPUT, output_code(w, h))];
         if (w, h) != (3840, 2160) {
             group.push((&POOL_CHECK, pool_check_code()));
         }
         asked.push((group, format!("{w}x{h}")));
     }
-    if let Some(s) = asked_render_scale() {
+    if let Some(s) = own {
         asked.push((vec![(&OWN_SCALE, own_scale_code(s))], format!("{s}")));
     }
-    if let Some(kind) = asked_upscaler() {
+    if let Some(kind) = upscaler {
         asked.push((
             vec![(&PICKER, picker_code(kind))],
             format!("returns {kind}"),
@@ -496,6 +524,12 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             );
         }
     }
+    // More pixels rendered than the console's need a larger render target
+    // pool (a 3840x2160 render stopped at the title's out-of-memory
+    // breakpoint).
+    let render = render_size(output, upscaler, own, series_s);
+    // SAFETY: the caller's promise.
+    unsafe { crate::target_pool::apply_asked(base, size, series_s, render) };
 }
 
 #[cfg(test)]
@@ -513,6 +547,28 @@ mod tests {
         assert_eq!(parse_render_scale("1"), Some(1.0));
         assert_eq!(parse_render_scale("0.4"), None);
         assert_eq!(parse_render_scale("1.5"), None);
+    }
+
+    /// The render size the switches give, on either console: FidelityFX's
+    /// own scale (1.0 on Series X, 2/3 on Series S), the title's own
+    /// upscaler at 2/3 and above, and the title's own output size.
+    #[test]
+    fn the_render_size_follows_the_upscaler_and_its_scale() {
+        let four_k = Asked::Size((3840, 2160));
+        // FidelityFX: 1.0 on Series X, 2/3 on Series S.
+        assert_eq!(render_size(four_k, Some(7), None, false), (3840, 2160));
+        assert_eq!(render_size(four_k, Some(7), None, true), (2560, 1440));
+        // The title's own upscaler: 2/3, the switch's above it, never below.
+        assert_eq!(render_size(four_k, None, None, false), (2560, 1440));
+        assert_eq!(render_size(four_k, Some(6), Some(1.0), false), (3840, 2160));
+        assert_eq!(render_size(four_k, Some(6), Some(0.5), false), (2560, 1440));
+        assert_eq!(render_size(four_k, None, Some(0.9), false), (3456, 1944));
+        // Series S picks by its own flag: the larger of the two.
+        assert_eq!(render_size(four_k, None, None, true), (2560, 1440));
+        assert_eq!(render_size(four_k, None, Some(1.0), true), (3840, 2160));
+        // The title's own output size: at most its largest mode.
+        assert_eq!(render_size(Asked::Title, None, None, false), (2560, 1440));
+        assert_eq!(render_size(Asked::Size((1280, 720)), None, None, false), (853, 480));
     }
 
     /// Without the switch, the output size is 1280x720 on a Mac and the

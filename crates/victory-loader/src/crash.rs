@@ -929,6 +929,19 @@ unsafe fn thrown(p: &[usize]) -> String {
     }
 }
 
+/// What a breakpoint at `at` is, if it is the title's allocators'
+/// out-of-memory stop ([`crate::target_pool::describe_stop`]).
+fn out_of_memory(at: usize, context: &CONTEXT) -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (base, end) = IMAGE_BASES
+        .iter()
+        .zip(&IMAGE_ENDS)
+        .map(|(b, e)| (b.load(Relaxed), e.load(Relaxed)))
+        .find(|&(b, e)| b != 0 && (b..e).contains(&at))?;
+    // SAFETY: a title image noted when it was mapped, mapped for the run.
+    unsafe { crate::target_pool::describe_stop(at, base, end, context.Rbx, context.Rdi, context.Rsi) }
+}
+
 /// # Safety
 /// See [`report_unhandled`].
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
@@ -988,6 +1001,13 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R14,
         context.R15
     ));
+    // The title's allocators' out-of-memory stop, named (a full render
+    // target pool: `crate::target_pool`).
+    if code == EXCEPTION_BREAKPOINT
+        && let Some(note) = out_of_memory(at, context)
+    {
+        line(note);
+    }
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }

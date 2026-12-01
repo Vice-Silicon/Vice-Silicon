@@ -173,7 +173,11 @@ pub fn run(
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        // The render target pool follows the render size, on the console the
+        // title is told it runs on (victory_loader::target_pool).
+        unsafe {
+            victory_loader::resolution::apply_asked(image.base(), size, matches!(console, Console::SeriesS))
+        };
         // Independent opt-in graphics experiments. These patch the live
         // image only, after build/signature checks and before any title TLS
         // callback or thread can run (also in a plain release build).
