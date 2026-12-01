@@ -38,6 +38,8 @@ pub const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 pub const E_NOT_SUFFICIENT_BUFFER: HRESULT = 0x8007_007A_u32 as i32;
 pub const E_ILLEGAL_METHOD_CALL: HRESULT = 0x8000_000E_u32 as i32;
 
+const E_NO_TASK_QUEUE: HRESULT = 0x8007_01AB_u32 as i32;
+
 const WORK: u32 = 0;
 const COMPLETION: u32 = 1;
 const INFINITE: u32 = u32::MAX;
@@ -680,6 +682,7 @@ const OP_CLEANUP: u32 = 4;
 
 /// One call in flight, until its result is taken or it fails.
 struct Call {
+    queue: Arc<Queue>,
     provider: Provider,
     context: usize,
     identity: usize,
@@ -778,10 +781,16 @@ pub fn XAsyncBegin(
         }
         release(block);
     }
+    // SAFETY: checked non-null; the title supplies a valid async block.
+    let handle = unsafe { (*block).queue };
+    let Some(queue) = queue(handle) else {
+        return E_NO_TASK_QUEUE;
+    };
     let (status, size) = words(block);
     status.store(E_PENDING as u32 as usize, Ordering::Release);
     size.store(0, Ordering::Release);
     let call = Arc::new(Call {
+        queue,
         provider,
         context: context as usize,
         identity: identity as usize,
@@ -825,11 +834,7 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
     let Some(call) = call(block) else {
         return E_INVALIDARG;
     };
-    // SAFETY: a block in flight is valid.
-    let handle = unsafe { (*block).queue };
-    let Some(queue) = queue(handle) else {
-        return E_INVALIDARG;
-    };
+    let queue = call.queue.clone();
     let context = Box::into_raw(Box::new(Work { call, block }));
     let hr = queue.submit(WORK, delay_ms, Task::new(context.cast(), work));
     if hr < 0 {
@@ -869,7 +874,7 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
     // Read before publishing: once the status is set, the title may free
     // the block.
     // SAFETY: a block in flight is valid.
-    let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
+    let routine = unsafe { (*block).callback };
     let (status, size) = words(block);
     if result < 0 || required_size == 0 {
         release(block);
@@ -884,9 +889,8 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
     PUBLISHED.1.notify_all();
     if routine.is_some() {
         let task = Task::new(block.cast(), complete);
-        match queue(handle) {
-            Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
-            _ => task.run(true),
+        if call.queue.submit(COMPLETION, 0, task) != S_OK {
+            task.run(true);
         }
     }
 }
@@ -1404,6 +1408,54 @@ mod tests {
     static COMPLETED: AtomicU32 = AtomicU32::new(0);
     extern "system" fn completed(_: *mut AsyncBlock) {
         COMPLETED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn async_calls_bind_the_process_queue_at_begin() {
+        const CHILD: &str = "VICTORY_TEST_ASYNC_PROCESS_QUEUE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["async_calls_bind_the_process_queue_at_begin", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+
+        let mut block = AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: Some(completed),
+            internal: [0; 4],
+        };
+        let id = std::ptr::null();
+        XTaskQueueSetCurrentProcessTaskQueue(std::ptr::null());
+        assert_eq!(XAsyncBegin(&mut block, std::ptr::null_mut(), id, id.cast(), Some(provider)),
+                   E_NO_TASK_QUEUE);
+        assert_eq!(block.internal, [0; 4]);
+
+        let (mut first, mut second) = (std::ptr::null(), std::ptr::null());
+        assert_eq!(XTaskQueueCreate(0, 0, &mut first), S_OK);
+        assert_eq!(XTaskQueueCreate(0, 0, &mut second), S_OK);
+        XTaskQueueSetCurrentProcessTaskQueue(first);
+        assert_eq!(XAsyncBegin(&mut block, std::ptr::null_mut(), id, id.cast(), Some(provider)), S_OK);
+        XTaskQueueSetCurrentProcessTaskQueue(second);
+
+        assert!(XTaskQueueDispatch(first, WORK, 0));
+        assert!(!XTaskQueueDispatch(second, COMPLETION, 0));
+        assert!(XTaskQueueDispatch(first, COMPLETION, 0));
+        assert_eq!(COMPLETED.load(Ordering::SeqCst), 1);
+        let mut data = 0u64;
+        assert_eq!(result(&mut block, id, &mut data), S_OK);
+        XTaskQueueSetCurrentProcessTaskQueue(std::ptr::null());
+        XTaskQueueCloseHandle(first);
+        XTaskQueueCloseHandle(second);
     }
 
     /// A title that never takes a call's result and frees its block: the
