@@ -129,11 +129,6 @@ impl Drop for Timed {
     }
 }
 
-/// Times `part` on any thread.
-pub(crate) fn time(part: Part) -> Timed {
-    Timed(on().then(|| (Instant::now(), part)))
-}
-
 /// Times `part` only inside a refresh (for code other paths share).
 pub(crate) fn time_in_refresh(part: Part) -> Timed {
     Timed((on() && IN_REFRESH.with(Cell::get)).then(|| (Instant::now(), part)))
