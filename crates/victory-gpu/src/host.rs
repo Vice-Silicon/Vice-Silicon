@@ -7440,6 +7440,17 @@ impl Batch {
                     done.iter().map(|d| d.2).sum(),
                     done.iter().map(|d| d.3).sum(),
                 );
+                if done.is_empty() {
+                    continue;
+                }
+                let (_, have) = match self.current.entry(key) {
+                    std::collections::hash_map::Entry::Vacant(vacant) => {
+                        self.extents
+                            .flushed(key, start as usize, (start + len) as usize);
+                        vacant.insert((shadow.clone(), Default::default()))
+                    }
+                    std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
+                };
                 for (from, to, copied, us) in done {
                     #[cfg(feature = "diagnostics")]
                     {
@@ -7451,14 +7462,6 @@ impl Batch {
                     PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
                     total += copied;
                     let (from, to) = taken(from, to, (start as usize, (start + len) as usize));
-                    let (_, have) = match self.current.entry(key) {
-                        std::collections::hash_map::Entry::Vacant(vacant) => {
-                            self.extents
-                                .flushed(key, start as usize, (start + len) as usize);
-                            vacant.insert((shadow.clone(), Default::default()))
-                        }
-                        std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
-                    };
                     have.insert(from, to, 0);
                 }
             }
@@ -7473,6 +7476,17 @@ impl Batch {
             // As above: the batch is timed as one, on its first range.
             let us = started.elapsed().as_micros() as u64;
             crate::shadow::note_refreshed(&shadow, copied.iter().sum(), us);
+            if copied.is_empty() {
+                continue;
+            }
+            let (_, have) = match self.current.entry(key) {
+                std::collections::hash_map::Entry::Vacant(vacant) => {
+                    self.extents
+                        .flushed(key, start as usize, (start + len) as usize);
+                    vacant.insert((shadow.clone(), Default::default()))
+                }
+                std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
+            };
             for (n, (&(from, to), copied)) in collected.iter().zip(copied).enumerate() {
                 let us = if n == 0 { us } else { 0 };
                 #[cfg(feature = "diagnostics")]
@@ -7485,17 +7499,6 @@ impl Batch {
                 PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
                 total += copied;
                 let (from, to) = taken(from, to, (start as usize, (start + len) as usize));
-                // The copy's memory joins the index as its first range
-                // joins `current`: a later title copy reaches it by its
-                // bytes.
-                let (_, have) = match self.current.entry(key) {
-                    std::collections::hash_map::Entry::Vacant(vacant) => {
-                        self.extents
-                            .flushed(key, start as usize, (start + len) as usize);
-                        vacant.insert((shadow.clone(), Default::default()))
-                    }
-                    std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
-                };
                 have.insert(from, to, 0);
             }
         }
