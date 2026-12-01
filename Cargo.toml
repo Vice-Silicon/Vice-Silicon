@@ -23,6 +23,7 @@ victory-formats = { path = "crates/victory-formats" }
 victory-pipeline = { path = "crates/victory-pipeline" }
 victory-game = { path = "crates/victory-game" }
 victory-metal = { path = "crates/victory-metal" }
+victory-alloc = { path = "crates/victory-alloc" }
 
 # External crates
 same-file = "1.0.6"
@@ -45,6 +46,8 @@ memmap2 = "=0.9.11"
 walkdir = "2.5.1"
 tempfile = "3.27.0"
 rayon = "1.12"
+# The global allocator of our Windows binaries (`victory-alloc`).
+mimalloc = { version = "0.1.52", default-features = false }
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
 

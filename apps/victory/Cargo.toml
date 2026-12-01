@@ -22,11 +22,16 @@ memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
 tracing.workspace = true
+victory-alloc = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
 
 [features]
+default = ["mimalloc"]
+# mimalloc in place of the Windows heap (`victory-alloc`; `VICTORY_ALLOC=system`
+# goes back to the heap at run time, `--no-default-features` builds without it).
+mimalloc = ["dep:victory-alloc", "victory-gpu/mimalloc"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [
