@@ -6,11 +6,12 @@
 use std::sync::{Mutex, OnceLock};
 use victory_metal::render::Chain;
 use victory_metal::{
-    CmdBase, CmdCopyBuffer, CmdMemoryBarrier, CommandBufferStatus, Handle, STORAGE_PRIVATE,
-    STORAGE_SHARED, Winemetal, blit, compute, scope,
+    CmdBase, CmdCopyBuffer, CmdMemoryBarrier, CommandBufferStatus, DescriptorEntry, Handle,
+    STORAGE_PRIVATE, STORAGE_SHARED, SamplerInfo, Winemetal, blit, compute, scope,
 };
 use crate::backend::{
-    BackendKind, BufferState, HostBackend, HostCommands, HostGpu, HostMemory, TitleBuffer,
+    BackendKind, BufferState, DescriptorHeapKind, HostBackend, HostCommands, HostDescriptors,
+    HostGpu, HostMemory, SamplerDesc, SrvDesc, SrvView, TitleBuffer, UavDesc, UavView,
 };
 use crate::host::MeshSupport;
 
@@ -135,12 +136,47 @@ impl Drop for MetalList {
     }
 }
 
+/// A CPU-addressable descriptor slot inside a [`MetalDescriptorHeap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct MetalCpuDescriptor {
+    pub(crate) ptr: usize,
+}
+
+/// A Metal argument-buffer descriptor heap backing [`HostDescriptors`].
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct MetalDescriptorHeap {
+    pub(crate) kind: DescriptorHeapKind,
+    pub(crate) count: u32,
+    pub(crate) buffer: MetalBuffer,
+}
+
+#[allow(dead_code)]
+impl MetalDescriptorHeap {
+    /// CPU descriptor handle for `slot` (`None` ptr when out of bounds).
+    pub(crate) fn cpu_handle(&self, slot: u32) -> MetalCpuDescriptor {
+        if slot >= self.count || self.buffer.cpu_ptr.is_null() {
+            return MetalCpuDescriptor { ptr: 0 };
+        }
+        MetalCpuDescriptor {
+            ptr: self.buffer.cpu_ptr as usize + slot as usize * size_of::<DescriptorEntry>(),
+        }
+    }
+
+    /// Reads the converter descriptor entry stored at `slot`.
+    pub(crate) fn read_slot(&self, slot: u32) -> Option<DescriptorEntry> {
+        let handle = self.cpu_handle(slot);
+        (handle.ptr != 0).then(|| read_descriptor_entry(handle))
+    }
+}
+
 /// The Metal host GPU backend.
 pub(crate) struct MetalHost {
     pub(crate) wm: &'static Winemetal,
     pub(crate) device: Handle,
     pub(crate) queue: Handle,
     backend: BackendKind,
+    samplers: Mutex<Vec<Handle>>,
 }
 
 impl MetalHost {
@@ -162,6 +198,7 @@ impl MetalHost {
             device,
             queue,
             backend: BackendKind::Metal,
+            samplers: Mutex::new(Vec::new()),
         })
     }
 
@@ -181,8 +218,14 @@ impl MetalHost {
 
 impl Drop for MetalHost {
     fn drop(&mut self) {
-        // SAFETY: releasing device and command queue handles if allocated.
+        let samplers = std::mem::take(self.samplers.get_mut().unwrap_or_else(|e| e.into_inner()));
+        // SAFETY: releasing retained sampler, queue, and device handles owned by this host.
         unsafe {
+            for sampler in samplers {
+                if sampler != 0 {
+                    (self.wm.NSObject_release)(sampler);
+                }
+            }
             if self.queue != 0 {
                 (self.wm.NSObject_release)(self.queue);
             }
@@ -444,6 +487,308 @@ impl HostMemory for MetalHost {
     }
 }
 
+fn read_descriptor_entry(at: MetalCpuDescriptor) -> DescriptorEntry {
+    if at.ptr == 0 {
+        return DescriptorEntry::default();
+    }
+    // SAFETY: caller passes a valid slot handle inside a live MetalDescriptorHeap.
+    unsafe { std::ptr::read_unaligned(at.ptr as *const DescriptorEntry) }
+}
+
+fn write_descriptor_entry(at: MetalCpuDescriptor, entry: DescriptorEntry) {
+    if at.ptr == 0 {
+        return;
+    }
+    // SAFETY: caller passes a valid slot handle inside a live MetalDescriptorHeap.
+    unsafe { std::ptr::write_unaligned(at.ptr as *mut DescriptorEntry, entry) };
+}
+
+fn write_buffer_descriptor(
+    buffer: Option<&MetalBuffer>,
+    byte_offset: u64,
+    byte_size: u64,
+    at: MetalCpuDescriptor,
+) {
+    let entry = match buffer {
+        Some(buf) if buf.gpu_address != 0 && byte_offset <= buf.size => {
+            let max_len = buf.size - byte_offset;
+            let clamped = if byte_size == 0 {
+                max_len
+            } else {
+                byte_size.min(max_len)
+            };
+            let gpu_va = buf.gpu_address.saturating_add(byte_offset);
+            DescriptorEntry::buffer(gpu_va, clamped)
+        }
+        _ => DescriptorEntry::default(),
+    };
+    write_descriptor_entry(at, entry);
+}
+
+fn buffer_element_bytes(format: u32, structure_byte_stride: u32, raw: bool) -> Option<u64> {
+    if raw {
+        return Some(4);
+    }
+    if structure_byte_stride > 0 {
+        return Some(u64::from(structure_byte_stride));
+    }
+    let (bytes, side) = crate::resource::element(format)?;
+    (side == 1).then_some(bytes)
+}
+
+fn metal_address_mode(mode: i32) -> u8 {
+    // D3D12_TEXTURE_ADDRESS_MODE: 1=WRAP, 2=MIRROR, 3=CLAMP, 4=BORDER, 5=MIRROR_ONCE.
+    match mode {
+        2 => 3,
+        3 => 0,
+        4 => 5,
+        5 => 1,
+        _ => 2,
+    }
+}
+
+fn metal_sampler_info(desc: &SamplerDesc) -> SamplerInfo {
+    let filter = desc.filter;
+    let anisotropic = filter & 0x40 != 0;
+    let border_color = match desc.border_color {
+        [r, g, b, a] if a == 0.0 && r == 0.0 && g == 0.0 && b == 0.0 => 0,
+        [r, g, b, _] if r == 0.0 && g == 0.0 && b == 0.0 => 1,
+        _ => 2,
+    };
+    let compare_function = if filter & 0x80 != 0 {
+        (desc.comparison_func - 1).clamp(0, 7) as u8
+    } else {
+        7
+    };
+    SamplerInfo {
+        min_filter: u8::from(filter & 0x10 != 0 || anisotropic),
+        mag_filter: u8::from(filter & 0x04 != 0 || anisotropic),
+        mip_filter: if filter & 0x01 != 0 || anisotropic { 2 } else { 1 },
+        r_address_mode: metal_address_mode(desc.address_w),
+        s_address_mode: metal_address_mode(desc.address_u),
+        t_address_mode: metal_address_mode(desc.address_v),
+        border_color,
+        compare_function,
+        lod_min_clamp: desc.min_lod,
+        lod_max_clamp: desc.max_lod,
+        max_anisotropy: if anisotropic {
+            desc.max_anisotropy.clamp(1, 16)
+        } else {
+            1
+        },
+        normalized_coords: true,
+        lod_average: false,
+        support_argument_buffers: true,
+        gpu_resource_id: 0,
+    }
+}
+
+fn write_typed_buffer_view(
+    buf: &MetalBuffer,
+    format: u32,
+    first_element: u64,
+    num_elements: u32,
+    structure_byte_stride: u32,
+    raw: bool,
+    at: MetalCpuDescriptor,
+) {
+    let Some(stride) = buffer_element_bytes(format, structure_byte_stride, raw) else {
+        write_descriptor_entry(at, DescriptorEntry::default());
+        return;
+    };
+    write_buffer_descriptor(
+        Some(buf),
+        first_element.saturating_mul(stride),
+        u64::from(num_elements).saturating_mul(stride),
+        at,
+    );
+}
+
+impl MetalHost {
+    fn write_sampler(&self, desc: &SamplerDesc, at: MetalCpuDescriptor) {
+        let mut info = metal_sampler_info(desc);
+        // SAFETY: `info` outlives the winemetal sampler creation call.
+        let handle = unsafe { (self.wm.MTLDevice_newSamplerState)(self.device, &mut info) };
+        if handle == 0 {
+            write_descriptor_entry(at, DescriptorEntry::default());
+            return;
+        }
+        self.samplers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(handle);
+        write_descriptor_entry(at, DescriptorEntry::sampler(info.gpu_resource_id, desc.mip_lod_bias));
+    }
+}
+
+impl HostDescriptors for MetalHost {
+    type Buffer = MetalBuffer;
+    type DescriptorHeap = MetalDescriptorHeap;
+    type CpuDescriptor = MetalCpuDescriptor;
+    type DescriptorError = &'static str;
+
+    fn create_descriptor_heap(
+        &self,
+        kind: DescriptorHeapKind,
+        count: u32,
+        _shader_visible: bool,
+    ) -> Result<Self::DescriptorHeap, Self::DescriptorError> {
+        let slots = count.max(1);
+        let byte_len = u64::from(slots) * size_of::<DescriptorEntry>() as u64;
+        let buffer = self
+            .alloc_buffer(byte_len, STORAGE_SHARED)
+            .ok_or("failed to allocate Metal descriptor heap")?;
+        if buffer.cpu_ptr.is_null() {
+            return Err("Metal descriptor heap has no CPU mapping");
+        }
+        // SAFETY: `buffer` holds at least `byte_len` writable bytes of shared memory.
+        unsafe { std::ptr::write_bytes(buffer.cpu_ptr, 0, byte_len as usize) };
+        Ok(MetalDescriptorHeap {
+            kind,
+            count: slots,
+            buffer,
+        })
+    }
+
+    fn descriptor_increment(&self, _kind: DescriptorHeapKind) -> u32 {
+        size_of::<DescriptorEntry>() as u32
+    }
+
+    fn copy_descriptors(
+        &self,
+        _kind: DescriptorHeapKind,
+        dsts: &[Self::CpuDescriptor],
+        srcs: &[Self::CpuDescriptor],
+    ) {
+        for (&dst, &src) in dsts.iter().zip(srcs) {
+            if dst.ptr != 0 && src.ptr != 0 {
+                write_descriptor_entry(dst, read_descriptor_entry(src));
+            }
+        }
+    }
+
+    fn copy_descriptors_simple(
+        &self,
+        _kind: DescriptorHeapKind,
+        count: u32,
+        dst_start: Self::CpuDescriptor,
+        src_start: Self::CpuDescriptor,
+    ) {
+        if count == 0 || dst_start.ptr == 0 || src_start.ptr == 0 {
+            return;
+        }
+        let bytes = count as usize * size_of::<DescriptorEntry>();
+        // SAFETY: caller guarantees `count` contiguous valid slots at `src_start` and `dst_start`.
+        unsafe {
+            std::ptr::copy(
+                src_start.ptr as *const u8,
+                dst_start.ptr as *mut u8,
+                bytes,
+            );
+        }
+    }
+
+    fn create_null_sampler(&self, at: Self::CpuDescriptor) {
+        let default = SamplerDesc {
+            address_u: 3,
+            address_v: 3,
+            address_w: 3,
+            comparison_func: 1,
+            max_anisotropy: 1,
+            max_lod: f32::MAX,
+            ..SamplerDesc::default()
+        };
+        self.write_sampler(&default, at);
+    }
+
+    fn create_raw_buffer_view(
+        &self,
+        buffer: Option<&Self::Buffer>,
+        first_dword: u64,
+        dwords: u32,
+        _uav: bool,
+        at: Self::CpuDescriptor,
+    ) {
+        let offset = first_dword.saturating_mul(4);
+        let size = u64::from(dwords).saturating_mul(4);
+        write_buffer_descriptor(buffer, offset, size, at);
+    }
+
+    fn create_sampler(&self, desc: &SamplerDesc, at: Self::CpuDescriptor) {
+        self.write_sampler(desc, at);
+    }
+
+    fn create_srv(
+        &self,
+        resource: Option<&Self::Buffer>,
+        desc: Option<&SrvDesc>,
+        at: Self::CpuDescriptor,
+    ) {
+        match (resource, desc) {
+            (None, _) => write_descriptor_entry(at, DescriptorEntry::default()),
+            (Some(buf), None) => write_buffer_descriptor(Some(buf), 0, buf.size, at),
+            (
+                Some(buf),
+                Some(SrvDesc {
+                    format,
+                    view:
+                        SrvView::Buffer {
+                            first_element,
+                            num_elements,
+                            structure_byte_stride,
+                            raw,
+                        },
+                    ..
+                }),
+            ) => write_typed_buffer_view(
+                buf,
+                *format,
+                *first_element,
+                *num_elements,
+                *structure_byte_stride,
+                *raw,
+                at,
+            ),
+            (Some(_), Some(_)) => write_descriptor_entry(at, DescriptorEntry::default()),
+        }
+    }
+
+    fn create_uav(
+        &self,
+        resource: Option<&Self::Buffer>,
+        desc: Option<&UavDesc>,
+        at: Self::CpuDescriptor,
+    ) {
+        match (resource, desc) {
+            (None, _) => write_descriptor_entry(at, DescriptorEntry::default()),
+            (Some(buf), None) => write_buffer_descriptor(Some(buf), 0, buf.size, at),
+            (
+                Some(buf),
+                Some(UavDesc {
+                    format,
+                    view:
+                        UavView::Buffer {
+                            first_element,
+                            num_elements,
+                            structure_byte_stride,
+                            raw,
+                            ..
+                        },
+                }),
+            ) => write_typed_buffer_view(
+                buf,
+                *format,
+                *first_element,
+                *num_elements,
+                *structure_byte_stride,
+                *raw,
+                at,
+            ),
+            (Some(_), Some(_)) => write_descriptor_entry(at, DescriptorEntry::default()),
+        }
+    }
+}
+
 /// The global Metal host instance, if available under Wine.
 pub(crate) fn metal_host() -> Option<&'static MetalHost> {
     static METAL: OnceLock<Option<MetalHost>> = OnceLock::new();
@@ -654,5 +999,126 @@ mod tests {
             VirtualFree(src_mem.cast(), 0, MEM_RELEASE);
             VirtualFree(dst_mem.cast(), 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn metal_descriptors_heap_samplers_and_buffer_views_roundtrip() {
+        let Some(metal) = metal_host() else {
+            eprintln!("winemetal is unavailable in this environment: test skipped");
+            return;
+        };
+
+        assert_eq!(
+            metal.descriptor_increment(DescriptorHeapKind::Resource),
+            size_of::<DescriptorEntry>() as u32
+        );
+        assert_eq!(
+            metal.descriptor_increment(DescriptorHeapKind::Sampler),
+            size_of::<DescriptorEntry>() as u32
+        );
+
+        let src_heap = metal
+            .create_descriptor_heap(DescriptorHeapKind::Resource, 8, false)
+            .expect("source resource heap");
+        let dst_heap = metal
+            .create_descriptor_heap(DescriptorHeapKind::Resource, 8, true)
+            .expect("shader-visible resource heap");
+        let samp_heap = metal
+            .create_descriptor_heap(DescriptorHeapKind::Sampler, 4, true)
+            .expect("sampler heap");
+
+        let buf = metal.default_buffer(4096).expect("default Metal buffer");
+        assert!(src_heap.cpu_handle(8).ptr == 0);
+
+        // Slot 0: raw buffer SRV (dwords 4..10 => offset 16, size 24).
+        metal.create_raw_buffer_view(Some(&buf), 4, 6, false, src_heap.cpu_handle(0));
+        assert_eq!(
+            src_heap.read_slot(0),
+            Some(DescriptorEntry::buffer(buf.gpu_address + 16, 24))
+        );
+
+        // Slot 1: structured SRV (stride 32, elements 2..6 => offset 64, size 128).
+        metal.create_srv(
+            Some(&buf),
+            Some(&SrvDesc {
+                format: 0,
+                shader_4_component_mapping: 0,
+                view: SrvView::Buffer {
+                    first_element: 2,
+                    num_elements: 4,
+                    structure_byte_stride: 32,
+                    raw: false,
+                },
+            }),
+            src_heap.cpu_handle(1),
+        );
+        assert_eq!(
+            src_heap.read_slot(1),
+            Some(DescriptorEntry::buffer(buf.gpu_address + 64, 128))
+        );
+
+        // Slot 2: typed R32_FLOAT (DXGI format 41 -> 4 bytes/elem) UAV.
+        metal.create_uav(
+            Some(&buf),
+            Some(&UavDesc {
+                format: 41,
+                view: UavView::Buffer {
+                    first_element: 10,
+                    num_elements: 16,
+                    structure_byte_stride: 0,
+                    counter_offset_in_bytes: 0,
+                    raw: false,
+                },
+            }),
+            src_heap.cpu_handle(2),
+        );
+        assert_eq!(
+            src_heap.read_slot(2),
+            Some(DescriptorEntry::buffer(buf.gpu_address + 40, 64))
+        );
+
+        // Slot 3: null view writes zeroed DescriptorEntry.
+        metal.create_srv(None, None, src_heap.cpu_handle(3));
+        assert_eq!(src_heap.read_slot(3), Some(DescriptorEntry::default()));
+
+        // Copy descriptors individually and via contiguous simple copy into dst_heap.
+        metal.copy_descriptors_simple(
+            DescriptorHeapKind::Resource,
+            3,
+            dst_heap.cpu_handle(0),
+            src_heap.cpu_handle(0),
+        );
+        metal.copy_descriptors(
+            DescriptorHeapKind::Resource,
+            &[dst_heap.cpu_handle(5), dst_heap.cpu_handle(6)],
+            &[src_heap.cpu_handle(2), src_heap.cpu_handle(0)],
+        );
+        assert_eq!(dst_heap.read_slot(0), src_heap.read_slot(0));
+        assert_eq!(dst_heap.read_slot(1), src_heap.read_slot(1));
+        assert_eq!(dst_heap.read_slot(2), src_heap.read_slot(2));
+        assert_eq!(dst_heap.read_slot(5), src_heap.read_slot(2));
+        assert_eq!(dst_heap.read_slot(6), src_heap.read_slot(0));
+
+        // Samplers: null default + explicit linear wrap sampler.
+        metal.create_null_sampler(samp_heap.cpu_handle(0));
+        let null_samp = samp_heap.read_slot(0).expect("null sampler slot");
+        assert_ne!(null_samp.gpu_va, 0, "Metal sampler should have gpuResourceID");
+
+        let custom_desc = SamplerDesc {
+            filter: 0x15, // MIN_MAG_MIP_LINEAR
+            address_u: 1, // WRAP
+            address_v: 1,
+            address_w: 1,
+            mip_lod_bias: 0.5,
+            max_anisotropy: 1,
+            comparison_func: 1,
+            border_color: [0.0; 4],
+            min_lod: 0.0,
+            max_lod: 8.0,
+        };
+        metal.create_sampler(&custom_desc, samp_heap.cpu_handle(1));
+        let linear_samp = samp_heap.read_slot(1).expect("linear sampler slot");
+        assert_ne!(linear_samp.gpu_va, 0, "Metal sampler should have gpuResourceID");
+        assert_eq!(linear_samp.metadata, u64::from(0.5_f32.to_bits()));
     }
 }
