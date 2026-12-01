@@ -9,6 +9,7 @@
 //!   with the bytes made since the last report;
 //! - the live sizes of registries no line reports: the views' arena, the
 //!   view bitmaps, the widened copies, the exact copies.
+//!
 //! Creations are not followed to their release (D3D12 objects give no
 //! safe hook): "made" is an upper bound of what a site holds.
 
@@ -28,8 +29,12 @@ pub(crate) fn on() -> bool {
     })
 }
 
-/// (kind, file, line) → (resources made, bytes made, bytes made since the last report).
-type Made = HashMap<(&'static str, &'static str, u32), (u64, u64, u64)>;
+/// A creation site: (kind, file, line).
+type Site = (&'static str, &'static str, u32);
+/// Resources made, bytes made, bytes made since the last report.
+type Counts = (u64, u64, u64);
+/// Every site's counts.
+type Made = HashMap<Site, Counts>;
 static MADE: Mutex<Option<Made>> = Mutex::new(None);
 
 /// A resource of `bytes` was made, of `kind`, at the caller.
@@ -68,7 +73,7 @@ pub(crate) fn log() {
     if !on() {
         return;
     }
-    let mut rows: Vec<((&'static str, &'static str, u32), (u64, u64, u64))> = {
+    let mut rows: Vec<(Site, Counts)> = {
         let mut map = MADE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(map) = map.as_mut() else { return };
         let rows = map.iter().map(|(k, v)| (*k, *v)).collect();
