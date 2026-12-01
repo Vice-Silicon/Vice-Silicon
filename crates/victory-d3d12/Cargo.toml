@@ -14,6 +14,9 @@ publish.workspace = true
 name = "victory_d3d12"
 crate-type = ["cdylib", "rlib"]
 
+[dependencies]
+victory-alloc = { workspace = true, optional = true }
+
 [target.'cfg(windows)'.dependencies]
 victory-metal.workspace = true
 tracing.workspace = true
@@ -35,6 +38,12 @@ windows = { workspace = true, features = [
 # The tests compile their compute shaders as VIctory compiles its passes.
 [target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = ["Win32_Graphics_Direct3D_Fxc"] }
+
+[features]
+default = ["mimalloc"]
+# mimalloc in place of the Windows heap (`victory-alloc`; `VICTORY_ALLOC=system`
+# goes back to the heap at run time, `--no-default-features` builds without it).
+mimalloc = ["dep:victory-alloc"]
 
 [lints]
 workspace = true
