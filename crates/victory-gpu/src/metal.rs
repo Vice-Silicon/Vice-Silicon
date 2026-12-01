@@ -15,9 +15,9 @@ use victory_metal::{
 };
 use crate::backend::{
     BackendKind, BufferState, ClearRect, DescriptorHeapKind, HostBackend, HostCommands,
-    HostDescriptors, HostGpu, HostMemory, HostRenderTargets, HostTextures, SamplerDesc, SrvDesc,
-    SrvView, TextureBox, TextureCopyLocation, TextureFootprint, TextureState, TitleBuffer, UavDesc,
-    UavView,
+    HostDescriptors, HostExecution, HostGpu, HostMemory, HostRenderTargets, HostTextures,
+    SamplerDesc, SrvDesc, SrvView, TextureBox, TextureCopyLocation, TextureFootprint,
+    TextureState, TitleBuffer, UavDesc, UavView,
 };
 use crate::host::MeshSupport;
 
@@ -146,6 +146,8 @@ struct MetalListState {
     ops: Vec<MetalOp>,
     rtvs: Vec<MetalRenderTargetView>,
     dsv: Option<MetalDepthStencilView>,
+    resource_heap: Handle,
+    sampler_heap: Handle,
 }
 
 /// Command list recorded for Metal execution.
@@ -166,6 +168,13 @@ impl MetalList {
         if handle != 0 {
             // SAFETY: handle is a live winemetal object borrowed for recording.
             unsafe { (self.wm.NSObject_retain)(handle) };
+        }
+    }
+
+    fn release(&self, handle: Handle) {
+        if handle != 0 {
+            // SAFETY: handle was previously retained on this list.
+            unsafe { (self.wm.NSObject_release)(handle) };
         }
     }
 
@@ -209,33 +218,48 @@ impl MetalList {
 
 impl Drop for MetalList {
     fn drop(&mut self) {
-        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
-        let ops = std::mem::take(&mut state.ops);
-        let rtvs = std::mem::take(&mut state.rtvs);
-        let dsv = state.dsv.take();
-        // SAFETY: releasing all retained handles held by recorded ops and bound views.
-        unsafe {
-            for op in ops {
-                let (h0, h1) = op.retained_handles();
-                if h0 != 0 {
-                    (self.wm.NSObject_release)(h0);
-                }
-                if h1 != 0 {
-                    (self.wm.NSObject_release)(h1);
-                }
-            }
-            for rtv in rtvs {
-                if rtv.texture != 0 {
-                    (self.wm.NSObject_release)(rtv.texture);
-                }
-            }
-            if let Some(dsv) = dsv
-                && dsv.texture != 0
-            {
-                (self.wm.NSObject_release)(dsv.texture);
-            }
+        let (ops, rtvs, dsv, res_heap, samp_heap) = {
+            let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+            (
+                std::mem::take(&mut state.ops),
+                std::mem::take(&mut state.rtvs),
+                state.dsv.take(),
+                std::mem::take(&mut state.resource_heap),
+                std::mem::take(&mut state.sampler_heap),
+            )
+        };
+        for op in ops {
+            let (h0, h1) = op.retained_handles();
+            self.release(h0);
+            self.release(h1);
         }
+        for rtv in rtvs {
+            self.release(rtv.texture);
+        }
+        if let Some(dsv) = dsv {
+            self.release(dsv.texture);
+        }
+        self.release(res_heap);
+        self.release(samp_heap);
     }
+}
+
+/// Command kind encoded by an indirect signature.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MetalIndirectKind {
+    Draw,
+    DrawIndexed,
+    Dispatch,
+    DispatchMesh,
+}
+
+/// Indirect command signature for [`HostExecution::execute_indirect`].
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MetalCommandSignature {
+    pub(crate) kind: MetalIndirectKind,
+    pub(crate) byte_stride: u32,
 }
 
 /// A render-target view pointing at a [`MetalTexture`] subresource.
@@ -1593,6 +1617,75 @@ impl HostRenderTargets for MetalList {
     }
 }
 
+impl HostExecution for MetalList {
+    type Buffer = MetalBuffer;
+    type Texture = MetalTexture;
+    type DescriptorHeap = MetalDescriptorHeap;
+    type CommandSignature = MetalCommandSignature;
+
+    fn set_descriptor_heaps(&self, heaps: &[&Self::DescriptorHeap]) {
+        let (old_res, old_samp) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed {
+                return;
+            }
+            let old_res = std::mem::take(&mut state.resource_heap);
+            let old_samp = std::mem::take(&mut state.sampler_heap);
+            for heap in heaps {
+                self.retain(heap.buffer.handle);
+                match heap.kind {
+                    DescriptorHeapKind::Resource => state.resource_heap = heap.buffer.handle,
+                    DescriptorHeapKind::Sampler => state.sampler_heap = heap.buffer.handle,
+                }
+            }
+            (old_res, old_samp)
+        };
+        self.release(old_res);
+        self.release(old_samp);
+    }
+
+    fn execute_indirect(
+        &self,
+        _signature: &Self::CommandSignature,
+        _max_count: u32,
+        _args: &Self::Buffer,
+        _args_offset: u64,
+        _count: Option<(&Self::Buffer, u64)>,
+    ) {
+        // Indirect draw/dispatch encoding activates once PSO & root bindings are bound.
+    }
+
+    fn resolve_subresource(
+        &self,
+        dst: &Self::Texture,
+        dst_subresource: u32,
+        src: &Self::Texture,
+        src_subresource: u32,
+        _format: u32,
+        clip_region: Option<(u32, u32)>,
+    ) {
+        let (src_level, src_slice) = src.subresource(src_subresource);
+        let (dst_level, dst_slice) = dst.subresource(dst_subresource);
+        let mut src_size = src.mip_size(src_level);
+        let dst_size = dst.mip_size(dst_level);
+        if let Some((w, h)) = clip_region {
+            src_size.width = src_size.width.min(u64::from(w)).min(dst_size.width).max(1);
+            src_size.height = src_size.height.min(u64::from(h)).min(dst_size.height).max(1);
+        }
+        self.record_pair(src.handle, dst.handle, || MetalOp::CopyTextureToTexture {
+            src: src.handle,
+            src_slice,
+            src_level,
+            src_origin: Origin::default(),
+            src_size,
+            dst: dst.handle,
+            dst_slice,
+            dst_level,
+            dst_origin: Origin::default(),
+        });
+    }
+}
+
 /// The global Metal host instance, if available under Wine.
 pub(crate) fn metal_host() -> Option<&'static MetalHost> {
     static METAL: OnceLock<Option<MetalHost>> = OnceLock::new();
@@ -2120,6 +2213,99 @@ mod tests {
             // SAFETY: `buf_rb_ptr` spans 4096 bytes after completed GPU execution.
             let word = unsafe { rb_words.add(i).read_volatile() };
             assert_eq!(word, 0xABAB_ABAB, "UAV fill mismatch at word {i}");
+        }
+    }
+
+    #[test]
+    fn metal_execution_heaps_and_resolve_roundtrip() {
+        let Some(metal) = metal_host() else {
+            eprintln!("winemetal is unavailable in this environment: test skipped");
+            return;
+        };
+
+        const SRC_W: u32 = 8;
+        const SRC_H: u32 = 8;
+        const DST_W: u32 = 4;
+        const DST_H: u32 = 4;
+        const ROW_PITCH: u32 = 256;
+        const DXGI_RGBA8: u32 = 28;
+
+        let res_heap = metal
+            .create_descriptor_heap(DescriptorHeapKind::Resource, 4, true)
+            .expect("resource heap");
+        let samp_heap = metal
+            .create_descriptor_heap(DescriptorHeapKind::Sampler, 4, true)
+            .expect("sampler heap");
+
+        let src_tex = metal
+            .render_target_2d(DXGI_RGBA8, SRC_W, SRC_H)
+            .expect("source texture");
+        let dst_tex = metal
+            .texture_2d(DXGI_RGBA8, DST_W, DST_H, 1, 1)
+            .expect("dest texture");
+        let rtv = src_tex.rtv(0);
+
+        let (rb_buf, rb_ptr) = metal
+            .readback_buffer(u64::from(ROW_PITCH * DST_H))
+            .expect("readback buffer");
+        let rb_res: MetalResource = rb_buf.into();
+
+        let indirect_buf = metal.default_buffer(64).expect("indirect args buffer");
+        let sig = MetalCommandSignature {
+            kind: MetalIndirectKind::Dispatch,
+            byte_stride: 12,
+        };
+
+        let list = metal.new_list().expect("MetalList");
+        list.set_descriptor_heaps(&[&res_heap, &samp_heap]);
+        {
+            let state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(state.resource_heap, res_heap.buffer.handle);
+            assert_eq!(state.sampler_heap, samp_heap.buffer.handle);
+        }
+
+        // Clear source to coral [1.0, 0.5, 0.25, 1.0], then clipped resolve into 4x4 dst.
+        list.clear_render_target_view(&rtv, [1.0, 0.5, 0.25, 1.0], &[]);
+        list.resolve_subresource(&dst_tex, 0, &src_tex, 0, DXGI_RGBA8, Some((DST_W, DST_H)));
+        list.execute_indirect(&sig, 0, &indirect_buf, 0, None);
+
+        let dst_res: MetalResource = dst_tex.into();
+        list.texture_barriers(&[(
+            &dst_res,
+            TextureState::COPY_DEST,
+            TextureState::COPY_SOURCE,
+        )]);
+        list.copy_texture_region(
+            &TextureCopyLocation::PlacedFootprint {
+                resource: &rb_res,
+                footprint: TextureFootprint {
+                    offset: 0,
+                    format: DXGI_RGBA8,
+                    width: DST_W,
+                    height: DST_H,
+                    depth: 1,
+                    row_pitch: ROW_PITCH,
+                },
+            },
+            0,
+            0,
+            0,
+            &TextureCopyLocation::Subresource {
+                resource: &dst_res,
+                index: 0,
+            },
+            None,
+        );
+        list.close();
+        metal.execute(&[&list]);
+
+        for y in 0..DST_H {
+            for x in 0..DST_W {
+                let off = (y * ROW_PITCH + x * 4) as usize;
+                // SAFETY: `rb_ptr` spans readback allocation after Metal completion.
+                let px = unsafe { std::slice::from_raw_parts(rb_ptr.add(off), 4) };
+                assert_eq!(px, &[255, 128, 64, 255], "resolved pixel mismatch at ({x}, {y})");
+            }
         }
     }
 }
