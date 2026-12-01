@@ -940,8 +940,11 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn d3dmetal_probes_graphics_rtv_and_compute_uav_hdr_passes() {
+        use crate::backend::{
+            HostCompute, HostExecution, HostGraphics, HostGraphicsBindings, HostRect,
+            HostRenderTargets, Viewport,
+        };
         use std::sync::{Arc, Mutex};
-        use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::*;
         use windows::Win32::Graphics::Direct3D12::*;
@@ -1096,31 +1099,29 @@ void cs(uint3 tid : SV_DispatchThreadID) {
         const RENDER_TARGET: u32 = 0x4;
         const UNORDERED: u32 = 0x8;
         crate::list::ensure_state(&list, rt_res, RENDER_TARGET);
-        // SAFETY: open command list, live PSO/root/RTV heap.
-        unsafe {
-            let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
-            let vp = D3D12_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: 0.0,
-                Width: 4.0,
-                Height: 4.0,
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
-            };
-            let sc = RECT {
-                left: 0,
-                top: 0,
-                right: 4,
-                bottom: 4,
-            };
-            list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
-            list.list.RSSetViewports(&[vp]);
-            list.list.RSSetScissorRects(&[sc]);
-            list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            list.list.SetGraphicsRootSignature(&gfx_root);
-            list.list.SetPipelineState(&gfx_pso);
-            list.list.DrawInstanced(3, 1, 0, 0);
-        }
+        // SAFETY: live RTV heap descriptor handle.
+        let rtv = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+        let vp = Viewport {
+            top_left_x: 0.0,
+            top_left_y: 0.0,
+            width: 4.0,
+            height: 4.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let sc = HostRect {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        };
+        HostRenderTargets::set_render_targets(&list, &[rtv], None);
+        HostGraphics::set_viewports(&list, &[vp]);
+        HostGraphics::set_scissor_rects(&list, &[sc]);
+        HostGraphics::set_primitive_topology(&list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32);
+        HostGraphicsBindings::set_graphics_root_signature(&list, &gfx_root);
+        HostCompute::set_pipeline_state(&list, &gfx_pso);
+        HostGraphics::draw_instanced(&list, 3, 1, 0, 0);
         probe_texture_with_clock(
             &clock,
             MAX_PROBES,
@@ -1133,15 +1134,13 @@ void cs(uint3 tid : SV_DispatchThreadID) {
         );
 
         crate::list::ensure_state(&list, uav_res, UNORDERED);
-        // SAFETY: open command list, live compute PSO/root/UAV descriptor heap.
-        unsafe {
-            list.list.SetDescriptorHeaps(&[Some(uav_heap.clone())]);
-            list.list.SetComputeRootSignature(&cs_root);
-            list.list
-                .SetComputeRootDescriptorTable(0, uav_heap.GetGPUDescriptorHandleForHeapStart());
-            list.list.SetPipelineState(&cs_pso);
-            list.list.Dispatch(1, 1, 1);
-        }
+        // SAFETY: live UAV heap GPU descriptor handle.
+        let uav_gpu = unsafe { uav_heap.GetGPUDescriptorHandleForHeapStart() };
+        HostExecution::set_descriptor_heaps(&list, &[&uav_heap]);
+        HostCompute::set_compute_root_signature(&list, &cs_root);
+        HostGraphicsBindings::set_compute_descriptor_table(&list, 0, &uav_gpu);
+        HostCompute::set_pipeline_state(&list, &cs_pso);
+        HostCompute::dispatch(&list, 1, 1, 1);
         probe_texture_with_clock(
             &clock,
             MAX_PROBES,
