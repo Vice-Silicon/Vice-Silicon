@@ -7374,6 +7374,9 @@ impl Batch {
         if work.is_empty() {
             return 0;
         }
+        if !flight::has_ahead_footprint() {
+            return self.flush_work_now(work);
+        }
         let (mut safe, mut conflicting) = (Vec::new(), Vec::new());
         for item in work {
             let key = std::sync::Arc::as_ptr(&item.0) as usize;
