@@ -26,10 +26,14 @@ pub(crate) fn compute(
     })?;
     debug::dump(dxil, &converted);
     let started = std::time::Instant::now();
-    let pso = gpu
-        .wm
-        .compute_pipeline(gpu.device, &converted.metallib, c"main")
-        .inspect(|_| submit::add_since(submit::S::PsoUs, started))
+    let pso = match archive::on(gpu) {
+        Some(msc) => archive::compute(msc, gpu, &converted.metallib),
+        None => gpu
+            .wm
+            .compute_pipeline(gpu.device, &converted.metallib, c"main")
+            .map_err(str::to_string),
+    }
+    .inspect(|_| submit::add_since(submit::S::PsoUs, started))
         .map_err(|why| {
             eprintln!("victory-d3d12: no Metal pipeline: {why}");
             windows_core::Error::from(E_INVALIDARG)

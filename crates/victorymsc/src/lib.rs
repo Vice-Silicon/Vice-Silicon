@@ -162,3 +162,24 @@ pub unsafe extern "system" fn victory_msc_release_ex(params: *mut c_void) -> i32
 pub unsafe extern "system" fn victory_msc_size_and_align(params: *mut c_void) -> i32 {
     call(7, params)
 }
+
+/// The pipeline archive (`VICTORY_D3D12_PIPELINE_ARCHIVE`), unix call 8:
+/// `params` is an `ArchiveParams` (`crates/victorymsc-unix`'s `archive`).
+/// 0 on success.
+///
+/// # Safety
+/// `params` points to an `ArchiveParams` whose device and folder are live.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn victory_msc_archive(params: *mut c_void) -> i32 {
+    call(8, params)
+}
+
+/// Makes a pipeline with the archive, unix call 9: `params` is an
+/// `ArchivedParams` (`crates/victorymsc-unix`'s `archive`). 0 on success.
+///
+/// # Safety
+/// `params` points to an `ArchivedParams` whose Metal objects are live.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn victory_msc_archived_pipeline(params: *mut c_void) -> i32 {
+    call(9, params)
+}

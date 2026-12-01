@@ -173,6 +173,12 @@ pub struct Device {
     pub(crate) gpu: &'static Gpu,
 }
 
+impl Drop for Device {
+    fn drop(&mut self) {
+        archive::device_released();
+    }
+}
+
 impl Device_Impl {
     /// This device as the interface the objects it makes keep.
     pub(crate) fn device2(&self) -> ID3D12Device2 {
@@ -436,6 +442,7 @@ impl ID3DBlob_Impl for Blob_Impl {
     }
 }
 
+pub mod archive;
 mod cache;
 mod cmds;
 mod debug;
@@ -478,6 +485,15 @@ pub(crate) fn hand_out<I: Interface>(
     unsafe { object.query(riid, out) }.ok()
 }
 
+/// Writes the Metal pipelines added to the pipeline archive since its last
+/// write (`VICTORY_D3D12_PIPELINE_ARCHIVE`, [`archive`]); nothing without
+/// it. VIctory calls it where it saves its pipeline cache, as a run or a
+/// pre-build ends.
+#[unsafe(no_mangle)]
+pub extern "system" fn VictoryPipelineArchiveWrite() {
+    archive::write_at_end();
+}
+
 /// `D3D12CreateDevice`: a device on the Mac's GPU, whatever adapter is named.
 ///
 /// # Safety
@@ -497,6 +513,7 @@ pub unsafe extern "system" fn D3D12CreateDevice(
         return S_FALSE;
     }
     let device: ID3D12Device3 = Device { gpu }.into();
+    archive::device_made();
     match hand_out(device, riid, out) {
         Ok(()) => S_OK,
         Err(e) => e.code(),

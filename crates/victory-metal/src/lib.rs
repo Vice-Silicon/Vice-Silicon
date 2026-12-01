@@ -1061,6 +1061,142 @@ pub struct Msc {
     convert_ex: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
     release_ex: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
     size_and_align: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+    /// The pipeline archive's two calls: `None` from an older victorymsc.
+    archive: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+    archived_pipeline: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+}
+
+/// A request about the pipeline archive (`crates/victorymsc-unix`'s
+/// `archive::ArchiveParams`, field for field): see [`Msc::archive_open`].
+#[repr(C)]
+pub struct ArchiveParams {
+    pub op: u32,
+    pub reserved: u32,
+    pub device: u64,
+    pub dir: *const c_char,
+    pub budget_mb: u64,
+    pub quiet_ms: u64,
+    pub max_age_ms: u64,
+    pub shards: u64,
+    pub removed: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub added: u64,
+    pub add_failures: u64,
+    pub pending: u64,
+    pub hit_us: u64,
+    pub miss_us: u64,
+    pub written: u64,
+    pub written_bytes: u64,
+    pub write_ms: u64,
+    pub folder: [u8; 512],
+    pub error: [u8; 256],
+}
+
+const _: () = assert!(size_of::<ArchiveParams>() == 912);
+
+/// What the pipeline archive says of itself ([`Msc::archive_open`],
+/// [`Msc::archive_write`]).
+#[derive(Clone, Debug, Default)]
+pub struct ArchiveState {
+    /// The shard folder (a unix path).
+    pub folder: String,
+    /// Shards looked up in, and shards removed when it opened (damaged, or
+    /// over the budget).
+    pub shards: u64,
+    pub removed: u64,
+    /// Pipelines found in it, compiled by Metal, added to this run's
+    /// shard, not added, and added but not written yet.
+    pub hits: u64,
+    pub misses: u64,
+    pub added: u64,
+    pub add_failures: u64,
+    pub pending: u64,
+    /// Microseconds making the pipelines found, and those compiled (with
+    /// their lookups and additions).
+    pub hit_us: u64,
+    pub miss_us: u64,
+    /// Of the last write: pipelines, bytes and milliseconds (0 if nothing
+    /// was written).
+    pub written: u64,
+    pub written_bytes: u64,
+    pub write_ms: u64,
+}
+
+impl Default for ArchiveParams {
+    fn default() -> Self {
+        ArchiveParams {
+            op: 0,
+            reserved: 0,
+            device: 0,
+            dir: std::ptr::null(),
+            budget_mb: 0,
+            quiet_ms: 0,
+            max_age_ms: 0,
+            shards: 0,
+            removed: 0,
+            hits: 0,
+            misses: 0,
+            added: 0,
+            add_failures: 0,
+            pending: 0,
+            hit_us: 0,
+            miss_us: 0,
+            written: 0,
+            written_bytes: 0,
+            write_ms: 0,
+            folder: [0; 512],
+            error: [0; 256],
+        }
+    }
+}
+
+#[cfg(windows)]
+impl ArchiveParams {
+    fn state(&self) -> ArchiveState {
+        let end = self
+            .folder
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.folder.len());
+        ArchiveState {
+            folder: String::from_utf8_lossy(&self.folder[..end]).into_owned(),
+            shards: self.shards,
+            removed: self.removed,
+            hits: self.hits,
+            misses: self.misses,
+            added: self.added,
+            add_failures: self.add_failures,
+            pending: self.pending,
+            hit_us: self.hit_us,
+            miss_us: self.miss_us,
+            written: self.written,
+            written_bytes: self.written_bytes,
+            write_ms: self.write_ms,
+        }
+    }
+}
+
+/// A pipeline made with the archive (`crates/victorymsc-unix`'s
+/// `archive::ArchivedParams`, field for field).
+#[repr(C)]
+struct ArchivedParams {
+    kind: u32,
+    hit: u32,
+    device: u64,
+    function: u64,
+    render: *mut render::PipelineParams,
+    pso: u64,
+    error: [u8; 256],
+}
+
+const _: () = assert!(size_of::<ArchivedParams>() == 296);
+
+/// The NUL-terminated text in `bytes`.
+#[cfg(windows)]
+fn text_of(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
 /// What a stage is converted for ([`Msc::convert_ex`]).
@@ -1248,6 +1384,8 @@ impl Msc {
                         convert_ex: optional(c"victory_msc_convert_ex"),
                         release_ex: optional(c"victory_msc_release_ex"),
                         size_and_align: optional(c"victory_msc_size_and_align"),
+                        archive: optional(c"victory_msc_archive"),
+                        archived_pipeline: optional(c"victory_msc_archived_pipeline"),
                     })
                 }
             })
@@ -1490,6 +1628,128 @@ impl Msc {
             release((&raw mut p).cast());
             Ok(out)
         }
+    }
+
+    /// Whether this victorymsc keeps pipelines in an archive
+    /// ([`Msc::archive_open`]).
+    pub fn archives(&self) -> bool {
+        self.archive.is_some() && self.archived_pipeline.is_some()
+    }
+
+    fn archive_call(&self, p: &mut ArchiveParams) -> Result<ArchiveState, String> {
+        let f = self
+            .archive
+            .ok_or("this victorymsc keeps no pipeline archive")?;
+        // SAFETY: victorymsc's call with a block that outlives it; its
+        // device and folder are the caller's, live for the call.
+        if unsafe { f((&raw mut *p).cast()) } != 0 {
+            return Err(text_of(&p.error));
+        }
+        Ok(p.state())
+    }
+
+    /// Opens the pipeline archive in the folder `dir` (a unix path) for
+    /// `device`, once a process (again, it says what was opened): shards
+    /// within `budget_mb` megabytes are looked up in from now on, and
+    /// pipelines Metal compiles are added to this run's.
+    ///
+    /// # Safety
+    /// `device` is a live Metal device.
+    pub unsafe fn archive_open(
+        &self,
+        device: Handle,
+        dir: &std::ffi::CStr,
+        budget_mb: u64,
+    ) -> Result<ArchiveState, String> {
+        let mut p = ArchiveParams {
+            op: 0,
+            device,
+            dir: dir.as_ptr(),
+            budget_mb,
+            ..Default::default()
+        };
+        self.archive_call(&mut p)
+    }
+
+    /// Writes the pipelines added since the last write as a new shard,
+    /// once `quiet_ms` passed since the last was added or `max_age_ms`
+    /// since the first (both 0: now); what it wrote is in the state.
+    pub fn archive_write(&self, quiet_ms: u64, max_age_ms: u64) -> Result<ArchiveState, String> {
+        let mut p = ArchiveParams {
+            op: 1,
+            quiet_ms,
+            max_age_ms,
+            ..Default::default()
+        };
+        self.archive_call(&mut p)
+    }
+
+    /// The archive's counts.
+    pub fn archive_state(&self) -> Result<ArchiveState, String> {
+        let mut p = ArchiveParams {
+            op: 2,
+            ..Default::default()
+        };
+        self.archive_call(&mut p)
+    }
+
+    /// A compute pipeline of `function`, looked up in the archive and else
+    /// compiled (and added to it), described as winemetal's
+    /// `MTLDevice_newComputePipelineState` describes one; whether it was
+    /// found.
+    ///
+    /// # Safety
+    /// `device` and `function` are live Metal objects.
+    pub unsafe fn archived_compute(
+        &self,
+        device: Handle,
+        function: Handle,
+    ) -> Result<(Handle, bool), String> {
+        let f = self
+            .archived_pipeline
+            .ok_or("this victorymsc keeps no pipeline archive")?;
+        let mut p = ArchivedParams {
+            kind: 0,
+            hit: 0,
+            device,
+            function,
+            render: std::ptr::null_mut(),
+            pso: 0,
+            error: [0; 256],
+        };
+        // SAFETY: by the caller; the block outlives the call.
+        if unsafe { f((&raw mut p).cast()) } != 0 || p.pso == 0 {
+            return Err(text_of(&p.error));
+        }
+        Ok((p.pso, p.hit != 0))
+    }
+
+    /// As [`Msc::render_pipeline`], looked up in the archive first and
+    /// added to it if Metal compiled it; whether it was found.
+    ///
+    /// # Safety
+    /// As [`Msc::render_pipeline`].
+    pub unsafe fn archived_render(
+        &self,
+        r: &mut render::PipelineParams,
+    ) -> Result<(Handle, bool), String> {
+        let f = self
+            .archived_pipeline
+            .ok_or("this victorymsc keeps no pipeline archive")?;
+        let mut p = ArchivedParams {
+            kind: 1,
+            hit: 0,
+            device: r.device,
+            function: 0,
+            render: &raw mut *r,
+            pso: 0,
+            error: [0; 256],
+        };
+        // SAFETY: by the caller; the blocks outlive the call.
+        if unsafe { f((&raw mut p).cast()) } != 0 {
+            return Err(text_of(&r.error));
+        }
+        Ok((r.pso, p.hit != 0))
     }
 
     /// The size and alignment Metal gives the resource `p` describes in a

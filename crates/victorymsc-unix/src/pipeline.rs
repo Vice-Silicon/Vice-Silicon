@@ -8,6 +8,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 
+use crate::archive::{self, Archive};
 use crate::objc::{Id, objc_autoreleasePoolPop, objc_autoreleasePoolPush, objc_getClass};
 
 /// One color attachment's format and blending, in Metal's values
@@ -256,12 +257,108 @@ unsafe fn attachments(desc: Id, p: &PipelineParams) {
     }
 }
 
+/// A mesh render pipeline of `desc` on `device`: as ever without
+/// `archive`; with it, looked up in its archives first and, if Metal
+/// compiled it, added to it. Whether it was found sets `hit`.
+///
+/// # Safety
+/// `device` and `desc` are live; an autorelease pool is in place.
+unsafe fn mesh_pso(
+    device: Id,
+    desc: Id,
+    archive: Option<&Archive>,
+    error: &mut Id,
+    hit: &mut bool,
+) -> Id {
+    // SAFETY: Objective-C messages with their methods' signatures.
+    unsafe {
+        let make = |options: u64, error: &mut Id| {
+            send!(
+                device,
+                c"newRenderPipelineStateWithMeshDescriptor:options:reflection:error:",
+                desc => Id,
+                options => u64,
+                std::ptr::null_mut::<Id>() => *mut Id,
+                error as *mut Id => *mut Id;
+                -> Id
+            )
+        };
+        if let Some(lookup) = archive.and_then(Archive::lookup)
+            && archive::responds(desc, c"setBinaryArchives:")
+        {
+            send!(desc, c"setBinaryArchives:", lookup => Id; -> ());
+            let found = make(archive::FAIL_ON_MISS, error);
+            send!(desc, c"setBinaryArchives:", std::ptr::null_mut::<c_void>() => Id; -> ());
+            *error = std::ptr::null_mut();
+            if !found.is_null() {
+                archive.inspect(|a| a.hit());
+                *hit = true;
+                return found;
+            }
+        }
+        let pso = make(0, error);
+        if let Some(a) = archive.filter(|_| !pso.is_null()) {
+            a.add(desc, archive::Kind::Mesh);
+        }
+        pso
+    }
+}
+
+/// A render pipeline of `desc` (an `MTLRenderPipelineDescriptor`) on
+/// `device`, as [`mesh_pso`] makes a mesh one.
+///
+/// # Safety
+/// As [`mesh_pso`].
+unsafe fn render_pso(
+    device: Id,
+    desc: Id,
+    archive: Option<&Archive>,
+    error: &mut Id,
+    hit: &mut bool,
+) -> Id {
+    // SAFETY: Objective-C messages with their methods' signatures.
+    unsafe {
+        if let Some(lookup) = archive.and_then(Archive::lookup) {
+            send!(desc, c"setBinaryArchives:", lookup => Id; -> ());
+            let found = send!(
+                device,
+                c"newRenderPipelineStateWithDescriptor:options:reflection:error:",
+                desc => Id,
+                archive::FAIL_ON_MISS => u64,
+                std::ptr::null_mut::<Id>() => *mut Id,
+                error as *mut Id => *mut Id;
+                -> Id
+            );
+            send!(desc, c"setBinaryArchives:", std::ptr::null_mut::<c_void>() => Id; -> ());
+            *error = std::ptr::null_mut();
+            if !found.is_null() {
+                archive.inspect(|a| a.hit());
+                *hit = true;
+                return found;
+            }
+        }
+        let pso = send!(
+            device,
+            c"newRenderPipelineStateWithDescriptor:error:",
+            desc => Id,
+            error as *mut Id => *mut Id;
+            -> Id
+        );
+        if let Some(a) = archive.filter(|_| !pso.is_null()) {
+            a.add(desc, archive::Kind::Render);
+        }
+        pso
+    }
+}
+
 /// Makes the pipeline `p` describes into `p.pso`, or says why not in
-/// `p.error`.
+/// `p.error`; with `archive` (`VICTORY_D3D12_PIPELINE_ARCHIVE`), looked up
+/// in it first and added to it if Metal compiled it. Whether it came from
+/// the archive.
 ///
 /// # Safety
 /// `p`'s device and functions are live Metal objects of this process.
-pub unsafe fn make(p: &mut PipelineParams) -> Result<(), String> {
+pub unsafe fn make(p: &mut PipelineParams, archive: Option<&Archive>) -> Result<bool, String> {
     // SAFETY: Objective-C messages with their methods' signatures, on
     // objects made or retained here and released here; the autorelease pool
     // takes the rest.
@@ -269,20 +366,13 @@ pub unsafe fn make(p: &mut PipelineParams) -> Result<(), String> {
         let pool = objc_autoreleasePoolPush();
         let device = p.device as Id;
         let mut error: Id = std::ptr::null_mut();
+        let mut hit = false;
         let pso = if p.kind == 2 {
             let mut made = Vec::new();
             let pso = match geometry_descriptor(p, &mut made) {
                 Ok(desc) => {
                     attachments(desc, p);
-                    let pso = send!(
-                        device,
-                        c"newRenderPipelineStateWithMeshDescriptor:options:reflection:error:",
-                        desc => Id,
-                        0u64 => u64,
-                        std::ptr::null_mut::<Id>() => *mut Id,
-                        &raw mut error => *mut Id;
-                        -> Id
-                    );
+                    let pso = mesh_pso(device, desc, archive, &mut error, &mut hit);
                     send!(desc, c"release"; -> ());
                     Ok(pso)
                 }
@@ -310,15 +400,7 @@ pub unsafe fn make(p: &mut PipelineParams) -> Result<(), String> {
             }
             send!(desc, c"setPayloadMemoryLength:", u64::from(p.payload) => u64; -> ());
             attachments(desc, p);
-            let pso = send!(
-                device,
-                c"newRenderPipelineStateWithMeshDescriptor:options:reflection:error:",
-                desc => Id,
-                0u64 => u64,
-                std::ptr::null_mut::<Id>() => *mut Id,
-                &raw mut error => *mut Id;
-                -> Id
-            );
+            let pso = mesh_pso(device, desc, archive, &mut error, &mut hit);
             send!(desc, c"release"; -> ());
             pso
         } else {
@@ -349,13 +431,7 @@ pub unsafe fn make(p: &mut PipelineParams) -> Result<(), String> {
                 }
                 send!(desc, c"setVertexDescriptor:", vd => Id; -> ());
             }
-            let pso = send!(
-                device,
-                c"newRenderPipelineStateWithDescriptor:error:",
-                desc => Id,
-                &raw mut error => *mut Id;
-                -> Id
-            );
+            let pso = render_pso(device, desc, archive, &mut error, &mut hit);
             send!(desc, c"release"; -> ());
             pso
         };
@@ -374,7 +450,7 @@ pub unsafe fn make(p: &mut PipelineParams) -> Result<(), String> {
             Err(why)
         } else {
             p.pso = pso as u64;
-            Ok(())
+            Ok(hit)
         };
         objc_autoreleasePoolPop(pool);
         result
