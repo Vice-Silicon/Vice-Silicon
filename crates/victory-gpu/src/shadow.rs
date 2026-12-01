@@ -3266,6 +3266,12 @@ pub(crate) fn forget_range(at: usize, len: usize) {
 type RefreshedBy = std::collections::HashMap<usize, (u64, u64, bool, u64, u64)>;
 static REFRESHED: Mutex<Option<RefreshedBy>> = Mutex::new(None);
 
+/// These counters only feed the INFO report, except in tests that read
+/// them directly to verify which refreshes copied bytes.
+pub(crate) fn refresh_report_enabled() -> bool {
+    cfg!(test) || tracing::event_enabled!(tracing::Level::INFO)
+}
+
 /// A refresh of `copy` copied `bytes` in `us` microseconds.
 pub(crate) fn note_refreshed(copy: &Arc<Shadow>, bytes: usize, us: u64) {
     if bytes == 0 {

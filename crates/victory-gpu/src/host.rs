@@ -7405,6 +7405,7 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::FlushUs);
+        let report_refreshes = crate::shadow::refresh_report_enabled();
         let mut total = 0;
         // Charge the frame counters when the batch finishes, not per range.
         let mut total_us: u64 = 0;
@@ -7439,11 +7440,13 @@ impl Batch {
                 let key = std::sync::Arc::as_ptr(&shadow) as usize;
                 let (start, len) = shadow.range();
                 let done = done.into_inner().unwrap_or_else(|e| e.into_inner());
-                crate::shadow::note_refreshed(
-                    &shadow,
-                    done.iter().map(|d| d.2).sum(),
-                    done.iter().map(|d| d.3).sum(),
-                );
+                if report_refreshes {
+                    crate::shadow::note_refreshed(
+                        &shadow,
+                        done.iter().map(|d| d.2).sum(),
+                        done.iter().map(|d| d.3).sum(),
+                    );
+                }
                 for (from, to, copied, us) in done {
                     #[cfg(feature = "diagnostics")]
                     {
@@ -7477,7 +7480,9 @@ impl Batch {
             let copied = shadow.update_ranges(collected);
             // As above: the batch is timed as one, on its first range.
             let us = started.elapsed().as_micros() as u64;
-            crate::shadow::note_refreshed(&shadow, copied.iter().sum(), us);
+            if report_refreshes {
+                crate::shadow::note_refreshed(&shadow, copied.iter().sum(), us);
+            }
             for (n, (&(from, to), copied)) in collected.iter().zip(copied).enumerate() {
                 let us = if n == 0 { us } else { 0 };
                 #[cfg(feature = "diagnostics")]
