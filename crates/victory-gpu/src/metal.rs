@@ -6,12 +6,15 @@
 use std::sync::{Mutex, OnceLock};
 use victory_metal::render::Chain;
 use victory_metal::{
-    CmdBase, CmdCopyBuffer, CmdMemoryBarrier, CommandBufferStatus, DescriptorEntry, Handle,
-    STORAGE_PRIVATE, STORAGE_SHARED, SamplerInfo, Winemetal, blit, compute, scope,
+    CmdBase, CmdCopyBuffer, CmdCopyBufferToTexture, CmdCopyTextureToBuffer,
+    CmdCopyTextureToTexture, CmdMemoryBarrier, CommandBufferStatus, DescriptorEntry, Handle, Origin,
+    STORAGE_PRIVATE, STORAGE_SHARED, SamplerInfo, Size, TextureInfo, Winemetal, blit, compute,
+    scope, texture_type, texture_usage,
 };
 use crate::backend::{
     BackendKind, BufferState, DescriptorHeapKind, HostBackend, HostCommands, HostDescriptors,
-    HostGpu, HostMemory, SamplerDesc, SrvDesc, SrvView, TitleBuffer, UavDesc, UavView,
+    HostGpu, HostMemory, HostTextures, SamplerDesc, SrvDesc, SrvView, TextureBox,
+    TextureCopyLocation, TextureFootprint, TextureState, TitleBuffer, UavDesc, UavView,
 };
 use crate::host::MeshSupport;
 
@@ -72,9 +75,54 @@ enum MetalOp {
         dst_offset: u64,
         bytes: u64,
     },
+    CopyBufferToTexture {
+        src: Handle,
+        src_offset: u64,
+        bytes_per_row: u32,
+        bytes_per_image: u32,
+        size: Size,
+        dst: Handle,
+        slice: u32,
+        level: u32,
+        origin: Origin,
+    },
+    CopyTextureToBuffer {
+        src: Handle,
+        slice: u32,
+        level: u32,
+        origin: Origin,
+        size: Size,
+        dst: Handle,
+        offset: u64,
+        bytes_per_row: u32,
+        bytes_per_image: u32,
+    },
+    CopyTextureToTexture {
+        src: Handle,
+        src_slice: u32,
+        src_level: u32,
+        src_origin: Origin,
+        src_size: Size,
+        dst: Handle,
+        dst_slice: u32,
+        dst_level: u32,
+        dst_origin: Origin,
+    },
     MemoryBarrier {
         scope: u8,
     },
+}
+
+impl MetalOp {
+    fn retained_handles(&self) -> Option<(Handle, Handle)> {
+        match *self {
+            Self::CopyBuffer { src, dst, .. }
+            | Self::CopyBufferToTexture { src, dst, .. }
+            | Self::CopyTextureToBuffer { src, dst, .. }
+            | Self::CopyTextureToTexture { src, dst, .. } => Some((src, dst)),
+            Self::MemoryBarrier { .. } => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -115,14 +163,27 @@ impl MetalList {
         }
         state.ops.push(MetalOp::MemoryBarrier { scope: mask });
     }
+
+    fn record_pair(&self, src: Handle, dst: Handle, make_op: impl FnOnce() -> MetalOp) {
+        if src == 0 || dst == 0 {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return;
+        }
+        self.retain(src);
+        self.retain(dst);
+        state.ops.push(make_op());
+    }
 }
 
 impl Drop for MetalList {
     fn drop(&mut self) {
         let ops = std::mem::take(&mut self.state.get_mut().unwrap_or_else(|e| e.into_inner()).ops);
         for op in ops {
-            if let MetalOp::CopyBuffer { src, dst, .. } = op {
-                // SAFETY: releasing the handles retained when the copy was recorded.
+            if let Some((src, dst)) = op.retained_handles() {
+                // SAFETY: releasing the handles retained when the op was recorded.
                 unsafe {
                     if src != 0 {
                         (self.wm.NSObject_release)(src);
@@ -133,6 +194,84 @@ impl Drop for MetalList {
                 }
             }
         }
+    }
+}
+
+/// A host Metal texture wrapping an `MTLTexture` handle.
+#[allow(dead_code)]
+pub(crate) struct MetalTexture {
+    wm: &'static Winemetal,
+    pub(crate) handle: Handle,
+    pub(crate) gpu_resource_id: u64,
+    pub(crate) pixel_format: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
+    pub(crate) mip_levels: u32,
+    pub(crate) array_length: u32,
+}
+
+impl std::fmt::Debug for MetalTexture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetalTexture")
+            .field("handle", &self.handle)
+            .field("gpu_resource_id", &self.gpu_resource_id)
+            .field("pixel_format", &self.pixel_format)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("depth", &self.depth)
+            .field("mip_levels", &self.mip_levels)
+            .field("array_length", &self.array_length)
+            .finish()
+    }
+}
+
+impl Drop for MetalTexture {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            // SAFETY: releasing our winemetal texture handle.
+            unsafe { (self.wm.NSObject_release)(self.handle) };
+        }
+    }
+}
+
+// SAFETY: winemetal texture handles are safe to send between threads.
+unsafe impl Send for MetalTexture {}
+// SAFETY: winemetal texture handles are safe to share between threads.
+unsafe impl Sync for MetalTexture {}
+
+impl MetalTexture {
+    fn subresource(&self, index: u32) -> (u32, u32) {
+        let mips = self.mip_levels.max(1);
+        (index % mips, index / mips)
+    }
+
+    fn mip_size(&self, level: u32) -> Size {
+        Size {
+            width: u64::from((self.width >> level).max(1)),
+            height: u64::from((self.height >> level).max(1)),
+            depth: u64::from((self.depth >> level).max(1)),
+        }
+    }
+}
+
+/// A host resource usable by [`HostTextures`] (buffer footprint or Metal texture).
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) enum MetalResource {
+    Buffer(MetalBuffer),
+    Texture(MetalTexture),
+}
+
+impl From<MetalBuffer> for MetalResource {
+    fn from(buffer: MetalBuffer) -> Self {
+        Self::Buffer(buffer)
+    }
+}
+
+impl From<MetalTexture> for MetalResource {
+    fn from(texture: MetalTexture) -> Self {
+        Self::Texture(texture)
     }
 }
 
@@ -212,6 +351,52 @@ impl MetalHost {
             gpu_address,
             size: len,
             cpu_ptr,
+        })
+    }
+
+    /// Creates a GPU-private 2D Metal texture for `dxgi_format`.
+    #[allow(dead_code)]
+    pub(crate) fn texture_2d(
+        &self,
+        dxgi_format: u32,
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        array_length: u32,
+    ) -> Option<MetalTexture> {
+        let pixel_format = metal_pixel_format(dxgi_format)?;
+        let width = width.max(1);
+        let height = height.max(1);
+        let mip_levels = mip_levels.max(1);
+        let array_length = array_length.max(1);
+        let kind = if array_length > 1 {
+            texture_type::D2_ARRAY
+        } else {
+            texture_type::D2
+        };
+        let usage = texture_usage::SHADER_READ | texture_usage::SHADER_WRITE;
+        let mut info = TextureInfo {
+            pixel_format,
+            width,
+            height,
+            depth: 1,
+            array_length,
+            bits: TextureInfo::bits(kind, mip_levels, 1, usage),
+            options: STORAGE_PRIVATE,
+            ..Default::default()
+        };
+        // SAFETY: `info` is stack-pinned for the synchronous winemetal call.
+        let handle = unsafe { (self.wm.MTLDevice_newTexture)(self.device, &mut info) };
+        (handle != 0).then_some(MetalTexture {
+            wm: self.wm,
+            handle,
+            gpu_resource_id: info.gpu_resource_id,
+            pixel_format,
+            width,
+            height,
+            depth: 1,
+            mip_levels,
+            array_length,
         })
     }
 }
@@ -327,6 +512,78 @@ impl HostGpu for MetalHost {
                                 length: bytes,
                             });
                         }
+                        MetalOp::CopyBufferToTexture {
+                            src,
+                            src_offset,
+                            bytes_per_row,
+                            bytes_per_image,
+                            size,
+                            dst,
+                            slice,
+                            level,
+                            origin,
+                        } => {
+                            blit_chain.push(CmdCopyBufferToTexture {
+                                base: CmdBase::new(blit::COPY_BUFFER_TO_TEXTURE),
+                                src,
+                                src_offset,
+                                bytes_per_row,
+                                bytes_per_image,
+                                size,
+                                dst,
+                                slice,
+                                level,
+                                origin,
+                            });
+                        }
+                        MetalOp::CopyTextureToBuffer {
+                            src,
+                            slice,
+                            level,
+                            origin,
+                            size,
+                            dst,
+                            offset,
+                            bytes_per_row,
+                            bytes_per_image,
+                        } => {
+                            blit_chain.push(CmdCopyTextureToBuffer {
+                                base: CmdBase::new(blit::COPY_TEXTURE_TO_BUFFER),
+                                src,
+                                slice,
+                                level,
+                                origin,
+                                size,
+                                dst,
+                                offset,
+                                bytes_per_row,
+                                bytes_per_image,
+                            });
+                        }
+                        MetalOp::CopyTextureToTexture {
+                            src,
+                            src_slice,
+                            src_level,
+                            src_origin,
+                            src_size,
+                            dst,
+                            dst_slice,
+                            dst_level,
+                            dst_origin,
+                        } => {
+                            blit_chain.push(CmdCopyTextureToTexture {
+                                base: CmdBase::new(blit::COPY_TEXTURE_TO_TEXTURE),
+                                src,
+                                src_slice,
+                                src_level,
+                                src_origin,
+                                src_size,
+                                dst,
+                                dst_slice,
+                                dst_level,
+                                dst_origin,
+                            });
+                        }
                         MetalOp::MemoryBarrier { scope: mask } => {
                             flush_blit(&mut blit_chain);
                             let enc = (self.wm.MTLCommandBuffer_computeCommandEncoder)(cmdbuf, false);
@@ -367,16 +624,10 @@ impl HostCommands for MetalList {
         src_offset: u64,
         bytes: u64,
     ) {
-        if bytes == 0 || src.handle == 0 || dst.handle == 0 {
+        if bytes == 0 {
             return;
         }
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.closed {
-            return;
-        }
-        self.retain(src.handle);
-        self.retain(dst.handle);
-        state.ops.push(MetalOp::CopyBuffer {
+        self.record_pair(src.handle, dst.handle, || MetalOp::CopyBuffer {
             src: src.handle,
             src_offset,
             dst: dst.handle,
@@ -789,6 +1040,219 @@ impl HostDescriptors for MetalHost {
     }
 }
 
+fn metal_pixel_format(dxgi_format: u32) -> Option<u32> {
+    Some(match dxgi_format {
+        2 | 4 => 125,          // R32G32B32A32_FLOAT / TYPELESS
+        10..=15 => 115,        // R16G16B16A16_FLOAT / UNORM / UINT / SNORM / SINT
+        24 | 25 => 90,         // R10G10B10A2_UNORM
+        26 => 92,              // R11G11B10_FLOAT
+        27 | 28 => 70,         // R8G8B8A8_TYPELESS / UNORM
+        29 => 71,              // R8G8B8A8_UNORM_SRGB
+        39..=41 => 55,         // R32_FLOAT / TYPELESS / D32_FLOAT
+        48 | 49 => 30,         // R8G8_TYPELESS / UNORM
+        53..=55 => 25,         // R16_FLOAT / TYPELESS / UNORM
+        60 | 61 => 10,         // R8_TYPELESS / UNORM
+        65 => 1,               // A8_UNORM
+        87 | 90 => 80,         // B8G8R8A8_UNORM / TYPELESS
+        91 => 81,              // B8G8R8A8_UNORM_SRGB
+        _ => return None,
+    })
+}
+
+fn box_origin_and_size(src_box: Option<&TextureBox>, default_size: Size) -> (Origin, Size) {
+    match src_box {
+        Some(b) => (
+            Origin {
+                x: u64::from(b.left),
+                y: u64::from(b.top),
+                z: u64::from(b.front),
+            },
+            Size {
+                width: u64::from(b.right.saturating_sub(b.left)).max(1),
+                height: u64::from(b.bottom.saturating_sub(b.top)).max(1),
+                depth: u64::from(b.back.saturating_sub(b.front)).max(1),
+            },
+        ),
+        None => (Origin::default(), default_size),
+    }
+}
+
+fn footprint_metrics(footprint: TextureFootprint, src_box: Option<&TextureBox>) -> (u64, u32, Size) {
+    let (elem_bytes, side) = crate::resource::element(footprint.format).unwrap_or((4, 1));
+    let rows_in_plane = footprint.height.max(1).div_ceil(side as u32);
+    let bytes_per_image = footprint.row_pitch.saturating_mul(rows_in_plane);
+    match src_box {
+        Some(b) => {
+            let size = Size {
+                width: u64::from(b.right.saturating_sub(b.left)).max(1),
+                height: u64::from(b.bottom.saturating_sub(b.top)).max(1),
+                depth: u64::from(b.back.saturating_sub(b.front)).max(1),
+            };
+            let offset = footprint.offset
+                + u64::from(b.front) * u64::from(bytes_per_image)
+                + (u64::from(b.top) / side) * u64::from(footprint.row_pitch)
+                + (u64::from(b.left) / side) * elem_bytes;
+            (offset, bytes_per_image, size)
+        }
+        None => (
+            footprint.offset,
+            bytes_per_image,
+            Size {
+                width: u64::from(footprint.width).max(1),
+                height: u64::from(footprint.height).max(1),
+                depth: u64::from(footprint.depth).max(1),
+            },
+        ),
+    }
+}
+
+impl HostTextures for MetalList {
+    type Resource = MetalResource;
+
+    fn texture_barriers(&self, transitions: &[(&Self::Resource, TextureState, TextureState)]) {
+        if transitions.iter().any(|(_, before, after)| before != after) {
+            self.push_barrier(scope::BUFFERS | scope::TEXTURES);
+        }
+    }
+
+    fn copy_texture_region(
+        &self,
+        dst: &TextureCopyLocation<'_, Self::Resource>,
+        x: u32,
+        y: u32,
+        z: u32,
+        src: &TextureCopyLocation<'_, Self::Resource>,
+        src_box: Option<&TextureBox>,
+    ) {
+        match (dst, src) {
+            (
+                TextureCopyLocation::Subresource {
+                    resource: MetalResource::Texture(dst_tex),
+                    index: dst_idx,
+                },
+                TextureCopyLocation::PlacedFootprint {
+                    resource: MetalResource::Buffer(src_buf),
+                    footprint,
+                },
+            ) => {
+                let (level, slice) = dst_tex.subresource(*dst_idx);
+                let (src_offset, bytes_per_image, size) = footprint_metrics(*footprint, src_box);
+                let origin = Origin {
+                    x: u64::from(x),
+                    y: u64::from(y),
+                    z: u64::from(z),
+                };
+                self.record_pair(src_buf.handle, dst_tex.handle, || MetalOp::CopyBufferToTexture {
+                    src: src_buf.handle,
+                    src_offset,
+                    bytes_per_row: footprint.row_pitch,
+                    bytes_per_image,
+                    size,
+                    dst: dst_tex.handle,
+                    slice,
+                    level,
+                    origin,
+                });
+            }
+            (
+                TextureCopyLocation::PlacedFootprint {
+                    resource: MetalResource::Buffer(dst_buf),
+                    footprint,
+                },
+                TextureCopyLocation::Subresource {
+                    resource: MetalResource::Texture(src_tex),
+                    index: src_idx,
+                },
+            ) => {
+                let (level, slice) = src_tex.subresource(*src_idx);
+                let rows_in_plane = footprint.height.max(1);
+                let bytes_per_image = footprint.row_pitch.saturating_mul(rows_in_plane);
+                let (origin, size) = box_origin_and_size(
+                    src_box,
+                    Size {
+                        width: u64::from(footprint.width).max(1),
+                        height: u64::from(footprint.height).max(1),
+                        depth: u64::from(footprint.depth).max(1),
+                    },
+                );
+                self.record_pair(src_tex.handle, dst_buf.handle, || MetalOp::CopyTextureToBuffer {
+                    src: src_tex.handle,
+                    slice,
+                    level,
+                    origin,
+                    size,
+                    dst: dst_buf.handle,
+                    offset: footprint.offset,
+                    bytes_per_row: footprint.row_pitch,
+                    bytes_per_image,
+                });
+            }
+            (
+                TextureCopyLocation::Subresource {
+                    resource: MetalResource::Texture(dst_tex),
+                    index: dst_idx,
+                },
+                TextureCopyLocation::Subresource {
+                    resource: MetalResource::Texture(src_tex),
+                    index: src_idx,
+                },
+            ) => {
+                let (src_level, src_slice) = src_tex.subresource(*src_idx);
+                let (dst_level, dst_slice) = dst_tex.subresource(*dst_idx);
+                let (src_origin, src_size) = box_origin_and_size(src_box, src_tex.mip_size(src_level));
+                let dst_origin = Origin {
+                    x: u64::from(x),
+                    y: u64::from(y),
+                    z: u64::from(z),
+                };
+                self.record_pair(src_tex.handle, dst_tex.handle, || MetalOp::CopyTextureToTexture {
+                    src: src_tex.handle,
+                    src_slice,
+                    src_level,
+                    src_origin,
+                    src_size,
+                    dst: dst_tex.handle,
+                    dst_slice,
+                    dst_level,
+                    dst_origin,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn copy_texture_resource(&self, dst: &Self::Resource, src: &Self::Resource) {
+        match (dst, src) {
+            (MetalResource::Buffer(dst_buf), MetalResource::Buffer(src_buf)) => {
+                self.copy_whole_buffer(dst_buf, src_buf);
+            }
+            (MetalResource::Texture(dst_tex), MetalResource::Texture(src_tex)) => {
+                let slices = dst_tex.array_length.min(src_tex.array_length).max(1);
+                let mips = dst_tex.mip_levels.min(src_tex.mip_levels).max(1);
+                for slice in 0..slices {
+                    for level in 0..mips {
+                        let size = src_tex.mip_size(level);
+                        self.record_pair(src_tex.handle, dst_tex.handle, || {
+                            MetalOp::CopyTextureToTexture {
+                                src: src_tex.handle,
+                                src_slice: slice,
+                                src_level: level,
+                                src_origin: Origin::default(),
+                                src_size: size,
+                                dst: dst_tex.handle,
+                                dst_slice: slice,
+                                dst_level: level,
+                                dst_origin: Origin::default(),
+                            }
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The global Metal host instance, if available under Wine.
 pub(crate) fn metal_host() -> Option<&'static MetalHost> {
     static METAL: OnceLock<Option<MetalHost>> = OnceLock::new();
@@ -1120,5 +1584,106 @@ mod tests {
         let linear_samp = samp_heap.read_slot(1).expect("linear sampler slot");
         assert_ne!(linear_samp.gpu_va, 0, "Metal sampler should have gpuResourceID");
         assert_eq!(linear_samp.metadata, u64::from(0.5_f32.to_bits()));
+    }
+
+    #[test]
+    fn metal_textures_copy_and_barrier_roundtrip() {
+        let Some(metal) = metal_host() else {
+            eprintln!("winemetal is unavailable in this environment: test skipped");
+            return;
+        };
+
+        const W: u32 = 4;
+        const H: u32 = 4;
+        const ROW_PITCH: u32 = 256;
+        const BUF_BYTES: u64 = (ROW_PITCH * H) as u64;
+        const DXGI_RGBA8: u32 = 28;
+
+        let (upload_buf, upload_ptr) = metal.upload_buffer(BUF_BYTES).expect("upload buffer");
+        let (readback_buf, readback_ptr) =
+            metal.readback_buffer(BUF_BYTES).expect("readback buffer");
+        let tex_a: MetalResource = metal
+            .texture_2d(DXGI_RGBA8, W, H, 1, 1)
+            .expect("Metal texture A")
+            .into();
+        let tex_b: MetalResource = metal
+            .texture_2d(DXGI_RGBA8, W, H, 1, 1)
+            .expect("Metal texture B")
+            .into();
+        let upload: MetalResource = upload_buf.into();
+        let readback: MetalResource = readback_buf.into();
+
+        for y in 0..H {
+            for x in 0..W {
+                let px = 0xFF00_0000 | ((y * 16 + x) << 8) | (x * 17);
+                let byte_off = (y * ROW_PITCH + x * 4) as usize;
+                // SAFETY: `upload_ptr` spans at least `BUF_BYTES`.
+                unsafe { upload_ptr.add(byte_off).cast::<u32>().write_volatile(px) };
+                // SAFETY: `readback_ptr` spans at least `BUF_BYTES`.
+                unsafe { readback_ptr.add(byte_off).cast::<u32>().write_volatile(0) };
+            }
+        }
+
+        let footprint = TextureFootprint {
+            offset: 0,
+            format: DXGI_RGBA8,
+            width: W,
+            height: H,
+            depth: 1,
+            row_pitch: ROW_PITCH,
+        };
+
+        let list = metal.new_list().expect("MetalList");
+        list.copy_texture_region(
+            &TextureCopyLocation::Subresource {
+                resource: &tex_a,
+                index: 0,
+            },
+            0,
+            0,
+            0,
+            &TextureCopyLocation::PlacedFootprint {
+                resource: &upload,
+                footprint,
+            },
+            None,
+        );
+        list.texture_barriers(&[(
+            &tex_a,
+            TextureState::COPY_DEST,
+            TextureState::COPY_SOURCE,
+        )]);
+        list.copy_texture_resource(&tex_b, &tex_a);
+        list.texture_barriers(&[(
+            &tex_b,
+            TextureState::COPY_DEST,
+            TextureState::COPY_SOURCE,
+        )]);
+        list.copy_texture_region(
+            &TextureCopyLocation::PlacedFootprint {
+                resource: &readback,
+                footprint,
+            },
+            0,
+            0,
+            0,
+            &TextureCopyLocation::Subresource {
+                resource: &tex_b,
+                index: 0,
+            },
+            None,
+        );
+        list.close();
+        metal.execute(&[&list]);
+
+        for y in 0..H {
+            for x in 0..W {
+                let expected = 0xFF00_0000 | ((y * 16 + x) << 8) | (x * 17);
+                let byte_off = (y * ROW_PITCH + x * 4) as usize;
+                // SAFETY: `readback_ptr` completed GPU write and spans `BUF_BYTES`.
+                let got = unsafe { readback_ptr.add(byte_off).cast::<u32>().read_volatile() };
+                assert_eq!(got, expected, "texel mismatch at ({x}, {y})");
+            }
+        }
     }
 }
