@@ -393,6 +393,14 @@ Root constant views aligned to 256 bytes, root shader resource views, other buff
 
 The release-build switches `VICTORY_SKIP_PROP_SLOD`, `VICTORY_SKIP_TERRAIN_SLOD`, `VICTORY_SKIP_GRASS_IMPOSTERS`, `VICTORY_SKIP_DISTANT_LIGHTS`, `VICTORY_SKIP_PED_SLOD`, `VICTORY_SKIP_WEAPON_SLOD`, `VICTORY_SKIP_RIVER_SLOD`, and `VICTORY_SKIP_FAR_LAYERS` omit selected shader pipelines when set to exactly `1`. They are off by default, including in named memory profiles. The aggregate switch defaults all seven groups on; an explicit per-group `=0` turns one back off. They omit category layers; they do not set a numeric draw distance or force model LOD. See [Experimental far-layer skips](far-layer-experiments.md) for the groups, a launch example, and limitations.
 
+## Ray-pass skips and pipeline compile work
+
+`VICTORY_RAY_SKIP` still leaves selected ray compute dispatches out in frames where the BVH builder is held back. Unset or empty defaults to `activate,shadow`; `0` or `off` leaves all of them in; `1`, `on`, or `all` selects `resolve,activate`; the names can be combined with commas. These named passes work with `VICTORY_AMBIENT` as described in [`ray_skip.rs`](../crates/victory-gpu/src/ray_skip.rs).
+
+When the BVH builder is not requested (`VICTORY_BVH_BUILDER` unset or `0`), the runtime now also omits the selected ray-pass pipelines and the builder-origin pipelines themselves before early-start or first-use work can queue them. For selected ray passes not handled by the ambient stand-in, this prevents the title pipeline path from requesting VIctory shader translation or host pipeline creation, including for old early-history keys. When `VICTORY_BVH_BUILDER=1`, builder and ray pipelines remain available to be made and kept ready. No additional compile-skip switch is needed.
+
+This is limited to the selected ray passes, builder-origin pipelines when the builder is disabled, and the title's runtime pipeline path; it does not remove world geometry or set a render distance, and it does not change the offline `translate`/`warm`/prebuild paths or their guards. It does not clear VIctory or D3DMetal caches or change cache keys. No performance result is claimed here.
+
 ## Optional switches for slow storage, low memory and speed
 
 None of these changes the default, except `VICTORY_OUTPUT`, which sets the title's output size on a Mac (see above). Each is read from the environment when the game starts, and all of them are tools for testers, so please post what you see on #131 or #135 when you try one.
