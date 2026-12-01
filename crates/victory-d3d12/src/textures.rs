@@ -403,28 +403,104 @@ pub(crate) fn uav(r: &Resource, d: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>) ->
 type BufferViews = HashMap<(Handle, u64, u32, u64), (Handle, u64)>;
 static BUFFER_VIEWS: Mutex<Option<BufferViews>> = Mutex::new(None);
 
+/// Lazily allocated 1-texel zeroed texture-buffer views by Metal pixel format,
+/// used as a valid fallback when a typed buffer view is empty or cannot be
+/// constructed (returning `texture_view_id = 0` would trigger a GPU PageFault).
+type DummyTypedBuffers = HashMap<u32, (Handle, Handle, u64)>;
+static DUMMY_TYPED: Mutex<Option<DummyTypedBuffers>> = Mutex::new(None);
+
+fn dummy_typed_buffer(gpu: &Gpu, pixel_format: u32) -> (Handle, u64) {
+    let mut guard = DUMMY_TYPED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if let Some(&(_, tex, id)) = map.get(&pixel_format) {
+        return (tex, id);
+    }
+    let make = |pf: u32| -> Option<(Handle, Handle, u64)> {
+        let (buf, _, cpu) = gpu
+            .wm
+            .new_buffer(gpu.device, 256, victory_metal::STORAGE_SHARED)?;
+        // SAFETY: newly allocated shared buffer of at least 256 bytes.
+        unsafe { std::ptr::write_bytes(cpu, 0, 256) };
+        let mut info = TextureInfo {
+            pixel_format: pf,
+            width: 1,
+            height: 1,
+            depth: 1,
+            array_length: 1,
+            bits: TextureInfo::bits(
+                texture_type::BUFFER,
+                1,
+                1,
+                texture_usage::SHADER_READ | texture_usage::SHADER_WRITE,
+            ),
+            options: victory_metal::STORAGE_SHARED,
+            ..Default::default()
+        };
+        // SAFETY: valid 256-byte shared buffer and `info` outlives the call.
+        let tex = unsafe { (gpu.wm.MTLBuffer_newTexture)(buf, &mut info, 0, 256) };
+        if tex == 0 {
+            // SAFETY: unused buffer released once.
+            unsafe { (gpu.wm.NSObject_release)(buf) };
+            return None;
+        }
+        residency::add(buf);
+        residency::add(tex);
+        Some((buf, tex, info.gpu_resource_id))
+    };
+    // Fall back to R32Uint (53) if the requested pixel format cannot form a
+    // Metal texture buffer.
+    if let Some(entry) = make(pixel_format).or_else(|| make(53)) {
+        let (_, tex, id) = entry;
+        map.insert(pixel_format, entry);
+        return (tex, id);
+    }
+    (0, 0)
+}
+
 /// A typed buffer view of `count` elements of `format` from byte `offset` of
-/// `r`: the converter's typed buffer entry over a texture-buffer view.
+/// `r`: the converter's typed buffer entry over a texture-buffer view, and the
+/// Metal texture handle backing it.
 pub(crate) fn typed_buffer(
     r: &Resource,
     format: DXGI_FORMAT,
     offset: u64,
     count: u64,
-) -> DescriptorEntry {
+) -> (DescriptorEntry, Handle) {
+    const MAX_TEXTURE_BUFFER_WIDTH: u64 = 256 << 20;
     let (Some(gpu), Some(f)) = (gpu(), formats::of(format)) else {
-        return DescriptorEntry::buffer(r.gpu + offset, count * 4);
+        return (DescriptorEntry::buffer(r.gpu + offset, count * 4), r.buffer);
     };
-    let elem = u64::from(f.bytes);
+    let elem = u64::from(f.bytes).max(1);
+    // Backing buffers are at least a 256-byte multiple (`Winemetal::new_buffer`
+    // rounds shared buffers to 16 KiB, and `memheap` rounds to 4 KiB pages).
+    let buf_end = (r.base + r.desc.Width).next_multiple_of(256);
     // The view starts on a 256-byte boundary; the elements before the
     // first go in the entry's 8-bit element offset.
     let start = (r.base + offset) & !255;
     let skip = (r.base + offset - start) / elem;
-    let width = (skip + count).max(1);
+    let max_width = (buf_end.saturating_sub(start) / elem).min(MAX_TEXTURE_BUFFER_WIDTH);
+    let width = if count == 0 || start >= buf_end || max_width <= skip {
+        0
+    } else {
+        (skip + count).min(max_width)
+    };
+    if width == 0 {
+        let (dummy_tex, dummy_id) = dummy_typed_buffer(gpu, f.metal);
+        return (
+            DescriptorEntry {
+                gpu_va: r.gpu + offset,
+                texture_view_id: dummy_id,
+                metadata: 1 << 63,
+            },
+            if dummy_tex != 0 { dummy_tex } else { r.buffer },
+        );
+    }
+    let effective_count = width.saturating_sub(skip);
     let key = (r.buffer, start, f.metal, width);
-    let mut views = BUFFER_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let views = views.get_or_insert_with(HashMap::new);
-    let id = match views.get(&key) {
-        Some(&(_, id)) => id,
+    let mut views_guard = BUFFER_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = views_guard.get_or_insert_with(HashMap::new);
+    let (tex, id) = match views.get(&key) {
+        Some(&(t, id)) => (t, id),
         None => {
             let mut info = TextureInfo {
                 pixel_format: f.metal,
@@ -445,19 +521,34 @@ pub(crate) fn typed_buffer(
             // SAFETY: a winemetal call on our buffer; `info` outlives it.
             let t = unsafe { (gpu.wm.MTLBuffer_newTexture)(r.buffer, &mut info, start, row) };
             if t == 0 {
-                eprintln!("victory-d3d12: no texture-buffer view as {format:?}");
-                return DescriptorEntry::buffer(r.gpu + offset, count * elem);
+                eprintln!(
+                    "victory-d3d12: no texture-buffer view as {format:?} (pf={}, start={start:#x}, width={width}, row={row:#x}, buf_end={buf_end:#x}, desc_w={:#x})",
+                    f.metal, r.desc.Width
+                );
+                drop(views_guard);
+                let (dummy_tex, dummy_id) = dummy_typed_buffer(gpu, f.metal);
+                return (
+                    DescriptorEntry {
+                        gpu_va: r.gpu + offset,
+                        texture_view_id: dummy_id,
+                        metadata: 1 << 63,
+                    },
+                    if dummy_tex != 0 { dummy_tex } else { r.buffer },
+                );
             }
             residency::add(t);
             views.insert(key, (t, info.gpu_resource_id));
-            info.gpu_resource_id
+            (t, info.gpu_resource_id)
         }
     };
-    DescriptorEntry {
-        gpu_va: r.gpu + offset,
-        texture_view_id: id,
-        metadata: (count * elem) & 0xffff_ffff | (skip & 0xff) << 32 | 1 << 63,
-    }
+    (
+        DescriptorEntry {
+            gpu_va: r.gpu + offset,
+            texture_view_id: id,
+            metadata: (effective_count * elem) & 0xffff_ffff | (skip & 0xff) << 32 | 1 << 63,
+        },
+        tex,
+    )
 }
 
 /// `GetCopyableFootprints` for `desc`'s subresources `first..first + n`

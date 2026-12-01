@@ -56,7 +56,7 @@ fn buffer_view(
     stride: u32,
     format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
     raw: bool,
-) -> DescriptorEntry {
+) -> (DescriptorEntry, Handle) {
     // A typed view: the converter reads it through a texture-buffer view,
     // whose elements are the format's (as `typed_buffer` counts them).
     if !raw && stride == 0 && format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN
@@ -73,7 +73,7 @@ fn buffer_view(
         element(format)
     };
     let count = within(r, first, count, size);
-    DescriptorEntry::buffer(r.gpu + first * size, count * size)
+    (DescriptorEntry::buffer(r.gpu + first * size, count * size), r.buffer)
 }
 
 /// How many of `count` elements of `elem` bytes from element `first` lie
@@ -115,18 +115,15 @@ pub(crate) fn srv(
             // SAFETY: the union member the dimension names.
             let b = unsafe { d.Anonymous.Buffer };
             let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
-            write(
-                at,
-                buffer_view(
-                    r,
-                    b.FirstElement,
-                    b.NumElements,
-                    b.StructureByteStride,
-                    d.Format,
-                    raw,
-                ),
-                r.buffer,
+            let (entry, res) = buffer_view(
+                r,
+                b.FirstElement,
+                b.NumElements,
+                b.StructureByteStride,
+                d.Format,
+                raw,
             );
+            write(at, entry, res);
         }
         None if r.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER => {
             write(at, DescriptorEntry::buffer(r.gpu, r.desc.Width), r.buffer);
@@ -148,18 +145,15 @@ pub(crate) fn uav(
             // SAFETY: the union member the dimension names.
             let b = unsafe { d.Anonymous.Buffer };
             let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
-            write(
-                at,
-                buffer_view(
-                    r,
-                    b.FirstElement,
-                    b.NumElements,
-                    b.StructureByteStride,
-                    d.Format,
-                    raw,
-                ),
-                r.buffer,
+            let (entry, res) = buffer_view(
+                r,
+                b.FirstElement,
+                b.NumElements,
+                b.StructureByteStride,
+                d.Format,
+                raw,
             );
+            write(at, entry, res);
         }
         None if r.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER => {
             write(at, DescriptorEntry::buffer(r.gpu, r.desc.Width), r.buffer);
