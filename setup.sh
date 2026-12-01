@@ -155,6 +155,13 @@ if [[ ${VICTORY_WINEMETAL:-0} == 1 ]]; then
   # and its unix library.
   tools/macos/build-victorymsc.sh "$WINE_DIR" \
     || print -P "%F{yellow}warning:%f victorymsc could not be built; the Metal host stays unavailable. Run ./setup.sh again to retry"
+  # The present kernel (crates/victory-d3d12/build.rs) needs Apple's Metal
+  # compiler, which comes with Xcode and not with the Command Line Tools.
+  # Without it the title's RGBA8 swap chain is refused and the window stays
+  # empty (#1016), and the build only says so in a Cargo warning.
+  if ! xcrun -sdk macosx -f metal >/dev/null 2>&1; then
+    print -P "%F{yellow}warning:%f Apple's Metal compiler was not found (xcrun metal). VICTORY_HOST=metal will run but show nothing. Install Xcode, run sudo xcode-select -s /Applications/Xcode.app and xcodebuild -downloadComponent MetalToolchain, then run ./setup.sh again"
+  fi
 fi
 
 # 7. VIctory itself.
