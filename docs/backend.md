@@ -15,7 +15,7 @@ The step 0 probe for that work, which needs no game files, is in issue #221.
 | `HostCommands` | Buffer copies, buffer state barriers, global shader-write barriers, and closing a list for submission | Partial (copies and barriers; draws and bindings next) |
 | `HostPipelines` | Root signature creation and compute, graphics, and mesh pipeline compilation (`create_root_signature`, `create_compute_pipeline`, `create_graphics_pipeline`) | Partial (root signatures and compute/graphics/mesh PSOs in `pipeline/host.rs`; Metal archive cache next) |
 | `HostCompute` | Compute root signatures, pipelines, root constants/views, and compute dispatches | Partial (compute dispatches, root bindings, ambient passes, and inline indirect clamps; prelude clamp path next) |
-| `HostTextures` | Texture copies (`copy_texture_region`, `copy_texture_resource`) and texture state barriers (`texture_barrier`, `texture_barriers`) | Partial (texture upload/readback/alias/ambient paths and twin route barriers; `twin::copy` prelude path next) |
+| `HostTextures` | Texture copies (`copy_texture_region`, `copy_texture_resource`) and texture state barriers (`texture_barrier`, `texture_barriers`) | Done |
 | `HostGraphics` | Fixed-function rasterizer/output state, vertex/index buffer bindings, `draw_instanced`, `draw_indexed_instanced`, and `dispatch_mesh` | Done |
 | `HostRenderTargets` | Output-merger render/depth target binding and render-target, depth-stencil, and unordered-access view clears | Done |
 | `HostExecution` | Descriptor heap binding, indirect command execution (`execute_indirect`), and MSAA subresource resolves (`resolve_subresource`) | Done |
