@@ -897,6 +897,19 @@ impl<S> Held<S> {
         self.queues.retain(|(_, items)| !items.is_empty());
     }
 
+    /// When the oldest item any queue still holds was pushed (a queue's
+    /// front is its oldest; taking an item and putting it back keeps when it
+    /// was pushed). What was pushed before that has all been taken: a
+    /// present queued before it has its frame's work handed to the host
+    /// GPU once its own action has begun (`crate::queue`, frames ahead).
+    #[cfg(windows)]
+    pub(crate) fn oldest_pushed(&self) -> Option<Instant> {
+        self.queues
+            .iter()
+            .filter_map(|(_, items)| items.front().map(|&(_, at, _)| at))
+            .min()
+    }
+
     /// Whether no queue holds anything and none is currently running.
     pub(crate) fn is_empty(&self) -> bool {
         self.running.is_empty() && self.queues.is_empty()

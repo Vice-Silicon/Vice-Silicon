@@ -567,6 +567,9 @@ fn pump_ready_under_drain(why: Why) -> bool {
                 held().finish_running(&queues);
             }
         }
+        // What was taken is handed to the host GPU: frames queued with a
+        // present before it may be prepared now (`VICTORY_ASYNC_PRESENT`).
+        note_prepared();
     }
     if segments_count > 0 || unknown_count > 0 {
         let mut a = account();
@@ -1501,59 +1504,224 @@ fn pick_plane<T>(
         .unwrap_or((0, None))
 }
 
-/// Whether PresentX queues the present behind its frame's work for the
-/// submit worker instead of waiting for all queued work
-/// (`VICTORY_PRESENT_QUEUED=1`, with `VICTORY_ASYNC_SUBMIT=1`).
+/// How far PresentX lets the title run ahead once it queues presents behind
+/// their frame's work instead of waiting for all queued work.
 #[cfg(windows)]
-fn present_queued() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let asked = crate::switch::on("VICTORY_PRESENT_QUEUED");
-        let on = asked && crate::host::async_submit_enabled();
-        if on {
-            tracing::info!(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ahead {
+    /// The present before is shown first (`VICTORY_PRESENT_QUEUED=1`).
+    Shown,
+    /// At most this many frames queued and not yet prepared
+    /// (`VICTORY_ASYNC_PRESENT=<n>`).
+    Prepared(u32),
+}
+
+/// The most frames `VICTORY_ASYNC_PRESENT` lets the title run ahead.
+#[cfg(windows)]
+const MOST_AHEAD: u32 = 8;
+
+/// Tests: [`present_ahead`]. `u32::MAX` as the environment says, 0 drains
+/// at PresentX, [`TEST_AHEAD_SHOWN`] the first form, else that many frames
+/// ahead.
+#[cfg(all(windows, test))]
+pub(crate) static TEST_ASYNC_PRESENT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// [`TEST_ASYNC_PRESENT`]'s value for [`Ahead::Shown`].
+#[cfg(all(windows, test))]
+pub(crate) const TEST_AHEAD_SHOWN: u32 = u32::MAX - 1;
+
+/// Whether PresentX queues the present behind its frame's work for the
+/// submit worker, with `VICTORY_ASYNC_SUBMIT=1`, and how far the title may
+/// then run ahead of it: `VICTORY_ASYNC_PRESENT=<n>` (1 to 8) lets it queue
+/// up to `n` frames that are not yet prepared (whose work before their
+/// present is not all handed to the host GPU), a frame-latency limit like
+/// DXGI's `MaximumFrameLatency`; `VICTORY_PRESENT_QUEUED=1`, the first form,
+/// waits for the present before to be shown. Unset (or 0), PresentX waits
+/// for the queued work as before.
+///
+/// Safe to run ahead by: what the preparation reads of title memory later
+/// than the title's submission (refreshed host copies, heap descriptors,
+/// texture uploads, fills and title copies, indirect arguments, host work)
+/// is all read before the fence values and bottom-of-pipe words that
+/// follow the work move, as the console's GPU reads it; command lists, root
+/// arguments and the present's planes are copied when the title records or
+/// calls. The title keeps memory a frame's GPU work reads until such a
+/// value says the work is done, or in rings deeper than the frames the
+/// console's GPU lags behind: a ring deeper than `n` covers it.
+#[cfg(windows)]
+pub(crate) fn present_ahead() -> Option<Ahead> {
+    #[cfg(test)]
+    match TEST_ASYNC_PRESENT.load(Ordering::Acquire) {
+        u32::MAX => {}
+        0 => return None,
+        TEST_AHEAD_SHOWN => return Some(Ahead::Shown),
+        n => return Some(Ahead::Prepared(n)),
+    }
+    static ASKED: std::sync::OnceLock<Option<Ahead>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let raw = std::env::var("VICTORY_ASYNC_PRESENT").ok();
+        let raw = raw.as_deref().map(str::trim).filter(|v| !v.is_empty());
+        let n = raw.map(|v| {
+            v.parse::<u32>().unwrap_or_else(|_| {
+                tracing::warn!(value = v, "VICTORY_ASYNC_PRESENT is a number of frames: presents wait for the queued work");
+                0
+            })
+        });
+        let asked = match n {
+            Some(0) => None,
+            Some(n) => {
+                if n > MOST_AHEAD {
+                    tracing::warn!(n, "VICTORY_ASYNC_PRESENT lets the title run at most {MOST_AHEAD} frames ahead");
+                }
+                Some(Ahead::Prepared(n.min(MOST_AHEAD)))
+            }
+            None => crate::switch::on("VICTORY_PRESENT_QUEUED").then_some(Ahead::Shown),
+        };
+        let on = asked.filter(|_| crate::host::async_submit_enabled());
+        match on {
+            Some(Ahead::Prepared(n)) => tracing::info!(
+                n,
+                "presents queued behind their frame's work (VICTORY_ASYNC_PRESENT={n}): PresentX returns once the \
+                 present is queued, the title's next frame overlapping victory-submit's preparation of this one, \
+                 and waits only while {n} frame(s) queued are not yet prepared"
+            ),
+            Some(Ahead::Shown) => tracing::info!(
                 "presents queued behind their frame's work (VICTORY_PRESENT_QUEUED=1): PresentX returns at once and \
                  victory-submit shows the frame once the work before it ran"
-            );
-        } else if asked {
-            tracing::warn!("VICTORY_PRESENT_QUEUED=1 needs VICTORY_ASYNC_SUBMIT=1: presents wait for the queued work");
+            ),
+            None if asked.is_some() => tracing::warn!(
+                "VICTORY_ASYNC_PRESENT and VICTORY_PRESENT_QUEUED need VICTORY_ASYNC_SUBMIT=1: presents wait for the \
+                 queued work"
+            ),
+            None => {}
         }
         on
     })
 }
 
-/// Presents queued for the submit worker ([`queue_present_with`]): how many
-/// were queued and how many of them shown, and the condition the title's
-/// thread waits on for one to be shown.
+/// Whether PresentX queues presents behind their frame's work
+/// ([`present_ahead`]).
 #[cfg(windows)]
-static PRESENTS: (std::sync::Mutex<[u64; 2]>, std::sync::Condvar) =
-    (std::sync::Mutex::new([0, 0]), std::sync::Condvar::new());
+fn present_queued() -> bool {
+    present_ahead().is_some()
+}
 
-/// Since the last frame report: presents queued, microseconds the title's
-/// thread waited for the one before to be shown, times it went on with that
-/// one still held behind waits, and microseconds from PresentX to shown.
+/// A present queued and its frame not yet prepared: its number, when it was
+/// queued (when PresentX let the title go on), and whether its action has
+/// begun (its queue's work before it handed to the host GPU).
 #[cfg(windows)]
-static QUEUED_PRESENTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+struct Pending {
+    id: u64,
+    at: std::time::Instant,
+    begun: bool,
+}
+
+/// Presents queued for the submit worker ([`queue_present_with`]), all
+/// told: queued, their frames prepared, shown; and those not yet prepared,
+/// oldest first.
+#[cfg(windows)]
+struct Presents {
+    queued: u64,
+    prepared: u64,
+    shown: u64,
+    pending: std::collections::VecDeque<Pending>,
+}
+
+/// [`Presents`], and the condition the title's thread waits on for frames
+/// to be prepared or shown.
+#[cfg(windows)]
+static PRESENTS: (std::sync::Mutex<Presents>, std::sync::Condvar) = (
+    std::sync::Mutex::new(Presents {
+        queued: 0,
+        prepared: 0,
+        shown: 0,
+        pending: std::collections::VecDeque::new(),
+    }),
+    std::sync::Condvar::new(),
+);
+
+#[cfg(windows)]
+fn presents() -> std::sync::MutexGuard<'static, Presents> {
+    PRESENTS.0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Frames queued with a present and not yet prepared ([`Presents::pending`]),
+/// so that the pump asks nothing while there are none.
+#[cfg(windows)]
+static UNPREPARED: AtomicU64 = AtomicU64::new(0);
+
+/// What [`QUEUED_PRESENTS`] counts.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum Queued {
+    /// Presents queued.
+    Presents,
+    /// Times the title's thread waited at the bound, and microseconds.
+    Waits,
+    WaitedUs,
+    /// Times it went on while the frames ahead were held behind waits.
+    WentOn,
+    /// Frames queued and not yet prepared when PresentX returned (its own
+    /// included), summed, and the most.
+    AheadSum,
+    AheadMost,
+    /// Frames prepared, and microseconds from their PresentX to prepared.
+    Prepared,
+    ToPreparedUs,
+    /// Presents shown, and microseconds from their PresentX to shown.
+    Shown,
+    ToShownUs,
+}
+
+#[cfg(windows)]
+const QUEUED_COUNTS: usize = Queued::ToShownUs as usize + 1;
+
+/// Since the last frame report ([`log_queued_presents`]).
+#[cfg(windows)]
+static QUEUED_PRESENTS: [AtomicU64; QUEUED_COUNTS] = [const { AtomicU64::new(0) }; QUEUED_COUNTS];
+
+#[cfg(windows)]
+fn count_queued(what: Queued, n: u64) {
+    QUEUED_PRESENTS[what as usize].fetch_add(n, Ordering::Relaxed);
+}
 
 /// Queues `show` on `queue` behind the work the queue holds: the submit
 /// worker runs it once everything before it on the queue went to the host
 /// GPU and landed ([`Item::Action`]), as PresentX is a queue operation on the
 /// console, and the title's thread goes on with its next frame meanwhile.
-/// First it waits for the presents queued before to be shown, so the title
-/// is at most a frame ahead of what is on the screen ([`wait_for_shown`]).
+/// First it waits at the bound [`present_ahead`] sets
+/// ([`wait_at_bound`]).
 #[cfg(windows)]
 fn queue_present_with(queue: This, show: impl FnOnce() + Send + 'static) {
-    let before = PRESENTS.0.lock().unwrap_or_else(|e| e.into_inner())[0];
-    wait_for_shown(before);
-    PRESENTS.0.lock().unwrap_or_else(|e| e.into_inner())[0] += 1;
-    QUEUED_PRESENTS[0].fetch_add(1, Ordering::Relaxed);
-    let queued_at = std::time::Instant::now();
+    let ahead = present_ahead().unwrap_or(Ahead::Shown);
+    wait_at_bound(ahead);
+    // Its frame is the work pushed before it, on any queue: so `at` is
+    // taken before the present is pushed.
+    let (id, at) = {
+        let mut p = presents();
+        p.queued += 1;
+        let (id, at) = (p.queued, std::time::Instant::now());
+        p.pending.push_back(Pending {
+            id,
+            at,
+            begun: false,
+        });
+        let ahead = p.pending.len() as u64;
+        UNPREPARED.store(ahead, Ordering::Relaxed);
+        count_queued(Queued::AheadSum, ahead);
+        QUEUED_PRESENTS[Queued::AheadMost as usize].fetch_max(ahead, Ordering::Relaxed);
+        (id, at)
+    };
+    count_queued(Queued::Presents, 1);
     held_for(Why::Present).push(
         queue as usize,
         Item::Action(Box::new(move || {
+            present_begun(id);
             show();
-            QUEUED_PRESENTS[3].fetch_add(queued_at.elapsed().as_micros() as u64, Ordering::Relaxed);
-            PRESENTS.0.lock().unwrap_or_else(|e| e.into_inner())[1] += 1;
+            count_queued(Queued::Shown, 1);
+            count_queued(Queued::ToShownUs, at.elapsed().as_micros() as u64);
+            presents().shown += 1;
             PRESENTS.1.notify_all();
         })),
     );
@@ -1561,30 +1729,95 @@ fn queue_present_with(queue: This, show: impl FnOnce() + Send + 'static) {
     wake_submit();
 }
 
-/// Waits until `count` queued presents have been shown, counting the time as
-/// the presents' wait for the queues ([`BLOCKED_US`]). A present can be held
-/// behind work that waits for something not done yet, such as a value the
-/// title writes after this returns: once the submit worker has been idle for
-/// a few of its timer's ticks, with nothing on the host GPU and the present
-/// still queued, the title goes on, as PresentX did when its queue held such
-/// work, and the present is shown when that work runs.
+/// A queued present's action began: its queue's work before it was handed
+/// to the host GPU.
 #[cfg(windows)]
-fn wait_for_shown(count: u64) {
+fn present_begun(id: u64) {
+    if let Some(p) = presents().pending.iter_mut().find(|p| p.id == id) {
+        p.begun = true;
+    }
+    note_prepared();
+}
+
+/// Notes the frames queued with presents that are prepared now: the
+/// present's action has begun, and no queue holds work pushed before the
+/// present was (other queues' work of the frame was handed to the host GPU
+/// too). Called by whatever pumps the queues, after each thing it took and
+/// ran (nothing is being prepared then), and by a present's action.
+#[cfg(windows)]
+fn note_prepared() {
+    if UNPREPARED.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let oldest = held().oldest_pushed();
+    let mut p = presents();
+    let before = p.pending.len();
+    let mut latency = 0;
+    p.pending.retain(|f| {
+        let prepared = f.begun && oldest.is_none_or(|o| o > f.at);
+        if prepared {
+            latency += f.at.elapsed().as_micros() as u64;
+        }
+        !prepared
+    });
+    UNPREPARED.store(p.pending.len() as u64, Ordering::Relaxed);
+    let prepared = (before - p.pending.len()) as u64;
+    if prepared > 0 {
+        p.prepared += prepared;
+        drop(p);
+        count_queued(Queued::Prepared, prepared);
+        count_queued(Queued::ToPreparedUs, latency);
+        PRESENTS.1.notify_all();
+    }
+}
+
+/// Waits until the title may queue another present, in `ahead`'s terms:
+/// fewer than its frames queued are not yet prepared, or every present
+/// queued before is shown. Counted as the present's wait for the queues
+/// ([`BLOCKED_US`]).
+#[cfg(windows)]
+fn wait_at_bound(ahead: Ahead) {
+    let (waited, at_all, went) = wait_presents(|p| match ahead {
+        Ahead::Shown => p.shown >= p.queued,
+        Ahead::Prepared(n) => p.pending.len() < n as usize,
+    });
+    BLOCKED_US[Why::Present as usize][0].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    if at_all {
+        count_queued(Queued::Waits, 1);
+        count_queued(Queued::WaitedUs, waited.as_micros() as u64);
+    }
+    if !went {
+        count_queued(Queued::WentOn, 1);
+    }
+}
+
+/// Waits until `may_go` holds of the presents. Frames queued can be held
+/// behind work that waits for something not done yet, such as a value the
+/// title writes after PresentX returns: once the submit worker has been
+/// idle for a few of its timer's ticks, with nothing on the host GPU, the
+/// title goes on, as PresentX did when its queue held such work, and those
+/// frames are prepared and shown when that work runs. Returns how long it
+/// waited, whether it waited at all, and whether `may_go` held (else the
+/// worker went idle).
+#[cfg(windows)]
+fn wait_presents(may_go: impl Fn(&Presents) -> bool) -> (std::time::Duration, bool, bool) {
     const TICK: std::time::Duration = std::time::Duration::from_millis(2);
     const IDLE_TICKS: u32 = 3;
     let started = std::time::Instant::now();
     let mut idle = 0;
-    let shown = loop {
+    let mut at_all = false;
+    let went = loop {
         {
-            let presents = PRESENTS.0.lock().unwrap_or_else(|e| e.into_inner());
-            if presents[1] >= count {
+            let p = presents();
+            if may_go(&p) {
                 break true;
             }
-            let (presents, _) = PRESENTS
+            at_all = true;
+            let (p, _) = PRESENTS
                 .1
-                .wait_timeout(presents, TICK)
+                .wait_timeout(p, TICK)
                 .unwrap_or_else(|e| e.into_inner());
-            if presents[1] >= count {
+            if may_go(&p) {
                 break true;
             }
         }
@@ -1593,12 +1826,7 @@ fn wait_for_shown(count: u64) {
             break false;
         }
     };
-    let waited = started.elapsed().as_micros() as u64;
-    BLOCKED_US[Why::Present as usize][0].fetch_add(waited, Ordering::Relaxed);
-    QUEUED_PRESENTS[1].fetch_add(waited, Ordering::Relaxed);
-    if !shown {
-        QUEUED_PRESENTS[2].fetch_add(1, Ordering::Relaxed);
-    }
+    (started.elapsed(), at_all, went)
 }
 
 /// Whether nothing runs queued work now: no thread pumps it, the submit
@@ -1618,19 +1846,41 @@ fn submit_worker_idle() -> bool {
 /// were queued.
 #[cfg(windows)]
 fn log_queued_presents(frames: f64) {
-    let [queued, waited, went_on, latency] = QUEUED_PRESENTS
+    let q = QUEUED_PRESENTS
         .each_ref()
         .map(|a| a.swap(0, Ordering::Relaxed));
+    let queued = q[Queued::Presents as usize];
     if queued == 0 {
         return;
     }
+    let per = |n: u64| n as f64 / frames;
+    let ms_each = |us: u64, n: u64| {
+        if n == 0 {
+            0.0
+        } else {
+            us as f64 / 1e3 / n as f64
+        }
+    };
+    let bound = match present_ahead() {
+        Some(Ahead::Prepared(n)) => format!("VICTORY_ASYNC_PRESENT={n}"),
+        _ => "VICTORY_PRESENT_QUEUED=1".to_string(),
+    };
     tracing::info!(
-        "presents queued behind their frame's work per frame: {:.1}; ms per frame the title's thread waited for the \
-         one before to be shown {:.1}, times it went on with that one held behind waits {went_on}; ms from PresentX \
-         to shown {:.1}",
-        queued as f64 / frames,
-        waited as f64 / 1e3 / frames,
-        latency as f64 / 1e3 / queued as f64,
+        "presents queued behind their frame's work ({bound}) per frame: {:.1}; frames queued and not yet prepared \
+         when PresentX returned {:.2} on average, {} at most; ms from PresentX to its frame prepared {:.1} (the title \
+         ran ahead of the submit worker that long) and to shown {:.1}; the title waited at the bound {:.2} times, \
+         {:.1} ms per frame; went on with the frames ahead held behind waits {}",
+        per(queued),
+        q[Queued::AheadSum as usize] as f64 / queued as f64,
+        q[Queued::AheadMost as usize],
+        ms_each(
+            q[Queued::ToPreparedUs as usize],
+            q[Queued::Prepared as usize]
+        ),
+        ms_each(q[Queued::ToShownUs as usize], q[Queued::Shown as usize]),
+        per(q[Queued::Waits as usize]),
+        per(q[Queued::WaitedUs as usize]) / 1e3,
+        q[Queued::WentOn as usize],
     );
 }
 
@@ -1640,13 +1890,32 @@ pub(crate) fn queue_present_for_test(queue: This, show: impl FnOnce() + Send + '
     queue_present_with(queue, show);
 }
 
-/// [`wait_for_shown`] for tests: waits for the presents queued so far, and
-/// says whether they were shown (else the worker went idle with one held).
+/// Tests: waits for the presents queued so far to be shown, and says
+/// whether they were (else the worker went idle with one held).
 #[cfg(all(windows, test))]
 pub(crate) fn wait_for_presents_for_test() -> bool {
-    let count = PRESENTS.0.lock().unwrap_or_else(|e| e.into_inner())[0];
-    wait_for_shown(count);
-    PRESENTS.0.lock().unwrap_or_else(|e| e.into_inner())[1] >= count
+    let count = presents().queued;
+    wait_presents(|p| p.shown >= count);
+    presents().shown >= count
+}
+
+/// Tests: presents queued, their frames prepared and shown, all told, and
+/// frames not yet prepared now.
+#[cfg(all(windows, test))]
+pub(crate) fn presents_for_test() -> [u64; 4] {
+    let p = presents();
+    [p.queued, p.prepared, p.shown, p.pending.len() as u64]
+}
+
+/// Tests: [`QUEUED_PRESENTS`] since the last call (or frame report),
+/// cleared: presents queued, times the title waited at the bound and
+/// microseconds, times it went on, frames ahead at PresentX summed and the
+/// most, frames prepared and microseconds to it, shown and microseconds.
+#[cfg(all(windows, test))]
+pub(crate) fn take_queued_presents_for_test() -> [u64; QUEUED_COUNTS] {
+    QUEUED_PRESENTS
+        .each_ref()
+        .map(|a| a.swap(0, Ordering::Relaxed))
 }
 
 /// Shows the first resource of one plane in our window (the first plane
@@ -1666,7 +1935,8 @@ extern "system" fn present(
     crate::title_split::presented();
     #[cfg(feature = "diagnostics")]
     crate::frame::presented();
-    // With `VICTORY_PRESENT_QUEUED=1`, after the first frame (whose present
+    // With presents queued (`VICTORY_ASYNC_PRESENT=<n>`,
+    // `VICTORY_PRESENT_QUEUED=1`), after the first frame (whose present
     // makes the swap chain on the title's thread): the planes are read now,
     // as the title may reuse their description once this returns, and their
     // resources held until shown, as it may release them.
