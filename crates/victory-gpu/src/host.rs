@@ -5018,7 +5018,7 @@ impl HostList {
                 // SAFETY: open command list and valid resource transition.
                 unsafe { self.list.ResourceBarrier(&[barrier]) };
             }
-            if let Some(back) = crate::texback::record(&self.list, target) {
+            if let Some(back) = crate::texback::record(self, target) {
                 self.deferred().texture_backs.push(back);
             }
         }
