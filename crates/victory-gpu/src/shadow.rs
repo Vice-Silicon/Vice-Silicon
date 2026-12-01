@@ -2172,6 +2172,21 @@ thread_local! {
     static MARKED_COPY_BACK_PARALLEL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Marks the page of title address `address` of `copy` written, as a
+/// shader's store through a view of the copy does (tests): its bit in the
+/// bitmap of other shaders, read by [`copy_back_marks`] at the landing.
+/// False where writes through the copy are not marked.
+#[cfg(test)]
+pub(crate) fn mark_written_for_test(copy: &Shadow, address: u64) -> bool {
+    let (Some((bit, _)), Some(b)) = (copy.mark_entry(address), bitmap(false)) else {
+        return false;
+    };
+    let bits = b.data as *mut u32;
+    // SAFETY: a dword of the mapped bitmap (`mark_entry` gives bits inside it).
+    unsafe { *bits.add(bit as usize / 32) |= 1 << (bit % 32) };
+    true
+}
+
 pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_withheld: bool) {
     let (mut marked, mut held) = (Vec::new(), Vec::new());
     for memory in [false, true] {
