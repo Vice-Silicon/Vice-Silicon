@@ -162,3 +162,15 @@ pub unsafe extern "system" fn victory_msc_release_ex(params: *mut c_void) -> i32
 pub unsafe extern "system" fn victory_msc_size_and_align(params: *mut c_void) -> i32 {
     call(7, params)
 }
+
+/// A Metal library compiled from its source: `params` is a `SourceParams`
+/// (`crates/victorymsc-unix`), whose `library` is the new library on
+/// success (0 returned).
+///
+/// # Safety
+/// `params` points to a `SourceParams` whose device is live and whose
+/// source is NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn victory_msc_library_from_source(params: *mut c_void) -> i32 {
+    call(8, params)
+}

@@ -853,26 +853,13 @@ fn counted_max() -> u64 {
     })
 }
 
-/// The pipeline of our kernel `name` (`build.rs`), made once.
+/// The pipeline of our kernel `name` (`kernels`), made once.
 fn kernel(
     gpu: &Gpu,
     once: &'static OnceLock<Option<Handle>>,
     name: &'static std::ffi::CStr,
 ) -> Option<Handle> {
-    *once.get_or_init(|| {
-        #[cfg(victory_present_kernel)]
-        {
-            gpu.wm
-                .compute_pipeline(gpu.device, swapchain::KERNEL, name)
-                .inspect_err(|e| eprintln!("victory-d3d12: {name:?}: {e}"))
-                .ok()
-        }
-        #[cfg(not(victory_present_kernel))]
-        {
-            let _ = (gpu, name);
-            None
-        }
-    })
+    *once.get_or_init(|| kernels::pipeline(gpu, name))
 }
 
 /// The count kernel's pipeline.

@@ -649,19 +649,27 @@ impl Winemetal {
         bytes: &[u8],
         function: &std::ffi::CStr,
     ) -> Result<Handle, &'static str> {
-        // SAFETY: winemetal calls; `bytes` and `function` outlive them.
+        let library = self.library(device, bytes)?;
+        let pso = self.compute_pipeline_in(device, library, function);
+        // SAFETY: the library made above, released once.
+        unsafe { (self.NSObject_release)(library) };
+        pso
+    }
+
+    /// A compute pipeline for `function` of `library` (which stays the
+    /// caller's).
+    pub fn compute_pipeline_in(
+        &self,
+        device: Handle,
+        library: Handle,
+        function: &std::ffi::CStr,
+    ) -> Result<Handle, &'static str> {
+        // SAFETY: winemetal calls on the caller's live device and library;
+        // `function` outlives them.
         unsafe {
-            let data = (self.DispatchData_alloc_init)(bytes.as_ptr() as u64, bytes.len() as u64);
-            let mut error = 0;
-            let library = (self.MTLDevice_newLibrary)(device, data, &mut error);
-            (self.NSObject_release)(data);
-            if library == 0 {
-                return Err("the metallib was refused");
-            }
             let f = (self.MTLLibrary_newFunction)(library, function.as_ptr());
             if f == 0 {
-                (self.NSObject_release)(library);
-                return Err("no such function in the metallib");
+                return Err("no such function in the library");
             }
             let info = ComputePipelineInfo {
                 compute_function: f,
@@ -678,7 +686,6 @@ impl Winemetal {
             let mut error = 0;
             let pso = (self.MTLDevice_newComputePipelineState)(device, &info, &mut error);
             (self.NSObject_release)(f);
-            (self.NSObject_release)(library);
             if pso == 0 {
                 Err("the compute pipeline was refused")
             } else {
@@ -1061,6 +1068,8 @@ pub struct Msc {
     convert_ex: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
     release_ex: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
     size_and_align: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+    /// Metal libraries compiled from source: `None` from an older victorymsc.
+    library_from_source: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
 }
 
 /// What a stage is converted for ([`Msc::convert_ex`]).
@@ -1138,6 +1147,18 @@ pub struct SizeParams {
 }
 
 const _: () = assert!(size_of::<SizeParams>() == 336);
+
+/// A Metal library compiled from source (`crates/victorymsc-unix`'s
+/// `SourceParams`).
+#[repr(C)]
+struct SourceParams {
+    device: u64,
+    source: *const c_char,
+    library: u64,
+    error: [u8; 256],
+}
+
+const _: () = assert!(size_of::<SourceParams>() == 280);
 
 impl Default for SizeParams {
     fn default() -> Self {
@@ -1248,6 +1269,7 @@ impl Msc {
                         convert_ex: optional(c"victory_msc_convert_ex"),
                         release_ex: optional(c"victory_msc_release_ex"),
                         size_and_align: optional(c"victory_msc_size_and_align"),
+                        library_from_source: optional(c"victory_msc_library_from_source"),
                     })
                 }
             })
@@ -1501,5 +1523,35 @@ impl Msc {
         let f = self.size_and_align?;
         // SAFETY: by the caller; the block outlives the call.
         (unsafe { f((&raw mut *p).cast()) } == 0).then_some((p.size, p.align))
+    }
+
+    /// The Metal library of `source`, compiled by Metal on the Mac side
+    /// (`newLibraryWithSource:`, which needs no Xcode) and owned by the
+    /// caller; or why not.
+    pub fn library_from_source(
+        &self,
+        device: Handle,
+        source: &std::ffi::CStr,
+    ) -> Result<Handle, String> {
+        let f = self.library_from_source.ok_or(
+            "this victorymsc cannot compile Metal source (tools/macos/build-victorymsc.sh)",
+        )?;
+        let mut p = SourceParams {
+            device,
+            source: source.as_ptr(),
+            library: 0,
+            error: [0; 256],
+        };
+        // SAFETY: victorymsc's call with a block that outlives it; the
+        // device is the caller's live one.
+        if unsafe { f((&raw mut p).cast()) } != 0 || p.library == 0 {
+            let end = p
+                .error
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(p.error.len());
+            return Err(String::from_utf8_lossy(&p.error[..end]).into_owned());
+        }
+        Ok(p.library)
     }
 }
