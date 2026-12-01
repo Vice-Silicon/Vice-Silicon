@@ -389,8 +389,13 @@ pub fn warm(
                                     continue;
                                 }
                                 let one = std::time::Instant::now();
+                                // As a run takes it: a program refused in halves is
+                                // translated again with more meets, under keys of
+                                // their own, which the run would otherwise make cold.
                                 let (done, cached) =
-                                    victory_gpu::shader_cache::host_shader(container);
+                                    victory_gpu::shader_cache::host_shader_meeting_first_lanes(
+                                        container,
+                                    );
                                 let k = if cached {
                                     0
                                 } else if done.is_ok() {
