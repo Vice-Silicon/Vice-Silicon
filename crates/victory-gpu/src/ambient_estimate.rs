@@ -874,7 +874,7 @@ pub(crate) fn hold(list: &HostList, image: This) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::transition;
+    use crate::backend::{HostTextures, TextureCopyLocation, TextureFootprint, TextureState};
     use set::reference::{self, Scene, V3, V4};
 
     /// The passes compile with the system's compiler and the host takes
@@ -902,60 +902,74 @@ mod tests {
         small_float(c[0], 6) | small_float(c[1], 6) << 11 | small_float(c[2], 5) << 22
     }
 
-    /// A texture of `format` holding `words` (one 32-bit word a texel),
-    /// left in `state`; its upload buffer goes to `keep`.
-    fn texture(
+    fn upload_2d<L: HostTextures<Resource = ID3D12Resource>>(
         host: &Host,
-        list: &ID3D12GraphicsCommandList,
-        format: DXGI_FORMAT,
-        size: [u32; 2],
-        words: &[u32],
-        state: D3D12_RESOURCE_STATES,
+        list: &L,
+        (format, size, pitch): (DXGI_FORMAT, [u32; 2], u32),
+        fill: impl FnOnce(*mut u8),
+        state: TextureState,
         keep: &mut Vec<ID3D12Resource>,
     ) -> ID3D12Resource {
         let texture = crate::composite::result_texture(&host.device, size[0].into(), size[1], format).unwrap();
-        let pitch = (size[0] * 4).next_multiple_of(256);
         let (upload, data) = host.upload_buffer(u64::from(pitch) * u64::from(size[1])).unwrap();
-        // SAFETY: a mapped upload buffer written in bounds; an open list
-        // and copy locations naming live resources.
-        unsafe {
-            for y in 0..size[1] {
-                let row = &words[(y * size[0]) as usize..((y + 1) * size[0]) as usize];
-                std::ptr::copy_nonoverlapping(row.as_ptr().cast::<u8>(), data.add((y * pitch) as usize), row.len() * 4);
-            }
-            list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            list.CopyTextureRegion(&whole(&texture), 0, 0, 0, &rows(&upload, format, size, pitch), None);
-            list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, state)]);
-        }
+        fill(data);
+        list.texture_barrier(&texture, TextureState::UNORDERED_ACCESS, TextureState::COPY_DEST);
+        list.copy_texture_region(&whole(&texture), 0, 0, 0, &rows(&upload, format, size, 1, pitch), None);
+        list.texture_barrier(&texture, TextureState::COPY_DEST, state);
         keep.push(upload);
         texture
     }
 
-    fn whole(texture: &ID3D12Resource) -> D3D12_TEXTURE_COPY_LOCATION {
-        D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(texture) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-        }
+    /// A texture of `format` holding `words` (one 32-bit word a texel),
+    /// left in `state`; its upload buffer goes to `keep`.
+    fn texture<L: HostTextures<Resource = ID3D12Resource>>(
+        host: &Host,
+        list: &L,
+        format: DXGI_FORMAT,
+        size: [u32; 2],
+        words: &[u32],
+        state: TextureState,
+        keep: &mut Vec<ID3D12Resource>,
+    ) -> ID3D12Resource {
+        let pitch = (size[0] * 4).next_multiple_of(256);
+        upload_2d(
+            host,
+            list,
+            (format, size, pitch),
+            |data| {
+                // SAFETY: `data` points to `pitch * size[1]` mapped upload bytes.
+                unsafe {
+                    for y in 0..size[1] {
+                        let row = &words[(y * size[0]) as usize..((y + 1) * size[0]) as usize];
+                        std::ptr::copy_nonoverlapping(row.as_ptr().cast::<u8>(), data.add((y * pitch) as usize), row.len() * 4);
+                    }
+                }
+            },
+            state,
+            keep,
+        )
     }
 
-    fn rows(buffer: &ID3D12Resource, format: DXGI_FORMAT, size: [u32; 2], pitch: u32) -> D3D12_TEXTURE_COPY_LOCATION {
-        D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(buffer) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: 0,
-                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                        Format: format,
-                        Width: size[0],
-                        Height: size[1],
-                        Depth: 1,
-                        RowPitch: pitch,
-                    },
-                },
+    fn whole(resource: &ID3D12Resource) -> TextureCopyLocation<'_, ID3D12Resource> {
+        TextureCopyLocation::Subresource { resource, index: 0 }
+    }
+
+    fn rows(
+        resource: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        size: [u32; 2],
+        depth: u32,
+        row_pitch: u32,
+    ) -> TextureCopyLocation<'_, ID3D12Resource> {
+        TextureCopyLocation::PlacedFootprint {
+            resource,
+            footprint: TextureFootprint {
+                offset: 0,
+                format: format.0 as u32,
+                width: size[0],
+                height: size[1],
+                depth,
+                row_pitch,
             },
         }
     }
@@ -1000,19 +1014,18 @@ mod tests {
     #[allow(clippy::type_complexity)]
     fn run(host: &Host, pass: &Pass, given: &set::Pass, was: V3, depth: bool) -> (Vec<V4>, V4, Vec<V4>, Vec<V4>, Vec<u32>, V4) {
         let run = host.new_list().unwrap();
-        let l = &run.list;
         let mut keep = Vec::new();
         // The sky dome, where the floor follows it.
         let given = &set::Pass { sky_size: SKY, ..*given };
-        let dome = (given.sky[0] > 0.0).then(|| sky_texture(host, l, &mut keep));
+        let dome = (given.sky[0] > 0.0).then(|| sky_texture(host, &run, &mut keep));
         let dome = dome.as_ref().map(|dome| Image { image: dome, format: DXGI_FORMAT_R16G16B16A16_FLOAT, slices: 0 });
-        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let read = TextureState::NON_PIXEL_SHADER_RESOURCE;
         let texels = |size: [u32; 2], at: &dyn Fn(u32, u32) -> u32| -> Vec<u32> {
             (0..size[0] * size[1]).map(|i| at(i % size[0], i / size[0])).collect()
         };
         let radiance = texture(
             host,
-            l,
+            &run,
             DXGI_FORMAT_R11G11B10_FLOAT,
             RADIANCE,
             &texels(RADIANCE, &|x, y| r11g11b10(radiance_at(x, y))),
@@ -1021,7 +1034,7 @@ mod tests {
         );
         let scene_depth = texture(
             host,
-            l,
+            &run,
             DXGI_FORMAT_R32_FLOAT,
             LIGHT,
             &texels(LIGHT, &|x, y| depth_at(x, y).to_bits()),
@@ -1030,11 +1043,11 @@ mod tests {
         );
         let light = texture(
             host,
-            l,
+            &run,
             DXGI_FORMAT_R32_UINT,
             LIGHT,
             &texels(LIGHT, &|_, _| reference::pack(was)),
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            TextureState::UNORDERED_ACCESS,
             &mut keep,
         );
         pass.keep(host, &run, Image { image: &radiance, format: DXGI_FORMAT_R11G11B10_FLOAT, slices: 0 }, RADIANCE, dome, given);
@@ -1048,11 +1061,8 @@ mod tests {
         );
         let pitch = (LIGHT[0] * 4).next_multiple_of(256);
         let (back, data) = host.readback_buffer(u64::from(pitch) * u64::from(LIGHT[1])).unwrap();
-        // SAFETY: an open list and live resources.
-        unsafe {
-            l.ResourceBarrier(&[transition(&light, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            l.CopyTextureRegion(&rows(&back, DXGI_FORMAT_R32_UINT, LIGHT, pitch), 0, 0, 0, &whole(&light), None);
-        }
+        run.texture_barrier(&light, TextureState::UNORDERED_ACCESS, TextureState::COPY_SOURCE);
+        run.copy_texture_region(&rows(&back, DXGI_FORMAT_R32_UINT, LIGHT, 1, pitch), 0, 0, 0, &whole(&light), None);
         run.close();
         host.execute(&[&run]);
         // SAFETY: the copy has run; inside the mapped buffer.
@@ -1103,26 +1113,31 @@ mod tests {
 
     /// The sky dome as an R16G16B16A16_FLOAT texture, left readable by
     /// shaders; its upload buffer goes to `keep`.
-    fn sky_texture(host: &Host, list: &ID3D12GraphicsCommandList, keep: &mut Vec<ID3D12Resource>) -> ID3D12Resource {
+    fn sky_texture<L: HostTextures<Resource = ID3D12Resource>>(
+        host: &Host,
+        list: &L,
+        keep: &mut Vec<ID3D12Resource>,
+    ) -> ID3D12Resource {
         let format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        let texture = crate::composite::result_texture(&host.device, SKY[0].into(), SKY[1], format).unwrap();
         let pitch = (SKY[0] * 8).next_multiple_of(256);
-        let (upload, data) = host.upload_buffer(u64::from(pitch) * u64::from(SKY[1])).unwrap();
-        // SAFETY: a mapped upload buffer written in bounds; an open list
-        // and copy locations naming live resources.
-        unsafe {
-            for y in 0..SKY[1] {
-                for x in 0..SKY[0] {
-                    let [r, g, b] = sky_at(x, y).map(half);
-                    data.add((y * pitch + x * 8) as usize).cast::<[u16; 4]>().write_unaligned([r, g, b, half(1.0)]);
+        upload_2d(
+            host,
+            list,
+            (format, SKY, pitch),
+            |data| {
+                // SAFETY: `data` points to `pitch * SKY[1]` mapped upload bytes.
+                unsafe {
+                    for y in 0..SKY[1] {
+                        for x in 0..SKY[0] {
+                            let [r, g, b] = sky_at(x, y).map(half);
+                            data.add((y * pitch + x * 8) as usize).cast::<[u16; 4]>().write_unaligned([r, g, b, half(1.0)]);
+                        }
+                    }
                 }
-            }
-            list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            list.CopyTextureRegion(&whole(&texture), 0, 0, 0, &rows(&upload, format, SKY, pitch), None);
-            list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
-        }
-        keep.push(upload);
-        texture
+            },
+            TextureState::NON_PIXEL_SHADER_RESOURCE,
+            keep,
+        )
     }
 
     /// The dome's mean as the `MEAN` pass takes it: 8x8 texels, each held
@@ -1270,16 +1285,17 @@ mod tests {
         let (upload, data) = host.upload_buffer(bytes).unwrap();
         let (back, read) = host.readback_buffer(bytes).unwrap();
         let at = |x: u32, y: u32, z: u32| ((z * size[1] + y) * pitch + x * 4) as usize;
-        let slices = |buffer: &ID3D12Resource| {
-            let mut rows = rows(buffer, DXGI_FORMAT_R11G11B10_FLOAT, [size[0], size[1]], pitch);
-            rows.Anonymous.PlacedFootprint.Footprint.Depth = size[2];
-            rows
+        let footprint = TextureFootprint {
+            offset: 0,
+            format: DXGI_FORMAT_R11G11B10_FLOAT.0 as u32,
+            width: size[0],
+            height: size[1],
+            depth: size[2],
+            row_pitch: pitch,
         };
         let list = host.new_list().unwrap();
-        let l = &list.list;
         let given = set::Pass { air: 3.0, ..BASE };
-        // SAFETY: mapped buffers written and read in bounds; an open list
-        // and copy locations naming live resources.
+        // SAFETY: mapped buffers written in bounds.
         unsafe {
             for z in 0..size[2] {
                 for y in 0..size[1] {
@@ -1288,13 +1304,27 @@ mod tests {
                     }
                 }
             }
-            l.CopyTextureRegion(&whole(&volume), 0, 0, 0, &slices(&upload), None);
-            l.ResourceBarrier(&[transition(&volume, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
-            let scattered = Image { image: &volume, format: DXGI_FORMAT_R11G11B10_FLOAT, slices: size[2] };
-            pass.air(host, &list, scattered, [size[0], size[1]], &given);
-            l.ResourceBarrier(&[transition(&volume, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            l.CopyTextureRegion(&slices(&back), 0, 0, 0, &whole(&volume), None);
         }
+        list.copy_texture_region(
+            &whole(&volume),
+            0,
+            0,
+            0,
+            &TextureCopyLocation::PlacedFootprint { resource: &upload, footprint },
+            None,
+        );
+        list.texture_barrier(&volume, TextureState::COPY_DEST, TextureState::UNORDERED_ACCESS);
+        let scattered = Image { image: &volume, format: DXGI_FORMAT_R11G11B10_FLOAT, slices: size[2] };
+        pass.air(host, &list, scattered, [size[0], size[1]], &given);
+        list.texture_barrier(&volume, TextureState::UNORDERED_ACCESS, TextureState::COPY_SOURCE);
+        list.copy_texture_region(
+            &TextureCopyLocation::PlacedFootprint { resource: &back, footprint },
+            0,
+            0,
+            0,
+            &whole(&volume),
+            None,
+        );
         list.close();
         host.execute(&[&list]);
         let part = |word: u32, shift: u32, bits: u32| {
@@ -1344,18 +1374,14 @@ mod tests {
             }
         };
         let list = host.new_list().unwrap();
-        let l = &list.list;
         let mut keep = Vec::new();
         let words: Vec<u32> = (0..size[0] * size[1]).map(|i| reference::pack(there_at(i % size[0], i / size[0]))).collect();
-        let image = texture(host, l, DXGI_FORMAT_R32_UINT, size, &words, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &mut keep);
+        let image = texture(host, &list, DXGI_FORMAT_R32_UINT, size, &words, TextureState::UNORDERED_ACCESS, &mut keep);
         pass.hold(host, &list, Image { image: &image, format: DXGI_FORMAT_R32_UINT, slices: 0 }, size, &BASE);
         let pitch = (size[0] * 4).next_multiple_of(256);
         let (back, data) = host.readback_buffer(u64::from(pitch) * u64::from(size[1])).unwrap();
-        // SAFETY: an open list and live resources.
-        unsafe {
-            l.ResourceBarrier(&[transition(&image, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            l.CopyTextureRegion(&rows(&back, DXGI_FORMAT_R32_UINT, size, pitch), 0, 0, 0, &whole(&image), None);
-        }
+        list.texture_barrier(&image, TextureState::UNORDERED_ACCESS, TextureState::COPY_SOURCE);
+        list.copy_texture_region(&rows(&back, DXGI_FORMAT_R32_UINT, size, 1, pitch), 0, 0, 0, &whole(&image), None);
         list.close();
         host.execute(&[&list]);
         let (mut held, mut kept) = (0, 0);
@@ -1391,7 +1417,7 @@ mod tests {
         const SIZE: [u32; 2] = [2560, 1440];
         const HALF: [u32; 2] = [1280, 720];
         const EACH: u32 = 8;
-        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let read = TextureState::NON_PIXEL_SHADER_RESOURCE;
         let depth_at = |_: u32, y: u32| {
             let down = ((y as f32 + 0.5) / SIZE[1] as f32 * 2.0 - 1.0) * 0.45;
             (0.1 / if down > 0.0 { (0.6 / down).min(3.0) } else { 3.0 }).to_bits()
@@ -1401,10 +1427,10 @@ mod tests {
         };
         let mut keep = Vec::new();
         let setup = host.new_list().unwrap();
-        let depth = texture(host, &setup.list, DXGI_FORMAT_R32_FLOAT, SIZE, &texels(SIZE, &depth_at), read, &mut keep);
-        let light = texture(host, &setup.list, DXGI_FORMAT_R32_UINT, SIZE, &texels(SIZE, &|_, _| 0), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &mut keep);
-        let dark = texture(host, &setup.list, DXGI_FORMAT_R11G11B10_FLOAT, HALF, &texels(HALF, &|_, _| r11g11b10([0.001953125; 3])), read, &mut keep);
-        let bright = texture(host, &setup.list, DXGI_FORMAT_R11G11B10_FLOAT, HALF, &texels(HALF, &|x, y| r11g11b10(radiance_at(x % 128, y % 72))), read, &mut keep);
+        let depth = texture(host, &setup, DXGI_FORMAT_R32_FLOAT, SIZE, &texels(SIZE, &depth_at), read, &mut keep);
+        let light = texture(host, &setup, DXGI_FORMAT_R32_UINT, SIZE, &texels(SIZE, &|_, _| 0), TextureState::UNORDERED_ACCESS, &mut keep);
+        let dark = texture(host, &setup, DXGI_FORMAT_R11G11B10_FLOAT, HALF, &texels(HALF, &|_, _| r11g11b10([0.001953125; 3])), read, &mut keep);
+        let bright = texture(host, &setup, DXGI_FORMAT_R11G11B10_FLOAT, HALF, &texels(HALF, &|x, y| r11g11b10(radiance_at(x % 128, y % 72))), read, &mut keep);
         setup.close();
         host.execute(&[&setup]);
         let light = Image { image: &light, format: DXGI_FORMAT_R32_UINT, slices: 0 };

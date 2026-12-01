@@ -163,6 +163,31 @@ fn with_first_meet<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+std::thread_local! {
+    /// `emit::Options::halves_reduce_meet` for the programs this thread
+    /// lowers in halves ([`with_reduce_meet`]).
+    static REDUCE_MEET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `emit::Options::halves_wide_meet` for the programs this thread
+    /// lowers in halves ([`with_wide_meet`]).
+    static WIDE_MEET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with whole-wave reductions meeting between the halves.
+fn with_reduce_meet<R>(f: impl FnOnce() -> R) -> R {
+    REDUCE_MEET.with(|m| m.set(true));
+    let r = f();
+    REDUCE_MEET.with(|m| m.set(false));
+    r
+}
+
+/// Runs `f` with the halves meeting downstream of a region's cycles too.
+fn with_wide_meet<R>(f: impl FnOnce() -> R) -> R {
+    WIDE_MEET.with(|m| m.set(true));
+    let r = f();
+    WIDE_MEET.with(|m| m.set(false));
+    r
+}
+
 fn lower_halves(
     native: &NativeProgram,
     host_wave32: bool,
@@ -208,6 +233,8 @@ pub(super) fn lower_halves_limited(
         uav_size_level0: false,
         halves_rendezvous: true,
         halves_first_meet: FIRST_MEET.with(std::cell::Cell::get),
+        halves_reduce_meet: REDUCE_MEET.with(std::cell::Cell::get),
+        halves_wide_meet: WIDE_MEET.with(std::cell::Cell::get),
         host_wave32,
     };
     let threads = match &native.io {
@@ -3541,6 +3568,8 @@ fn thread_ticket_relabels_2d_and_partial_tail_groups_bijectively() {
             lower::lower(&lower::Parts {
                 halves_rendezvous: false,
                 halves_first_meet: false,
+                halves_reduce_meet: false,
+                halves_wide_meet: false,
                 native: prog,
                 p: &p,
                 st: &st,
@@ -3904,6 +3933,8 @@ fn lane_masks_in_divergent_code_meet_between_halves() {
         narrow_waves: false,
         halves_rendezvous: false,
         halves_first_meet: false,
+        halves_reduce_meet: false,
+        halves_wide_meet: false,
         host_wave32: true,
     });
     let why = off.err().map(|e| e.to_string()).unwrap_or_else(|| "translated".into());
@@ -4344,6 +4375,493 @@ fn first_lane_reads_in_divergent_code_meet_between_halves() {
     assert!(
         refused > 0,
         "no case is refused without first meets: the test does not reach them"
+    );
+}
+
+/// What surrounds the reduction of [`reduction_under_a_wave_vote`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Around {
+    /// A branch every lane of the group takes alike (on a dword of the
+    /// buffer at table dword 8, nonzero): the reduction's region is inside
+    /// another one, as the title's shadow tile classification has it.
+    Uniform,
+    /// The first console wave (threads below 64) runs a loop of three
+    /// passes whose latch is an unconditional `s_branch` (capped by
+    /// lowering, so the blocks beside it are not in step) and not the
+    /// reduction: its region has a cycle, beside the reduction.
+    BesideALoop,
+}
+
+/// `v1` starts at -1; where any lane of its console wave takes `arm`
+/// (`s_bcnt1_i32_b64` of the compare, a branch the same in every lane of
+/// the console wave and different between them), the console compiler's
+/// whole-wave maximum ([`reduction`]) of the thread id over the lanes
+/// `arm` takes (0 in the others), into `v1` in every lane: a reduction in
+/// divergent code, where no group barrier can go. With `exec`, instead
+/// only the lanes `arm` takes run it (`s_and_saveexec_b64`,
+/// `s_cbranch_execz`), into `v1` in those lanes: a half with none of them
+/// does not run it.
+fn reduction_under_a_wave_vote(arm: Arm, around: Around, exec: bool) -> Vec<u32> {
+    // v_cndmask_b32 v3, 0, v0, vcc: the thread id in the lanes `arm` takes.
+    let r = reduction(V_MAX_U32, 0x80, 0x0206_0080);
+    let steps = &r[PROLOGUE.len() + 1..r.len() - 3];
+    let mut inner = arm.words().to_vec();
+    if exec {
+        inner.extend([S_AND_SAVEEXEC_S20_VCC, s_cbranch_execz(steps.len())]);
+        inner.extend(steps);
+        inner.push(S_MOV_EXEC_S20);
+    } else {
+        inner.extend([
+            0xBE8C_106A,                      // s_bcnt1_i32_b64 s12, vcc
+            0xBF84_0000 | steps.len() as u32, // s_cbranch_scc0 past the reduction
+        ]);
+        inner.extend(steps);
+    }
+    let mut w = PROLOGUE.to_vec();
+    w.extend([
+        0x3420_0085, // v_lshlrev_b32 v16, 5, v0
+        0x7E02_02C1, // v_mov_b32 v1, -1
+    ]);
+    match around {
+        Around::Uniform => w.extend([
+            0xF408_0B02,
+            0xFA00_0020, // s_load_dwordx4 s[44:47], s[4:5], 0x20
+            S_WAITCNT_LGKM,
+            0xF420_0616,
+            0xFA00_0000, // s_buffer_load_dword s24, s[44:47], 0x0
+            S_WAITCNT_LGKM,
+            0xBF07_8018,                      // s_cmp_lg_u32 s24, 0
+            0xBF84_0000 | inner.len() as u32, // s_cbranch_scc0 past it all
+        ]),
+        Around::BesideALoop => w.extend([
+            0x7D88_00FF,
+            64,                                     // v_cmp_gt_u32 vcc, 64, v0
+            0xBF87_0001,                            // s_cbranch_vccnz -> the loop
+            0xBF82_0005,                            // s_branch -> beside it
+            0xBE95_0380,                            // s_mov_b32 s21, 0
+            0x8015_8115,                            // s_add_u32 s21, s21, 1
+            0xBF06_8315,                            // s_cmp_eq_u32 s21, 3
+            0xBF85_0000 | (1 + inner.len() as u32), // s_cbranch_scc1 -> the join
+            0xBF82_FFFC, // s_branch -> the loop's header (unconditional back edge)
+        ]),
+    }
+    w.extend(inner);
+    w.extend(store(1, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// The console's `v1` of [`reduction_under_a_wave_vote`] in lane `l`.
+#[cfg(windows)]
+fn console_max_under_a_vote(l: u32, threads: u32, arm: Arm, around: Around, exec: bool) -> u32 {
+    let wave = l & !63;
+    if around == Around::BesideALoop && wave == 0 || exec && !arm.takes(l) {
+        return u32::MAX;
+    }
+    (wave..(wave + 64).min(threads))
+        .filter(|&t| arm.takes(t))
+        .max()
+        .unwrap_or(u32::MAX)
+}
+
+/// A whole-wave reduction in divergent code, where no group barrier can
+/// go: refused without `halves_reduce_meet`; with it, each half reduces its
+/// own lanes and the halves meet on the results (`lower::meet`,
+/// `MeetSite::Reduce`): lanes in both halves, only in the lower one or only
+/// in the upper one (the other half gives the identity), a console wave
+/// with no upper half (96 threads). With only the lanes `arm` takes running
+/// it, a half with none of them does not run it, and the other reads the
+/// identity for it once that half's lanes are past it. Beside a loop its
+/// region has a cycle, where it meets with first-lane or wide meets;
+/// behind a branch every lane takes alike its region is inside another,
+/// where it meets with wide meets (`halves_wide_meet`) only.
+#[test]
+fn reductions_in_divergent_code_meet_between_halves() {
+    /// `f` with reduction meets, and wide or first-lane ones.
+    fn with_meets<R>(wide: bool, first: bool, f: impl FnOnce() -> R) -> R {
+        with_reduce_meet(|| {
+            if wide {
+                with_wide_meet(f)
+            } else if first {
+                with_first_meet(f)
+            } else {
+                f()
+            }
+        })
+    }
+    let arms = [
+        Arm::Below(80),
+        Arm::Above(111),
+        Arm::Above(70),
+        Arm::Below(200),
+        Arm::Above(160),
+    ];
+    let mut failed = Vec::new();
+    let shapes = [
+        (Around::Uniform, false),
+        (Around::BesideALoop, false),
+        (Around::BesideALoop, true),
+    ];
+    for arm in arms {
+        for (around, exec) in shapes {
+            let words = reduction_under_a_wave_vote(arm, around, exec);
+            for threads in [96u32, 128, 256] {
+                let label = format!("{arm:?} {around:?} exec {exec}, {threads} threads");
+                let n = native(&words, true, threads, 0);
+                // Beside the loop the vote's mask, read as data, needs a
+                // region with a cycle too.
+                for (form, off) in [
+                    ("plain", lowered(&n, true)),
+                    ("reduction meets", with_reduce_meet(|| lowered(&n, true))),
+                    ("wide meets", with_wide_meet(|| lowered(&n, true))),
+                ] {
+                    let why = off
+                        .err()
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "translated".into());
+                    let mask = form != "wide meets"
+                        && around == Around::BesideALoop
+                        && why.contains("a lane mask read as data (wave64 on a 32-lane host)");
+                    assert!(
+                        mask || why.contains("a wave reduction over both 32-lane halves"),
+                        "{label} {form}: {why}"
+                    );
+                }
+                let mut forms = vec![("reduction and wide meets", true, false)];
+                if around == Around::BesideALoop {
+                    forms.push(("reduction and first-lane meets", false, true));
+                }
+                for (form, wide, first) in forms {
+                    let on = match with_meets(wide, first, || lowered(&n, true)) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            failed.push(format!("{label}: refused with {form}: {e}"));
+                            continue;
+                        }
+                    };
+                    assert_eq!(on.wave_size, Some(32));
+                    if let Ok(mut v) =
+                        validator::Validator::load(validator::Validator::default_path().as_deref())
+                    {
+                        v.validate(&mut on.dxil.clone())
+                            .expect("DXIL validation failed");
+                    }
+                    #[cfg(windows)]
+                    {
+                        let want: Vec<u32> = (0..threads)
+                            .map(|l| console_max_under_a_vote(l, threads, arm, around, exec))
+                            .collect();
+                        let found = with_meets(wide, first, || {
+                            differences_with_buffer(
+                                true,
+                                &words,
+                                threads,
+                                1,
+                                &want,
+                                0,
+                                false,
+                                false,
+                                &[1, 0, 0, 0],
+                            )
+                        });
+                        for msg in found {
+                            failed.push(format!("{label} {form}: {msg}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// `v1`, `v2` start at -1. The first console wave (threads below 64) runs
+/// a loop of three passes whose latch is an unconditional `s_branch`
+/// (capped by lowering, so the blocks beside it are not in step); in the
+/// others, the lanes `side` takes run a scalar loop of two passes and after
+/// it [`ballot_below`]`(limit)`: a lane mask read as data downstream of a
+/// cycle of its divergent region, as the title's tiled shadow programs
+/// have it. Per lane two dwords.
+fn ballot_after_a_loop_beside_a_capped_loop(side: Side, limit: u32) -> Vec<u32> {
+    let mut body = vec![
+        0xBE96_0380, // s_mov_b32 s22, 0
+        0x8016_8116, // loop: s_add_u32 s22, s22, 1
+        0xBF0A_8216, // s_cmp_lt_u32 s22, 2
+        0xBF85_FFFD, // s_cbranch_scc1 loop
+    ];
+    body.extend(ballot_below(limit));
+    let mut beside = side.words();
+    beside.extend([S_AND_SAVEEXEC_S20_VCC, s_cbranch_execz(body.len())]);
+    beside.extend(body);
+    beside.push(S_MOV_EXEC_S20);
+    let mut w = PROLOGUE.to_vec();
+    w.extend([
+        0x3420_0085, // v_lshlrev_b32 v16, 5, v0
+        0x7E02_02C1, // v_mov_b32 v1, -1
+        0x7E04_02C1, // v_mov_b32 v2, -1
+        0x7D88_00FF,
+        64,                                      // v_cmp_gt_u32 vcc, 64, v0
+        0xBF87_0001,                             // s_cbranch_vccnz -> the loop
+        0xBF82_0005,                             // s_branch -> beside it
+        0xBE95_0380,                             // s_mov_b32 s21, 0
+        0x8015_8115,                             // s_add_u32 s21, s21, 1
+        0xBF06_8315,                             // s_cmp_eq_u32 s21, 3
+        0xBF85_0000 | (1 + beside.len() as u32), // s_cbranch_scc1 -> the join
+        0xBF82_FFFC, // s_branch -> the loop's header (unconditional back edge)
+    ]);
+    w.extend(beside);
+    w.extend(store(1, 0));
+    w.extend(store(2, 4));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// A lane mask read as data downstream of a loop in divergent code:
+/// refused without wide meets (also with first-lane meets, which meet only
+/// before a region's cycles); with `halves_wide_meet` the halves meet
+/// there, and every lane gets the console's ballot: lanes in both halves,
+/// only in the lower one, a console wave with no upper half (96 threads).
+#[test]
+fn lane_masks_downstream_of_a_loop_meet_between_halves_with_wide_meets() {
+    let code: Vec<u8> = ballot_after_a_loop_beside_a_capped_loop(Side::Even, 50)
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let all = gfx10::decode(&code)
+        .expect("decodes")
+        .iter()
+        .map(|i| i.text(true))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for want in [
+        "s_add_u32 s22, s22, 1",
+        "s_cmp_lt_u32 s22, 2",
+        "s_cbranch_scc1",
+        "s_bcnt1_i32_b64 s12, vcc",
+        "v_mov_b32 v2, vcc_hi",
+    ] {
+        assert!(all.contains(want), "{want:?} not in:\n{all}");
+    }
+    let mut failed = Vec::new();
+    for (side, limit) in [
+        (Side::Even, 150),
+        (Side::Below(80), 100),
+        (Side::Below(200), 230),
+    ] {
+        let words = ballot_after_a_loop_beside_a_capped_loop(side, limit);
+        for threads in [96u32, 128, 256] {
+            let label = format!("{side:?} {limit}, {threads} threads");
+            let n = native(&words, true, threads, 0);
+            for (form, off) in [
+                ("plain", lowered(&n, true)),
+                ("first meets", with_first_meet(|| lowered(&n, true))),
+            ] {
+                let why = off
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "translated".into());
+                assert!(
+                    why.contains("a lane mask read as data (wave64 on a 32-lane host)"),
+                    "{label} {form}: {why}"
+                );
+            }
+            let on = match with_wide_meet(|| lowered(&n, true)) {
+                Ok(l) => l,
+                Err(e) => {
+                    failed.push(format!("{label}: refused with wide meets: {e}"));
+                    continue;
+                }
+            };
+            assert_eq!(on.wave_size, Some(32));
+            if let Ok(mut v) =
+                validator::Validator::load(validator::Validator::default_path().as_deref())
+            {
+                v.validate(&mut on.dxil.clone())
+                    .expect("DXIL validation failed");
+            }
+            #[cfg(windows)]
+            {
+                let want: Vec<u32> = (0..threads)
+                    .flat_map(|l| {
+                        if l >= 64 && side.takes(l) {
+                            console_ballot(threads, l, |t| side.takes(t), limit)
+                        } else {
+                            [u32::MAX; 2]
+                        }
+                    })
+                    .collect();
+                for msg in with_wide_meet(|| differences(&words, threads, 2, &want)) {
+                    failed.push(format!("{label}: {msg}"));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// A resource waterfall of the console compiler's form over the buffer
+/// descriptor at the table offset in `v7` (0x20, table dword 8, in every
+/// lane): `v3` = the buffer's dword `l & 3`. With `cross`, then the upper
+/// half's lanes add the first thread id of the EXEC their dwords set apart
+/// (32), which the per-lane translation in halves refuses ("a lane mask
+/// holding lanes elsewhere read as data") and the whole-wave one makes.
+fn waterfall_in_halves(cross: bool) -> Vec<u32> {
+    let mut body = vec![
+        0x3622_0083, // v_and_b32 v17, 3, v0
+        0x3422_2282, // v_lshlrev_b32 v17, 2, v17
+        0x7E0E_02A0, // v_mov_b32 v7, 32
+        0xBE96_047E, // s_mov_b64 s[22:23], exec
+        0x7E28_0507, // loop: v_readfirstlane_b32 s20, v7
+        0x7D84_0E14, // v_cmp_eq_u32 vcc, s20, v7
+        0xBE98_246A, // s_and_saveexec_b64 s[24:25], vcc
+        0xF408_0B02,
+        0x2800_0000, // s_load_dwordx4 s[44:47], s[4:5], s20
+        S_WAITCNT_LGKM,
+        0xE030_1000,
+        0x800B_0311, // buffer_load_dword v3, v17, s[44:47], 0 offen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0x89FE_187E, // s_xor_b64 exec, exec, s[24:25]
+        0xBF89_FFF5, // s_cbranch_execnz loop
+        0xBEFE_0416, // s_mov_b64 exec, s[22:23]
+    ];
+    if cross {
+        body.extend(EXEC_DWORDS_FIRST_LANE);
+    }
+    literal_program(&body)
+}
+
+/// EXEC set to the upper half by its dwords, then `v3` += its first
+/// lane's thread id (32): refused by the per-lane translation in halves.
+const EXEC_DWORDS_FIRST_LANE: [u32; 7] = [
+    0xBE94_047E, // s_mov_b64 s[20:21], exec
+    0xBEFE_0380, // s_mov_b32 exec_lo, 0
+    0xBEFF_03C1, // s_mov_b32 exec_hi, -1
+    0xBF88_0002, // s_cbranch_execz restore
+    0x7E14_0500, // v_readfirstlane_b32 s10, v0
+    0x4A06_060A, // v_add_nc_u32 v3, s10, v3
+    0xBEFE_0414, // restore: s_mov_b64 exec, s[20:21]
+];
+
+/// The buffer [`waterfall_in_halves`] reads.
+const WATERFALL_BUFFER: [u32; 4] = [11, 22, 33, 44];
+
+/// The console's `v3` of [`waterfall_in_halves`] in lane `l` of 64.
+#[cfg(windows)]
+fn console_waterfall_in_halves(l: u32, cross: bool) -> u32 {
+    WATERFALL_BUFFER[(l & 3) as usize] + if cross && l >= 32 { 32 } else { 0 }
+}
+
+/// A resource waterfall in whole-wave halves (a 64-thread wave64 program on
+/// a 32-lane host the per-lane translation refuses): refused before; now
+/// its reads and compares are each lane's own there too, one pass serves
+/// every lane of both halves, and the loop's exit is the console wave's
+/// vote, alike in both.
+#[test]
+fn resource_waterfalls_translate_in_whole_wave_halves() {
+    let code: Vec<u8> = waterfall_in_halves(true)
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let all = gfx10::decode(&code)
+        .expect("decodes")
+        .iter()
+        .map(|i| i.text(true))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for want in [
+        "v_readfirstlane_b32 s20, v7",
+        "v_cmp_eq_u32 vcc, s20, v7",
+        "s_and_saveexec_b64 s[24:25], vcc",
+        "s_load_dwordx4 s[44:47], s[4:5], s20",
+        "buffer_load_dword v3, v17, s[44:47], 0 offen",
+        "s_xor_b64 exec, exec, s[24:25]",
+        "s_cbranch_execnz",
+        "s_mov_b32 exec_hi, -1",
+        "v_readfirstlane_b32 s10, v0",
+    ] {
+        assert!(all.contains(want), "{want:?} not in:\n{all}");
+    }
+    for cross in [false, true] {
+        let n = native(&waterfall_in_halves(cross), true, 64, 0);
+        let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("track");
+        assert_eq!(res.waterfall.reads.len(), 1, "a waterfall");
+        let literal = lower_halves(&n, true, true, true)
+            .unwrap_or_else(|e| panic!("whole-wave halves, cross {cross}: {e}"));
+        assert_eq!(literal.wave_size, Some(32));
+        // Through the translation's entry: the per-lane form, or where it
+        // refuses (with `cross`), the whole-wave retry.
+        let per_lane = lowered_with(&n, true, true);
+        if cross {
+            let why = per_lane.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(
+                why.contains("a lane mask holding lanes elsewhere read as data"),
+                "{why}"
+            );
+        } else {
+            per_lane.expect("per lane");
+        }
+        lower_halves_limited(&n, true, true, true, true)
+            .unwrap_or_else(|e| panic!("retried, cross {cross}: {e}"));
+        #[cfg(windows)]
+        {
+            if let Ok(mut v) =
+                validator::Validator::load(validator::Validator::default_path().as_deref())
+            {
+                v.validate(&mut literal.dxil.clone())
+                    .expect("DXIL validation failed");
+            }
+            let want: Vec<u32> = (0..64)
+                .map(|l| console_waterfall_in_halves(l, cross))
+                .collect();
+            let failed = differences_with_buffer(
+                true,
+                &waterfall_in_halves(cross),
+                64,
+                1,
+                &want,
+                0,
+                true,
+                true,
+                &WATERFALL_BUFFER,
+            );
+            assert!(failed.is_empty(), "{}", failed.join("\n"));
+        }
+    }
+}
+
+/// Where the whole-wave retry refuses too, its refusal names the per-lane
+/// one, which it used to hide.
+#[test]
+fn whole_wave_refusals_name_the_per_lane_one() {
+    // Refused per lane at the EXEC dwords, in whole-wave halves at a lane
+    // read by a selector from hardware state.
+    let mut body = EXEC_DWORDS_FIRST_LANE.to_vec();
+    body.extend([
+        0xB909_0004, // s_getreg_b32 s9, hwreg(HW_ID)
+        0xD760_000A,
+        0x0200_1300, // v_readlane_b32 s10, v0, s9
+        0x7E06_020A, // v_mov_b32 v3, s10
+    ]);
+    let n = native(&literal_program(&body), true, 64, 0);
+    let per_lane = lowered_with(&n, true, true)
+        .err()
+        .expect("refused per lane")
+        .to_string();
+    assert!(
+        per_lane.contains("a lane mask holding lanes elsewhere read as data"),
+        "{per_lane}"
+    );
+    let why = lower_halves_limited(&n, true, true, true, true)
+        .err()
+        .expect("refused in both forms")
+        .to_string();
+    assert!(why.contains("a lane read that may cross"), "{why}");
+    assert!(
+        why.contains("(in whole-wave halves; per lane, at 0x")
+            && why.contains("a lane mask holding lanes elsewhere read as data"),
+        "{why}"
     );
 }
 
@@ -7843,4 +8361,165 @@ fn guarded_first_pair_completion() {
     ] {
         run_guarded_first_pair(host, 128, 0, repeats, guarded, groups, 18);
     }
+}
+
+/// Words of `CS_WriteRasterClassificationResults` (`b8f3f7979d6bbc50`,
+/// 0xfd0-0x1024 as its console compiler made them): thread 0 alone (behind
+/// `s_and_saveexec_b64` on `v0 == 0`) turns the 16 counts in LDS into
+/// exclusive prefix sums with a scalar loop of 16 passes, its running sum
+/// read back by `v_readfirstlane_b32`; after a group barrier every lane
+/// reads the sum at `l & 15`. LDS starts as `l + 1` at dword `l`. Per lane
+/// one dword.
+fn thread_zero_prefix_sums() -> Vec<u32> {
+    let pass: [u32; 16] = [
+        0xBE8B_0308, // s_mov_b32 s11, s8 (the loop's back edge comes here)
+        0xBF80_0000, // s_nop 0
+        0x8108_070A, // s_add_i32 s8, s10, s7
+        0x810A_810A, // s_add_i32 s10, s10, 1
+        0x8F08_8208, // s_lshl_b32 s8, s8, 2
+        0xBF08_8F0A, // s_cmp_gt_u32 s10, 15
+        0x7E0A_0208, // v_mov_b32 v5, s8
+        0xD8D8_0000,
+        0x0600_0005, // ds_read_b32 v6, v5
+        S_WAITCNT_LGKM,
+        0x4A0C_0C0B, // v_add_nc_u32 v6, s11, v6
+        0x7E10_0506, // v_readfirstlane_b32 s8, v6
+        0x7E0C_020B, // v_mov_b32 v6, s11
+        0xD834_0000,
+        0x0000_0605, // ds_write_b32 v5, v6
+        0xBF84_FFF0, // s_cbranch_scc0 back to the pass's first word
+    ];
+    let mut thread_zero = vec![
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xBE8A_0380, // s_mov_b32 s10, 0
+        0xBE8B_0380, // s_mov_b32 s11, 0
+        0xBF82_0002, // s_branch past the back edge's s_mov
+    ];
+    thread_zero.extend(pass);
+    let mut w = PROLOGUE.to_vec();
+    w.extend([
+        0x3420_0085, // v_lshlrev_b32 v16, 5, v0
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x4A04_0081, // v_add_nc_u32 v2, 1, v0
+        0xD834_0000,
+        0x0000_0201, // ds_write_b32 v1, v2
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        s_cbranch_execz(thread_zero.len()),
+    ]);
+    w.extend(thread_zero);
+    w.extend([
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+        0x3606_008F, // v_and_b32 v3, 15, v0
+        0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+        0xD8D8_0000,
+        0x0400_0003, // ds_read_b32 v4, v3
+        S_WAITCNT_LGKM,
+    ]);
+    w.extend(store(4, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+#[test]
+fn the_thread_zero_prefix_program_is_what_its_comments_say() {
+    let code: Vec<u8> = thread_zero_prefix_sums()
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let all = gfx10::decode(&code)
+        .expect("decodes")
+        .iter()
+        .map(|i| i.text(true))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for want in [
+        "v_add_nc_u32 v2, 1, v0",
+        "ds_write_b32 v1, v2",
+        "s_and_saveexec_b64 s[12:13], vcc",
+        "s_mov_b32 s11, s8",
+        "s_add_i32 s8, s10, s7",
+        "s_cmp_gt_u32 s10, 15",
+        "ds_read_b32 v6, v5",
+        "v_add_nc_u32 v6, s11, v6",
+        "v_readfirstlane_b32 s8, v6",
+        "ds_write_b32 v5, v6",
+        "s_mov_b64 exec, s[12:13]",
+        "v_and_b32 v3, 15, v0",
+        "ds_read_b32 v4, v3",
+    ] {
+        assert!(all.contains(want), "{want:?} not in:\n{all}");
+    }
+}
+
+/// The console's dword of [`thread_zero_prefix_sums`] in lane `l`: the
+/// exclusive sum of `1..=k` below `k = l & 15`.
+#[cfg(windows)]
+fn console_thread_zero_prefix(l: u32) -> u32 {
+    let k = l & 15;
+    k * (k + 1) / 2
+}
+
+/// [`thread_zero_prefix_sums`] in halves, with reduction and wide meets on
+/// as the title's tiled sun shadows translate: thread 0's loop is a skip-guard body every lane runs in step, and
+/// its first-lane read passes between the halves through group barriers.
+/// The lanes outside thread 0 keep to the loop's own (scalar) test, so
+/// every wave meets those barriers pass by pass; one that left the loop
+/// after its first pass met the barrier after it instead, and read the
+/// sums before thread 0 had made them (the title's shadow tile lists came
+/// out scattered so). Groups of 128 and 256 threads as the title's, with
+/// the barriers after a loop's iteration cap kept as the runtime keeps them
+/// (`VICTORY_CAP_BARRIERS` off).
+#[test]
+fn a_thread_zero_loop_reading_its_first_lane_keeps_the_group_in_step_in_halves() {
+    let words = thread_zero_prefix_sums();
+    let mut failed = Vec::new();
+    for threads in [128u32, 256] {
+        let n = native(&words, true, threads, threads * 4);
+        let lowered = super::with_cap_barriers(false, || {
+            with_reduce_meet(|| with_wide_meet(|| lowered_with(&n, true, true)))
+        });
+        match lowered {
+            Ok(l) => {
+                assert_eq!(l.wave_size, Some(32), "{threads} threads: not in halves");
+                if let Ok(mut v) =
+                    validator::Validator::load(validator::Validator::default_path().as_deref())
+                {
+                    v.validate(&mut l.dxil.clone())
+                        .expect("DXIL validation failed");
+                }
+            }
+            Err(e) => {
+                failed.push(format!("{threads} threads: refused: {e}"));
+                continue;
+            }
+        }
+        #[cfg(windows)]
+        {
+            let want: Vec<u32> = (0..threads).map(console_thread_zero_prefix).collect();
+            let found = super::with_cap_barriers(false, || {
+                with_reduce_meet(|| {
+                    with_wide_meet(|| {
+                        differences_with_buffer(
+                            true,
+                            &words,
+                            threads,
+                            1,
+                            &want,
+                            threads * 4,
+                            true,
+                            false,
+                            &[0; 4],
+                        )
+                    })
+                })
+            });
+            failed.extend(found.into_iter().map(|m| format!("{threads} threads: {m}")));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

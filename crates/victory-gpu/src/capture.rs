@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use crate::backend::HostGpu;
+use crate::backend::{
+    HostGpu, HostTextures, TextureBox, TextureCopyLocation, TextureFootprint,
+};
 
 /// The folder frames go to, if capturing.
 pub(crate) fn folder() -> Option<&'static PathBuf> {
@@ -125,10 +127,10 @@ fn crc32(bytes: &[u8]) -> u32 {
 }
 
 /// Records a copy of `texture` (in the copy-source state) into a
-/// readback buffer.
-pub(crate) fn read_back(
+/// readback buffer via [`HostTextures`].
+pub(crate) fn read_back<L: HostTextures<Resource = ID3D12Resource>>(
     device: &ID3D12Device,
-    list: &ID3D12GraphicsCommandList,
+    list: &L,
     texture: &ID3D12Resource,
 ) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
@@ -165,7 +167,7 @@ pub(crate) fn read_back(
         ..Default::default()
     };
     let mut buffer: Option<ID3D12Resource> = None;
-    // SAFETY: plain creation; an open list; locations naming live resources.
+    // SAFETY: plain readback buffer creation for `texture`.
     unsafe {
         device
             .CreateCommittedResource(
@@ -177,24 +179,25 @@ pub(crate) fn read_back(
                 &mut buffer,
             )
             .ok()?;
-        let buffer = buffer?;
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(&buffer),
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: footprint,
-            },
-        };
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(texture),
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: 0,
-            },
-        };
-        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-        Some((buffer, footprint))
     }
+    let buffer = buffer?;
+    let dst = TextureCopyLocation::PlacedFootprint {
+        resource: &buffer,
+        footprint: TextureFootprint {
+            offset: footprint.Offset,
+            format: footprint.Footprint.Format.0 as u32,
+            width: footprint.Footprint.Width,
+            height: footprint.Footprint.Height,
+            depth: footprint.Footprint.Depth,
+            row_pitch: footprint.Footprint.RowPitch,
+        },
+    };
+    let src = TextureCopyLocation::Subresource {
+        resource: texture,
+        index: 0,
+    };
+    list.copy_texture_region(&dst, 0, 0, 0, &src, None);
+    Some((buffer, footprint))
 }
 
 /// Saves a frame read back by [`read_back`] (8-bit color only).
@@ -578,7 +581,7 @@ fn dump_one(
             list.list
                 .ResourceBarrier(&[crate::host::transition(texture, state, copy)]);
         }
-        let read = read_back(&host.device, &list.list, texture);
+        let read = read_back(&host.device, &list, texture);
         if state != copy {
             list.list
                 .ResourceBarrier(&[crate::host::transition(texture, copy, state)]);
@@ -861,10 +864,11 @@ const GRID: u32 = 4;
 const SLOT: u64 = 512;
 
 /// Records copies of a grid of pixels of `texture` (8-bit color, in the
-/// copy-source state) into a readback buffer, to tell black frames.
-pub(crate) fn probe(
+/// copy-source state) into a readback buffer via [`HostTextures`], to tell
+/// black frames.
+pub(crate) fn probe<L: HostTextures<Resource = ID3D12Resource>>(
     device: &ID3D12Device,
-    list: &ID3D12GraphicsCommandList,
+    list: &L,
     texture: &ID3D12Resource,
 ) -> Option<ID3D12Resource> {
     // SAFETY: a live resource.
@@ -910,48 +914,37 @@ pub(crate) fn probe(
             buffer
         })
         .clone()?;
-    // SAFETY: an open list; locations naming live resources.
-    unsafe {
-        for i in 0..GRID * GRID {
-            let (x, y) = (
-                (2 * (i % GRID) + 1) * d.Width as u32 / (2 * GRID),
-                (2 * (i / GRID) + 1) * d.Height / (2 * GRID),
-            );
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&buffer),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: SLOT * u64::from(i),
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: d.Format,
-                            Width: 1,
-                            Height: 1,
-                            Depth: 1,
-                            RowPitch: 256,
-                        },
-                    },
-                },
-            };
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(texture),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: 0,
-                },
-            };
-            let pixel = D3D12_BOX {
-                left: x,
-                top: y,
-                front: 0,
-                right: x + 1,
-                bottom: y + 1,
-                back: 1,
-            };
-            list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&pixel));
-        }
-        Some(buffer)
+    for i in 0..GRID * GRID {
+        let (x, y) = (
+            (2 * (i % GRID) + 1) * d.Width as u32 / (2 * GRID),
+            (2 * (i / GRID) + 1) * d.Height / (2 * GRID),
+        );
+        let dst = TextureCopyLocation::PlacedFootprint {
+            resource: &buffer,
+            footprint: TextureFootprint {
+                offset: SLOT * u64::from(i),
+                format: d.Format.0 as u32,
+                width: 1,
+                height: 1,
+                depth: 1,
+                row_pitch: 256,
+            },
+        };
+        let src = TextureCopyLocation::Subresource {
+            resource: texture,
+            index: 0,
+        };
+        let pixel = TextureBox {
+            left: x,
+            top: y,
+            front: 0,
+            right: x + 1,
+            bottom: y + 1,
+            back: 1,
+        };
+        list.copy_texture_region(&dst, 0, 0, 0, &src, Some(&pixel));
     }
+    Some(buffer)
 }
 
 /// Whether every pixel [`probe`] read is (near) black.

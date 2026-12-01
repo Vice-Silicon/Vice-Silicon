@@ -12,6 +12,7 @@
 #       --a "VICTORY_TWIN_UAV_READS=0" --b "VICTORY_TWIN_UAV_READS=1" \
 #       [--runs 4] [--frames 300] [--warmup 450] [--replay <jsonl>] [--out <dir>] \
 #       [--console series-x|series-s]
+# --out needs a new or empty directory, so reports from two runs cannot mix.
 #
 # --console picks the console model the title sees, for both sides (the
 # zerocopy set needs series-s); the title's default, series-x, without it.
@@ -53,8 +54,18 @@ case "$out/" in
         exit 2
         ;;
 esac
-echo "A: $a" > "$out/sets.txt"
-echo "B: $b" >> "$out/sets.txt"
+# The comparator reads all matching reports, even ones outside today's run count.
+for entry in "$out"/* "$out"/.[!.]* "$out"/..?*; do
+    if [ -e "$entry" ] || [ -L "$entry" ]; then
+        echo "--out $out must be empty; pick a new benchmark directory" >&2
+        exit 2
+    fi
+done
+# Reserve the directory even if two launchers checked it at the same time.
+if ! (set -C; printf 'A: %s\nB: %s\n' "$a" "$b" > "$out/sets.txt"); then
+    echo "could not reserve benchmark directory $out; pick a new directory" >&2
+    exit 2
+fi
 [ -z "$console" ] || echo "console: $console" >> "$out/sets.txt"
 
 # One run: $1 label, $2 switch set (space-separated NAME=value words).

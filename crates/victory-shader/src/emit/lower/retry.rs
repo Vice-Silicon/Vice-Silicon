@@ -1,6 +1,14 @@
 //! The lowering's entry: a program in the per-lane form, and a 64-thread
 //! console wave64 on a 32-lane host that form refuses at a cross-half gate
-//! again with whole-wave control flow (#435).
+//! again with whole-wave control flow (#435). Where that refuses too, its
+//! refusal names the per-lane one alongside.
+//!
+//! A resource waterfall (`resource::Waterfall`) translates in whole-wave
+//! halves as in the per-lane form: its first-lane reads and compares are
+//! each lane's own, so one pass serves every lane of both halves, each with
+//! its own descriptor, and EXEC, every lane's own less itself, is empty
+//! after it in both halves alike: the loop's exit, a vote over the console
+//! wave, is taken by the whole group on the same pass.
 
 use super::*;
 
@@ -96,7 +104,37 @@ fn lower_limited_as_structured(
     {
         return original;
     }
-    lower_literal(parts, keep, per_vertex_center)
+    match (lower_literal(parts, keep, per_vertex_center), original) {
+        // Both refused: the whole-wave refusal names the per-lane one too,
+        // which it would otherwise hide.
+        (
+            Err(ShaderError::Unsupported { offset, what }),
+            Err(ShaderError::Unsupported {
+                offset: at,
+                what: why,
+            }),
+        ) => Err(ShaderError::Unsupported {
+            offset,
+            what: interned(format!(
+                "{what} (in whole-wave halves; per lane, at {at:#x}: {why})"
+            )),
+        }),
+        (literal, _) => literal,
+    }
+}
+
+/// `text` as a `&'static str` ([`ShaderError::Unsupported`] holds one),
+/// made once per distinct text: one per pair of refusals of a program.
+fn interned(text: String) -> &'static str {
+    static SEEN: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&s) = seen.get(text.as_str()) {
+        return s;
+    }
+    let s: &'static str = Box::leak(text.into_boxed_str());
+    seen.insert(s);
+    s
 }
 
 /// The whole-wave translation of a 64-thread wave64 compute program on a
@@ -112,12 +150,6 @@ pub(crate) fn lower_literal(
     let p = crate::ir::build(&native.patched_code(), true, native.vgprs)?;
     let st = crate::structure::split_literal(&p)?;
     let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    if !res.waterfall.reads.is_empty() {
-        return Err(ShaderError::Unsupported {
-            offset: 0,
-            what: "a resource waterfall in literal wave64 halves",
-        });
-    }
     let io = crate::io::raise(&p, native)?;
     lower_with_structure(
         &Parts {

@@ -216,6 +216,21 @@ fn halves_first_meet() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_HALVES_FIRST_MEET"))
 }
 
+/// `VICTORY_HALVES_REDUCE_MEET=1`: whole-wave reductions in divergent code
+/// meet between the halves too
+/// (`victory_shader::emit::Options::halves_reduce_meet`).
+fn halves_reduce_meet() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_HALVES_REDUCE_MEET"))
+}
+
+/// `VICTORY_HALVES_WIDE_MEET=1`: the halves meet downstream of a divergent
+/// region's cycles too (`victory_shader::emit::Options::halves_wide_meet`).
+fn halves_wide_meet() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_HALVES_WIDE_MEET"))
+}
+
 /// Whether 64-thread wave64 shaders keep only the per-lane translation.
 fn literal_halves_disabled() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
@@ -318,6 +333,9 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     let root_bounds = victory_shader::emit::root_bounds();
     let limits = options.thread_limits;
     let first_meet = options.host_wave32 && options.halves_rendezvous && options.halves_first_meet;
+    let reduce_meet =
+        options.host_wave32 && options.halves_rendezvous && options.halves_reduce_meet;
+    let wide_meet = options.host_wave32 && options.halves_rendezvous && options.halves_wide_meet;
     if !locks
         && !bias
         && !narrow
@@ -328,10 +346,12 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         && !root_bounds
         && !limits
         && !first_meet
+        && !reduce_meet
+        && !wide_meet
     {
         return build();
     }
-    static BUILDS: [OnceLock<[u8; 32]>; 8192] = [const { OnceLock::new() }; 8192];
+    static BUILDS: [OnceLock<[u8; 32]>; 32768] = [const { OnceLock::new() }; 32768];
     let n = usize::from(locks)
         | usize::from(bias) << 1
         | usize::from(narrow) << 2
@@ -344,7 +364,9 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         | usize::from(limits) << 9
         | usize::from(racy) << 10
         | usize::from(first_meet) << 11
-        | usize::from(root_bounds) << 12;
+        | usize::from(root_bounds) << 12
+        | usize::from(reduce_meet) << 13
+        | usize::from(wide_meet) << 14;
     BUILDS[n].get_or_init(|| {
         let mut h = blake3::Hasher::new();
         h.update(build());
@@ -377,6 +399,12 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         }
         if first_meet {
             h.update(b"halves first-lane meets");
+        }
+        if reduce_meet {
+            h.update(b"halves reduction meets");
+        }
+        if wide_meet {
+            h.update(b"halves wide meets");
         }
         if cap_barriers {
             h.update(b"cap barriers refused");
@@ -411,6 +439,8 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         uav_size_level0: uav_size_level0(),
         halves_rendezvous: halves_rendezvous(),
         halves_first_meet: halves_first_meet(),
+        halves_reduce_meet: halves_reduce_meet(),
+        halves_wide_meet: halves_wide_meet(),
         // Only for the pipelines a dispatch counted in threads needs it
         // for (`crate::pipeline::thread_limited`).
         thread_limits: false,
@@ -443,9 +473,90 @@ fn meeting_first_lanes() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_HALVES_FIRST_MEET").as_deref() != Ok("0"))
 }
 
+/// Whether a refusal names a whole-wave reduction or prefix in divergent
+/// code across the halves, which [`Options::halves_reduce_meet`] changes
+/// (`victory_shader::emit::lower::halves`, "a wave reduction over both
+/// 32-lane halves").
+fn reduction_may_meet(why: &str) -> bool {
+    why.contains("a wave reduction over both 32-lane halves")
+}
+
+/// Whether a refusal names a lane mask read as data, which a ballot's site
+/// downstream of a loop in a divergent region, or in a region inside
+/// another, refuses for until [`Options::halves_wide_meet`] lets the halves
+/// meet there (`victory_shader::emit::lower::meet`, "Wide meets").
+fn lane_mask_may_meet(why: &str) -> bool {
+    why.contains("a lane mask read as data")
+}
+
+/// Whether the fallback's second attempt has reductions meet: while
+/// `VICTORY_HALVES_REDUCE_MEET` is not set. Set, it says itself which
+/// programs meet: `1` every one from the first attempt, a list of hashes
+/// those alone (to find the program a meet breaks), `0` none.
+fn meeting_reductions() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HALVES_REDUCE_MEET").is_none())
+}
+
+/// Whether the fallback's second attempt has the halves meet in wide
+/// regions too: while `VICTORY_HALVES_WIDE_MEET` is not set (set, it
+/// decides alone, as [`halves_wide_meet`]).
+fn meeting_wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HALVES_WIDE_MEET").is_none())
+}
+
+/// The options to translate a program refused for `why` with once more, or
+/// none. First its first-lane reads meeting between the halves where the
+/// reason may hide one (`first_lanes`: [`meeting_first_lanes`]). Then, for
+/// a reduction across the halves, a lane mask read as data, or a first-lane
+/// read the first attempt left, its reductions (`reductions`:
+/// [`meeting_reductions`]) and its sites in wide regions (`wide`:
+/// [`meeting_wide`]) meeting too, with its first-lane reads: a program's
+/// next refusal is often another of these (GTA VI's tiled sun shadows:
+/// `CS_ShadowRenderTiledCascadesCBPPPC` refuses for a first-lane read, then
+/// for a lane mask past a loop, then for a reduction). Each answer turns
+/// more meets on, so a caller that asks again with each refusal stops.
+fn meet_again(
+    why: &str,
+    options: victory_shader::emit::Options,
+    first_lanes: bool,
+    reductions: bool,
+    wide: bool,
+) -> Option<victory_shader::emit::Options> {
+    // Programs not split into halves have nothing to meet.
+    if !options.host_wave32 || !options.halves_rendezvous {
+        return None;
+    }
+    if first_lanes && !options.halves_first_meet && first_lane_may_meet(why) {
+        return Some(victory_shader::emit::Options {
+            halves_first_meet: true,
+            ..options
+        });
+    }
+    let first = options.halves_first_meet || first_lanes;
+    let reduce = options.halves_reduce_meet || reductions;
+    let wide = options.halves_wide_meet || wide;
+    let more = (reduce && !options.halves_reduce_meet) || (wide && !options.halves_wide_meet);
+    let may =
+        reduction_may_meet(why) || lane_mask_may_meet(why) || (first && first_lane_may_meet(why));
+    if more && may {
+        return Some(victory_shader::emit::Options {
+            halves_first_meet: first,
+            halves_reduce_meet: reduce,
+            halves_wide_meet: wide,
+            ..options
+        });
+    }
+    None
+}
+
 /// [`host_shader`] and, where that refuses a wave64 program for a first-lane
-/// read in divergent code, the translation of its first-lane reads meeting
-/// between the halves ([`Options::halves_first_meet`]).
+/// read, a whole-wave reduction or a lane mask in divergent code, the
+/// translation of its first-lane reads ([`Options::halves_first_meet`]) and
+/// then also its reductions ([`Options::halves_reduce_meet`]) and its sites
+/// in wide regions ([`Options::halves_wide_meet`]) meeting between the
+/// halves ([`meet_again`]).
 ///
 /// A program that refuses has no host pipeline, and every draw and every
 /// `ExecuteIndirect` that names its pipeline is dropped whole
@@ -456,31 +567,39 @@ fn meeting_first_lanes() -> bool {
 /// halves' first-lane reads out on group-shared memory as a lane mask's
 /// ballot already is (`victory_shader::emit::lower::meet`), with the
 /// console's first active lane: the lower half's first lane there, else the
-/// upper half's. A program whose halves still cannot meet refuses as
-/// before, and its draws stay dropped.
+/// upper half's; a reduction's halves each reduce their own lanes and meet
+/// on the results there, a half with no lane there giving the identity. A
+/// program whose halves still cannot meet refuses as before, and its draws
+/// stay dropped. Programs that translate without meets are not touched.
 pub fn host_shader_meeting_first_lanes(container: &[u8]) -> (Result<HostShader, String>, bool) {
     let (first, cached) = host_shader(container);
     let Err(why) = &first else {
         return (first, cached);
     };
-    if !first_lane_may_meet(why) {
-        return (first, cached);
-    }
-    if !meeting_first_lanes() {
-        return (first, cached);
-    }
+    let mut why = why.clone();
     let mut options = runtime_options();
-    // Elsewhere the first translation already is the meet form, or a
-    // program is not split into halves at all.
-    if options.halves_first_meet || !options.host_wave32 || !options.halves_rendezvous {
-        return (first, cached);
+    while let Some(next) = meet_again(
+        &why,
+        options,
+        meeting_first_lanes(),
+        meeting_reductions(),
+        meeting_wide(),
+    ) {
+        options = next;
+        match host_shader_with(container, options) {
+            (Ok(meeting), cached_meeting) => {
+                say_meeting(container, options);
+                return (Ok(meeting), cached_meeting);
+            }
+            (Err(again), _) => why = again,
+        }
     }
-    options.halves_first_meet = true;
-    let (meeting, cached_meeting) = host_shader_with(container, options);
-    let Ok(meeting) = meeting else {
-        return (first, cached);
-    };
-    // Once per program: the run's log says which ones now run.
+    (first, cached)
+}
+
+/// Once per program: the run's log says which refused programs now run,
+/// and with which meets.
+fn say_meeting(container: &[u8], options: victory_shader::emit::Options) {
     static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let hash = blake3::hash(container).to_hex()[..16].to_owned();
     let first_time = {
@@ -492,13 +611,22 @@ pub fn host_shader_meeting_first_lanes(container: &[u8]) -> (Result<HostShader, 
             true
         }
     };
-    if first_time {
+    if !first_time {
+        return;
+    }
+    if options.halves_reduce_meet || options.halves_wide_meet {
+        tracing::info!(
+            hash,
+            reductions = options.halves_reduce_meet,
+            wide = options.halves_wide_meet,
+            "reductions and wide regions in divergent code meet between the halves: the program runs"
+        );
+    } else {
         tracing::info!(
             hash,
             "a first-lane read in divergent code meets between the halves: the program runs"
         );
     }
-    (Ok(meeting), cached_meeting)
 }
 
 /// [`host_shader`] made as `options` say (cached under their own key).
@@ -1005,6 +1133,131 @@ mod tests {
         ));
     }
 
+    /// The reasons the halves' translation gives, word for word.
+    const FIRST_LANE: &str = "GFX10 code at 0x1358: a first-lane read of a value that may differ \
+                              between 32-lane halves (wave64 on a 32-lane host) is not supported";
+    const REDUCTION: &str = "GFX10 code at 0x808: a wave reduction over both 32-lane halves \
+                             (wave64 on a 32-lane host) is not supported";
+    const LANE_MASK: &str = "GFX10 code at 0x2c4c: a lane mask read as data (wave64 on a 32-lane \
+                             host) is not supported";
+
+    /// A run's options where wave64 programs run in halves, as under
+    /// D3DMetal on an Apple GPU.
+    fn in_halves() -> victory_shader::emit::Options {
+        victory_shader::emit::Options {
+            host_wave32: true,
+            halves_rendezvous: true,
+            ..Default::default()
+        }
+    }
+
+    /// `in_halves` with first-lane reads, reductions and wide regions
+    /// meeting: the fallback's second attempt.
+    fn all_meets() -> victory_shader::emit::Options {
+        victory_shader::emit::Options {
+            halves_first_meet: true,
+            halves_reduce_meet: true,
+            halves_wide_meet: true,
+            ..in_halves()
+        }
+    }
+
+    /// Only a reduction across the halves is a reason for reduction meets,
+    /// and only a lane mask read as data one for wide meets.
+    #[test]
+    fn the_reasons_reduction_and_wide_meets_may_lift() {
+        assert!(reduction_may_meet(REDUCTION));
+        assert!(!reduction_may_meet(FIRST_LANE));
+        assert!(!reduction_may_meet(LANE_MASK));
+        assert!(lane_mask_may_meet(LANE_MASK));
+        assert!(!lane_mask_may_meet(REDUCTION));
+        assert!(!lane_mask_may_meet(FIRST_LANE));
+        let lane_read = "GFX10 code at 0x348: a lane read that may cross 32-lane halves (wave64 \
+                         on a 32-lane host) is not supported";
+        assert!(!reduction_may_meet(lane_read) && !lane_mask_may_meet(lane_read));
+    }
+
+    /// GTA VI's `CS_ShadowUnifiedClearRaster` refuses for a reduction alone:
+    /// it is tried again with its reductions, wide regions and first-lane
+    /// reads meeting. Its classification resets the screen's sun-shadow
+    /// tiles every frame, and dropped it leaves the outdoors without
+    /// sunlight.
+    #[test]
+    fn a_program_refused_for_a_reduction_is_tried_again_with_reductions_meeting() {
+        let next = meet_again(REDUCTION, in_halves(), true, true, true).expect("tried again");
+        assert_eq!(next, all_meets(), "nothing else changes");
+        assert_eq!(meet_again(REDUCTION, next, true, true, true), None);
+        // Without first-lane meets (`VICTORY_HALVES_FIRST_MEET=0`), the
+        // reductions and wide regions alone.
+        let alone = meet_again(REDUCTION, in_halves(), false, true, true).expect("tried again");
+        assert!(alone.halves_reduce_meet && alone.halves_wide_meet && !alone.halves_first_meet);
+        // `VICTORY_HALVES_WIDE_MEET` set decides wide meets alone.
+        let narrow = meet_again(REDUCTION, in_halves(), true, true, false).expect("tried again");
+        assert!(narrow.halves_reduce_meet && !narrow.halves_wide_meet);
+    }
+
+    /// `CS_ShadowRenderTiledCascadesCBPPPC` refuses for a first-lane read,
+    /// then, with first-lane meets, for a lane mask read as data past a
+    /// loop: two attempts, the second with every meet; there is no third.
+    #[test]
+    fn a_first_lane_refusal_then_a_lane_mask_takes_every_meet_and_stops() {
+        let once = meet_again(FIRST_LANE, in_halves(), true, true, true).expect("first lanes");
+        assert!(once.halves_first_meet && !once.halves_reduce_meet && !once.halves_wide_meet);
+        let twice = meet_again(LANE_MASK, once, true, true, true).expect("wide regions");
+        assert_eq!(twice, all_meets());
+        for why in [REDUCTION, FIRST_LANE, LANE_MASK] {
+            assert_eq!(meet_again(why, twice, true, true, true), None, "{why}");
+        }
+        // A first-lane read left after the first attempt, or a reduction
+        // next, takes the second attempt as well.
+        assert_eq!(
+            meet_again(FIRST_LANE, once, true, true, true),
+            Some(all_meets())
+        );
+        assert_eq!(
+            meet_again(REDUCTION, once, true, true, true),
+            Some(all_meets())
+        );
+        // With `VICTORY_HALVES_FIRST_MEET=1` the first attempt already
+        // meets on first lanes: the second is the one thing left.
+        let first_on = victory_shader::emit::Options {
+            halves_first_meet: true,
+            ..in_halves()
+        };
+        assert_eq!(
+            meet_again(LANE_MASK, first_on, true, true, true),
+            Some(all_meets())
+        );
+    }
+
+    /// No second attempt where `VICTORY_HALVES_REDUCE_MEET` and
+    /// `VICTORY_HALVES_WIDE_MEET` decide (their `0`, or a list of
+    /// programs), where its meets are on from the start, for reasons they
+    /// do not change, or where programs are not in halves.
+    #[test]
+    fn reduction_meets_are_not_tried_where_they_cannot_help_or_are_not_wanted() {
+        assert_eq!(meet_again(REDUCTION, in_halves(), true, false, false), None);
+        assert_eq!(meet_again(REDUCTION, all_meets(), true, true, true), None);
+        // `VICTORY_HALVES_FIRST_MEET=0`: a first-lane read is no reason.
+        assert_eq!(meet_again(FIRST_LANE, in_halves(), false, true, true), None);
+        let lane_read = "GFX10 code at 0x348: a lane read that may cross 32-lane halves (wave64 \
+                         on a 32-lane host) is not supported";
+        assert_eq!(meet_again(lane_read, in_halves(), true, true, true), None);
+        let whole = victory_shader::emit::Options {
+            host_wave32: false,
+            ..in_halves()
+        };
+        assert_eq!(meet_again(REDUCTION, whole, true, true, true), None);
+        let no_rendezvous = victory_shader::emit::Options {
+            halves_rendezvous: false,
+            ..in_halves()
+        };
+        assert_eq!(
+            meet_again(FIRST_LANE, no_rendezvous, true, true, true),
+            None
+        );
+    }
+
     /// A container that is not a shader refuses as without the fallback: no
     /// second translation, the same reason.
     #[test]
@@ -1070,6 +1323,37 @@ mod tests {
         };
         assert_eq!(translation_build(plain), build());
         assert_ne!(translation_build(meet), build());
+    }
+
+    /// Reduction and wide meets between the halves
+    /// (`VICTORY_HALVES_REDUCE_MEET`, `VICTORY_HALVES_WIDE_MEET`) have cache
+    /// entries of their own, each, also when no other workaround is on.
+    #[test]
+    fn the_reduce_and_wide_meet_switches_key_the_cache() {
+        let plain = victory_shader::emit::Options {
+            host_wave32: true,
+            halves_rendezvous: true,
+            ..Default::default()
+        };
+        let reduce = victory_shader::emit::Options {
+            halves_reduce_meet: true,
+            ..plain
+        };
+        let wide = victory_shader::emit::Options {
+            halves_wide_meet: true,
+            ..plain
+        };
+        let both = victory_shader::emit::Options {
+            halves_reduce_meet: true,
+            ..wide
+        };
+        let keys = [plain, reduce, wide, both].map(|o| *translation_build(o));
+        for (i, a) in keys.iter().enumerate() {
+            for b in &keys[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert_eq!(&keys[0], build());
     }
 
     #[test]

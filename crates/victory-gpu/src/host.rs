@@ -5238,7 +5238,7 @@ impl HostList {
         // The copies start from the real states, then the list's moves from
         // them; only after both do they become the states the list leaves.
         let mut uav_to_srv = false;
-        let mut moves = || -> Vec<D3D12_RESOURCE_BARRIER> {
+        let mut moves = || -> Vec<(&ID3D12Resource, TextureState, TextureState)> {
             states
                 .values()
                 .filter_map(|(first, _, copy)| {
@@ -5247,7 +5247,7 @@ impl HostList {
                         uav_to_srv |= detect_uav_to_srv
                             && real == D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32
                             && *first & D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE.0 as u32 != 0;
-                        transition(&copy.texture, D3D12_RESOURCE_STATES(real as i32), D3D12_RESOURCE_STATES(*first as i32))
+                        (&copy.texture, TextureState(real), TextureState(*first))
                     })
                 })
                 .collect()
@@ -5273,6 +5273,7 @@ impl HostList {
             return None;
         }
         let (allocator, list) = &self.prelude;
+        let raw = RawList(list);
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
         let recorded = unsafe {
@@ -5281,27 +5282,23 @@ impl HostList {
                 for (depth, to_depth) in &copies {
                     let Some(Some(twin)) = depth.twin.get() else { continue };
                     // From each texture's real state to the copy's and back.
-                    let mut back = Vec::new();
-                    twin.copy(list, depth, *to_depth, &mut |t, wanted| {
+                    let mut back: Vec<(ID3D12Resource, TextureState, TextureState)> = Vec::new();
+                    twin.copy(&raw, depth, *to_depth, &mut |t, wanted| {
                         let real = t.state.load(Ordering::Relaxed);
-                        let wanted = t.legal_state(wanted);
+                        let wanted = t.legal_state(wanted.0);
                         (real != wanted).then(|| {
-                            let there = transition(&t.texture, D3D12_RESOURCE_STATES(real as i32), D3D12_RESOURCE_STATES(wanted as i32));
-                            back.push(transition(
-                                &t.texture,
-                                D3D12_RESOURCE_STATES(wanted as i32),
-                                D3D12_RESOURCE_STATES(real as i32),
-                            ));
-                            there
+                            back.push((t.texture.clone(), TextureState(wanted), TextureState(real)));
+                            (TextureState(real), TextureState(wanted))
                         })
                     });
                     if !back.is_empty() {
-                        list.ResourceBarrier(&back);
+                        let barriers: Vec<_> = back.iter().map(|(r, b, a)| (r, *b, *a)).collect();
+                        raw.texture_barriers(&barriers);
                     }
                 }
                 let barriers = moves();
                 if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
+                    raw.texture_barriers(&barriers);
                 }
                 if !pending_clamps.is_empty() {
                     crate::indirect::record_batch(
@@ -8242,7 +8239,12 @@ fn d3d_buffer_state(state: BufferState) -> D3D12_RESOURCE_STATES {
     }
 }
 
-impl HostCommands for HostList {
+/// Thin adapter borrowing a raw `ID3D12GraphicsCommandList` (such as
+/// `Host::prelude`) so callers like `twin::copy` can record through the host
+/// command traits without duplicating the D3D12 list implementations.
+struct RawList<'a>(&'a ID3D12GraphicsCommandList);
+
+impl HostCommands for RawList<'_> {
     type Buffer = ID3D12Resource;
 
     fn copy_buffer(
@@ -8255,7 +8257,7 @@ impl HostCommands for HostList {
     ) {
         // SAFETY: an open command list with live buffers and caller-checked ranges.
         unsafe {
-            self.list
+            self.0
                 .CopyBufferRegion(dst, dst_offset, src, src_offset, bytes);
         }
     }
@@ -8263,14 +8265,14 @@ impl HostCommands for HostList {
     fn copy_whole_buffer(&self, dst: &ID3D12Resource, src: &ID3D12Resource) {
         // SAFETY: an open command list with live buffers.
         unsafe {
-            self.list.CopyResource(dst, src);
+            self.0.CopyResource(dst, src);
         }
     }
 
     fn uav_barrier(&self) {
         // SAFETY: an open command list; global UAV barrier names no resource.
         unsafe {
-            self.list.ResourceBarrier(&[uav_barrier()]);
+            self.0.ResourceBarrier(&[uav_barrier()]);
         }
     }
 
@@ -8287,7 +8289,7 @@ impl HostCommands for HostList {
                 let b = transition(buffer, d3d_buffer_state(before), d3d_buffer_state(after));
                 // SAFETY: an open command list and a live buffer.
                 unsafe {
-                    self.list.ResourceBarrier(&[b]);
+                    self.0.ResourceBarrier(&[b]);
                 }
             }
             return;
@@ -8309,9 +8311,47 @@ impl HostCommands for HostList {
         if !barriers.is_empty() {
             // SAFETY: an open command list and live buffers.
             unsafe {
-                self.list.ResourceBarrier(&barriers);
+                self.0.ResourceBarrier(&barriers);
             }
         }
+    }
+
+    fn close(&self) {
+        // SAFETY: an open command list.
+        if let Err(e) = unsafe { self.0.Close() } {
+            fail(format_args!("a host command list did not close ({e})"));
+        }
+    }
+}
+
+impl HostCommands for HostList {
+    type Buffer = ID3D12Resource;
+
+    fn copy_buffer(
+        &self,
+        dst: &ID3D12Resource,
+        dst_offset: u64,
+        src: &ID3D12Resource,
+        src_offset: u64,
+        bytes: u64,
+    ) {
+        RawList(&self.list).copy_buffer(dst, dst_offset, src, src_offset, bytes);
+    }
+
+    fn copy_whole_buffer(&self, dst: &ID3D12Resource, src: &ID3D12Resource) {
+        RawList(&self.list).copy_whole_buffer(dst, src);
+    }
+
+    fn uav_barrier(&self) {
+        RawList(&self.list).uav_barrier();
+    }
+
+    fn buffer_barriers(
+        &self,
+        transitions: &[(&ID3D12Resource, BufferState, BufferState)],
+        with_uav: bool,
+    ) {
+        RawList(&self.list).buffer_barriers(transitions, with_uav);
     }
 
     fn close(&self) {
@@ -8319,18 +8359,18 @@ impl HostCommands for HostList {
     }
 }
 
-impl HostCompute for HostList {
+impl HostCompute for RawList<'_> {
     type RootSignature = ID3D12RootSignature;
     type PipelineState = ID3D12PipelineState;
 
     fn set_compute_root_signature(&self, root: &ID3D12RootSignature) {
         // SAFETY: an open command list and a live root signature.
-        unsafe { self.list.SetComputeRootSignature(root) };
+        unsafe { self.0.SetComputeRootSignature(root) };
     }
 
     fn set_pipeline_state(&self, pipeline: &ID3D12PipelineState) {
         // SAFETY: an open command list and a live pipeline state.
-        unsafe { self.list.SetPipelineState(pipeline) };
+        unsafe { self.0.SetPipelineState(pipeline) };
     }
 
     fn set_compute_constants(&self, slot: u32, words: &[u32], offset: u32) {
@@ -8339,29 +8379,62 @@ impl HostCompute for HostList {
         }
         // SAFETY: an open command list and `words` covers `words.len()` dwords.
         unsafe {
-            self.list
+            self.0
                 .SetComputeRoot32BitConstants(slot, words.len() as u32, words.as_ptr().cast(), offset);
         }
     }
 
     fn set_compute_cbv(&self, slot: u32, gpu_address: u64) {
         // SAFETY: an open command list and a live host GPU buffer address.
-        unsafe { self.list.SetComputeRootConstantBufferView(slot, gpu_address) };
+        unsafe { self.0.SetComputeRootConstantBufferView(slot, gpu_address) };
     }
 
     fn set_compute_srv(&self, slot: u32, gpu_address: u64) {
         // SAFETY: an open command list and a live host GPU buffer address.
-        unsafe { self.list.SetComputeRootShaderResourceView(slot, gpu_address) };
+        unsafe { self.0.SetComputeRootShaderResourceView(slot, gpu_address) };
     }
 
     fn set_compute_uav(&self, slot: u32, gpu_address: u64) {
         // SAFETY: an open command list and a live host GPU buffer address.
-        unsafe { self.list.SetComputeRootUnorderedAccessView(slot, gpu_address) };
+        unsafe { self.0.SetComputeRootUnorderedAccessView(slot, gpu_address) };
     }
 
     fn dispatch(&self, x: u32, y: u32, z: u32) {
         // SAFETY: an open command list with bound pipeline and root arguments.
-        unsafe { self.list.Dispatch(x, y, z) };
+        unsafe { self.0.Dispatch(x, y, z) };
+    }
+}
+
+impl HostCompute for HostList {
+    type RootSignature = ID3D12RootSignature;
+    type PipelineState = ID3D12PipelineState;
+
+    fn set_compute_root_signature(&self, root: &ID3D12RootSignature) {
+        RawList(&self.list).set_compute_root_signature(root);
+    }
+
+    fn set_pipeline_state(&self, pipeline: &ID3D12PipelineState) {
+        RawList(&self.list).set_pipeline_state(pipeline);
+    }
+
+    fn set_compute_constants(&self, slot: u32, words: &[u32], offset: u32) {
+        RawList(&self.list).set_compute_constants(slot, words, offset);
+    }
+
+    fn set_compute_cbv(&self, slot: u32, gpu_address: u64) {
+        RawList(&self.list).set_compute_cbv(slot, gpu_address);
+    }
+
+    fn set_compute_srv(&self, slot: u32, gpu_address: u64) {
+        RawList(&self.list).set_compute_srv(slot, gpu_address);
+    }
+
+    fn set_compute_uav(&self, slot: u32, gpu_address: u64) {
+        RawList(&self.list).set_compute_uav(slot, gpu_address);
+    }
+
+    fn dispatch(&self, x: u32, y: u32, z: u32) {
+        RawList(&self.list).dispatch(x, y, z);
     }
 }
 
@@ -8393,7 +8466,7 @@ fn d3d_copy_location(location: &TextureCopyLocation<'_, ID3D12Resource>) -> D3D1
     }
 }
 
-impl HostTextures for HostList {
+impl HostTextures for RawList<'_> {
     type Resource = ID3D12Resource;
 
     fn texture_barriers(&self, transitions: &[(&ID3D12Resource, TextureState, TextureState)]) {
@@ -8412,7 +8485,7 @@ impl HostTextures for HostList {
             .collect();
         // SAFETY: an open command list and live textures.
         unsafe {
-            self.list.ResourceBarrier(&barriers);
+            self.0.ResourceBarrier(&barriers);
         }
     }
 
@@ -8437,7 +8510,7 @@ impl HostTextures for HostList {
         });
         // SAFETY: an open command list and live resources described by `dst` and `src`.
         unsafe {
-            self.list
+            self.0
                 .CopyTextureRegion(&dst, x, y, z, &src, host_box.as_ref().map(std::ptr::from_ref));
         }
     }
@@ -8445,8 +8518,32 @@ impl HostTextures for HostList {
     fn copy_texture_resource(&self, dst: &ID3D12Resource, src: &ID3D12Resource) {
         // SAFETY: an open command list and live textures.
         unsafe {
-            self.list.CopyResource(dst, src);
+            self.0.CopyResource(dst, src);
         }
+    }
+}
+
+impl HostTextures for HostList {
+    type Resource = ID3D12Resource;
+
+    fn texture_barriers(&self, transitions: &[(&ID3D12Resource, TextureState, TextureState)]) {
+        RawList(&self.list).texture_barriers(transitions);
+    }
+
+    fn copy_texture_region(
+        &self,
+        dst: &TextureCopyLocation<'_, ID3D12Resource>,
+        x: u32,
+        y: u32,
+        z: u32,
+        src: &TextureCopyLocation<'_, ID3D12Resource>,
+        src_box: Option<&TextureBox>,
+    ) {
+        RawList(&self.list).copy_texture_region(dst, x, y, z, src, src_box);
+    }
+
+    fn copy_texture_resource(&self, dst: &ID3D12Resource, src: &ID3D12Resource) {
+        RawList(&self.list).copy_texture_resource(dst, src);
     }
 }
 
@@ -9601,10 +9698,10 @@ impl Host {
             let present_probe = present_probe::record(self, &p.copy, &back);
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
-                .then(|| crate::capture::read_back(&self.device, list, texture))
+                .then(|| crate::capture::read_back(&self.device, &p.copy, texture))
                 .flatten();
             #[cfg(feature = "diagnostics")]
-            let probe = crate::capture::probe(&self.device, list, texture);
+            let probe = crate::capture::probe(&self.device, &p.copy, texture);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             list.ResourceBarrier(&[

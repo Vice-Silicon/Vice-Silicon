@@ -63,6 +63,7 @@
 //! wave ([`lane_uniform`]): justrealyme's analysis (chippy01/VIctory#1),
 //! ported from fxceless/victory-fork (#497 there).
 
+use super::meet::Partials;
 use super::*;
 
 /// Console lanes per host wave in halves.
@@ -561,21 +562,30 @@ impl Lower<'_> {
     /// of active lanes' low halves, high 16 bits = lane `hi`'s high half when
     /// active else `ident`'s high half), supporting both wave64 and 32-lane
     /// `halves` mode.
+    ///
+    /// `w`: the value the section leaves it in, where the halves may meet on
+    /// their partials ([`Lower::reduce_partials`]: the sum, the ballot and
+    /// lane `hi`'s value, exchanges 0 to 2).
     pub(super) fn reduce_half(
         &mut self,
         src: Value,
         mask: Value,
         ident: u32,
         hi: u32,
+        w: Value,
     ) -> Result<V, Why> {
-        const ACROSS: Why = "a wave reduction over both 32-lane halves (wave64 on a 32-lane host)";
         if self.mask_data != MaskData::Console {
             return Err("a 16-bit wave reduction outside compute");
         }
         let across = self.halves && !self.one_host_wave();
-        if across && !self.across_here() {
-            return Err(ACROSS);
-        }
+        let how = if across {
+            match self.reduce_partials(Some(w), 3)? {
+                Partials::Later => return Ok(self.s.m.i32(0)),
+                how => Some(how),
+            }
+        } else {
+            None
+        };
         let c = self.cur;
         let &m = self
             .x
@@ -605,38 +615,62 @@ impl Lower<'_> {
         );
         // In halves, each host wave reduced its own 32 lanes. Pass those f32
         // totals between the halves before rounding once.
-        let r = if across {
-            self.reduce_across(super::super::wave::Op::AddH, r, r, false, ident)?
+        let r = if let Some(how) = how {
+            self.reduce_across(super::super::wave::Op::AddH, r, r, false, ident, how)?
         } else {
             r
         };
+        let c = self.cur;
         let r = self.f32_to_f16(c, r);
         let r = self.s.m.bin(c, Bin::And, r, low);
         // Lane `hi` runs the section on the console even where it is
         // elsewhere on the host; there it holds the identity.
         let i32t = self.s.t.i32;
-        let word = if across {
+        let word = match how {
             // Lane `hi` may be in the other host wave: both halves' ballots,
             // as its value is read across them below.
-            let (lo, up) = self.ballot_across_halves(on, c)?;
-            if hi < 32 { lo } else { up }
-        } else {
-            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
-            let b = self
-                .s
-                .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
-            self.s.m.extract(c, b, hi / 32)
+            Some(Partials::Exchange) => {
+                let (lo, up) = self.ballot_across_halves(on, c)?;
+                if hi < 32 { lo } else { up }
+            }
+            Some(how) => {
+                let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                let b = self
+                    .s
+                    .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+                let own = self.s.m.extract(c, b, 0);
+                let zero = self.s.m.i32(0);
+                let (lo, up) = self.partials(how, 1, own, zero)?;
+                if hi < 32 { lo } else { up }
+            }
+            None => {
+                let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                let b = self
+                    .s
+                    .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+                self.s.m.extract(c, b, hi / 32)
+            }
         };
+        let c = self.cur;
         let (sh, one, z) = (self.s.m.i32(hi % 32), self.s.m.i32(1), self.s.m.i32(0));
         let bit = self.s.m.bin(c, Bin::LShr, word, sh);
         let bit = self.s.m.bin(c, Bin::And, bit, one);
         let there = self.s.m.cmp(c, pred::NE, bit, z);
         let lane = self.s.m.i32(hi);
-        let at = if across {
-            self.read_lane_across(x, lane)?
-        } else {
-            self.read_lane(x, lane)
+        let at = match how {
+            Some(Partials::Exchange) => self.read_lane_across(x, lane)?,
+            // Each half reads the lane with that index in it, and the lane's
+            // own half gives the value.
+            Some(how) => {
+                let index = self.s.m.i32(hi % 32);
+                let own = self.read_lane(x, index);
+                let zero = self.s.m.i32(0);
+                let (lo, up) = self.partials(how, 2, own, zero)?;
+                if hi < 32 { lo } else { up }
+            }
+            None => self.read_lane(x, lane),
         };
+        let c = self.cur;
         let top = self.s.m.select(c, there, at, id);
         let high = self.s.m.i32(0xFFFF_0000);
         let top = self.s.m.bin(c, Bin::And, top, high);
@@ -648,7 +682,9 @@ impl Lower<'_> {
     /// lanes), `total` its half's total (a prefix's; the reduction itself
     /// otherwise), both as the operation's type. A reduction takes `op` of
     /// both halves' totals; a prefix in the upper half adds the lower half's
-    /// total. A console wave with no upper half reads `ident` for it.
+    /// total. A console wave with no upper half reads `ident` for it, as a
+    /// half with no lane at a rendezvous does (`how`,
+    /// [`Lower::reduce_partials`]: exchange 0).
     pub(super) fn reduce_across(
         &mut self,
         op: super::super::wave::Op,
@@ -656,15 +692,16 @@ impl Lower<'_> {
         total: V,
         prefix: bool,
         ident: u32,
+        how: Partials,
     ) -> Result<V, Why> {
         use super::super::wave::Op;
-        let c = self.cur;
         // AddH's half results are accumulated in f32, then rounded to f16 by
         // the caller, just like the single-wave lowering.
         let float = matches!(op, Op::AddF | Op::AddH | Op::MinF | Op::MaxF);
         let bits = if float { self.as_int(total) } else { total };
         let missing = self.s.m.i32(if op == Op::AddH { 0 } else { ident });
-        let (lo, hi) = self.exchange_halves(bits, missing, c)?;
+        let (lo, hi) = self.partials(how, 0, bits, missing)?;
+        let c = self.cur;
         let (lo, hi) = if float {
             (self.as_float(lo), self.as_float(hi))
         } else {

@@ -527,6 +527,55 @@ struct ActiveWord {
     entries: Vec<(u8, u32)>,
 }
 
+impl ActiveWord {
+    fn start(&self, off: u8) -> usize {
+        self.entries.partition_point(|&(o, _)| o < off)
+    }
+
+    fn insert(&mut self, off: u8, hull_idx: u32) {
+        self.mask |= 1u64 << off;
+        let pos = self.start(off);
+        self.entries.insert(pos, (off, hull_idx));
+    }
+
+    fn remove(&mut self, off: u8, hull_idx: u32) {
+        let start = self.start(off);
+        let Some(rel) = self.entries[start..]
+            .iter()
+            .take_while(|&&(o, _)| o == off)
+            .position(|&(_, idx)| idx == hull_idx)
+        else {
+            return;
+        };
+        self.entries.remove(start + rel);
+        if !self.entries.get(start).is_some_and(|&(o, _)| o == off) {
+            self.mask &= !(1u64 << off);
+        }
+    }
+
+    fn rename(&mut self, off: u8, old_idx: u32, new_idx: u32) {
+        let start = self.start(off);
+        for entry in &mut self.entries[start..] {
+            if entry.0 != off {
+                break;
+            }
+            if entry.1 == old_idx {
+                entry.1 = new_idx;
+                break;
+            }
+        }
+    }
+
+    fn entries_at(&self, off: u8) -> &[(u8, u32)] {
+        let start = self.start(off);
+        let len = self.entries[start..]
+            .iter()
+            .take_while(|&&(o, _)| o == off)
+            .count();
+        &self.entries[start..start + len]
+    }
+}
+
 struct Inner {
     slots: HashMap<u32, Seen, Hashing>,
     ranges: RangesMap<Range, (u32, Arc<Shadow>)>,
@@ -773,20 +822,14 @@ impl Inner {
             Some(bit) => {
                 let word = bit / 64;
                 let off = (bit % 64) as u8;
-                let mask = 1u64 << off;
                 match self.active_words.binary_search_by_key(&word, |w| w.word) {
-                    Ok(i) => {
-                        let aw = &mut self.active_words[i];
-                        aw.mask |= mask;
-                        let pos = aw.entries.partition_point(|&(o, _)| o < off);
-                        aw.entries.insert(pos, (off, hull_idx));
-                    }
+                    Ok(i) => self.active_words[i].insert(off, hull_idx),
                     Err(i) => {
                         self.active_words.insert(
                             i,
                             ActiveWord {
                                 word,
-                                mask,
+                                mask: 1u64 << off,
                                 entries: vec![(off, hull_idx)],
                             },
                         );
@@ -804,16 +847,7 @@ impl Inner {
                 let off = (bit % 64) as u8;
                 if let Ok(i) = self.active_words.binary_search_by_key(&word, |w| w.word) {
                     let aw = &mut self.active_words[i];
-                    if let Some(pos) = aw
-                        .entries
-                        .iter()
-                        .position(|&(o, idx)| o == off && idx == hull_idx)
-                    {
-                        aw.entries.remove(pos);
-                    }
-                    if !aw.entries.iter().any(|&(o, _)| o == off) {
-                        aw.mask &= !(1u64 << off);
-                    }
+                    aw.remove(off, hull_idx);
                     if aw.entries.is_empty() {
                         self.active_words.remove(i);
                     }
@@ -833,17 +867,7 @@ impl Inner {
                 let word = bit / 64;
                 let off = (bit % 64) as u8;
                 if let Ok(i) = self.active_words.binary_search_by_key(&word, |w| w.word) {
-                    let aw = &mut self.active_words[i];
-                    let start = aw.entries.partition_point(|&(o, _)| o < off);
-                    for entry in &mut aw.entries[start..] {
-                        if entry.0 != off {
-                            break;
-                        }
-                        if entry.1 == old_idx {
-                            entry.1 = new_idx;
-                            break;
-                        }
-                    }
+                    self.active_words[i].rename(off, old_idx, new_idx);
                 }
             }
             None => {
@@ -1636,11 +1660,7 @@ pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize, 
             while dirty != 0 {
                 let off = dirty.trailing_zeros() as u8;
                 dirty &= dirty - 1;
-                let start = aw.entries.partition_point(|&(o, _)| o < off);
-                for &(o, idx) in &aw.entries[start..] {
-                    if o != off {
-                        break;
-                    }
+                for &(_, idx) in aw.entries_at(off) {
                     emit(&mut hulls[idx as usize], disjoint, &mut add);
                 }
             }
@@ -2385,6 +2405,41 @@ void main(uint3 id : SV_DispatchThreadID) {
         drop((c1, c2, cu, ca));
         crate::watch::tests::free(p1);
         crate::watch::tests::free(p2);
+    }
+
+    /// Removing hull entries updates `ActiveWord::mask` via partition-point
+    /// bounds without full linear scans, including shared bit offsets, missing
+    /// entries, renames, and full word retirement.
+    #[test]
+    fn active_word_remove_updates_mask_and_entries_via_partition() {
+        let mut inner = Inner::default();
+        let bit_a = Some(64 + 5);
+        let bit_b = Some(64 + 12);
+        inner.insert_hull_index(10, bit_a);
+        inner.insert_hull_index(20, bit_a);
+        inner.insert_hull_index(30, bit_b);
+        assert_eq!(inner.active_words.len(), 1);
+        assert_eq!(inner.active_words[0].mask, (1u64 << 5) | (1u64 << 12));
+        assert_eq!(inner.active_words[0].entries_at(5), &[(5, 20), (5, 10)]);
+
+        // Removing a non-existent hull at a live bit leaves mask/entries unchanged.
+        inner.remove_hull_index(999, bit_a);
+        assert_eq!(inner.active_words[0].mask, (1u64 << 5) | (1u64 << 12));
+
+        // Rename and remove one of two shared-offset hulls: bit 5 stays active.
+        inner.move_hull_index(bit_a, 20, 21);
+        inner.remove_hull_index(10, bit_a);
+        assert_eq!(inner.active_words[0].mask, (1u64 << 5) | (1u64 << 12));
+        assert_eq!(inner.active_words[0].entries_at(5), &[(5, 21)]);
+
+        // Removing the last entry at bit 5 clears bit 5 while keeping bit 12.
+        inner.remove_hull_index(21, bit_a);
+        assert_eq!(inner.active_words[0].mask, 1u64 << 12);
+        assert!(inner.active_words[0].entries_at(5).is_empty());
+
+        // Removing the final entry retires the ActiveWord completely.
+        inner.remove_hull_index(30, bit_b);
+        assert!(inner.active_words.is_empty());
     }
 
     /// A released texture takes the slots viewing it, and only those; a

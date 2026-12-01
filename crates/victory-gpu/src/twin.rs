@@ -28,9 +28,12 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::s;
 
-use crate::backend::{HostTextures, TextureState};
+use crate::backend::{
+    BufferState, HostCommands, HostCompute, HostTextures, TextureCopyLocation, TextureFootprint,
+    TextureState,
+};
 
-use crate::host::{HostList, host, transition, uav_barrier};
+use crate::host::{HostList, host};
 use crate::object::This;
 use crate::resource::HostTexture;
 
@@ -43,7 +46,6 @@ const RENDER_TARGET: u32 = 0x4;
 const UNORDERED_ACCESS: u32 = 0x8;
 const DEPTH_WRITE: u32 = 0x10;
 const COPY_DEST: u32 = 0x400;
-const COPY_SOURCE: u32 = 0x800;
 const RESOLVE_DEST: u32 = 0x1000;
 
 /// Copies between a depth texture and its twin since the last frame-rate
@@ -434,7 +436,7 @@ pub(crate) fn route(list: &HostList, depth: &Arc<HostTexture>, twin: &Twin, want
     let stores = side == TWIN && !READING.with(Cell::get);
     let writes = writes && (side == DEPTH || stores || !uav_reads());
     if let Some(to_depth) = list.twin_use(depth, side, writes, whole, stores)
-        && twin.copy(&list.list, depth, to_depth, &mut |t, w| list.move_texture(t, w))
+        && twin.copy(list, depth, to_depth, &mut |t, w| list.move_texture_states(t, w))
     {
         list.need_rebind();
     }
@@ -554,8 +556,20 @@ pub(crate) fn at_submission<'a>(uses: impl Iterator<Item = &'a Use>) -> Vec<(Arc
     copies
 }
 
-/// Moves a texture to a state for a copy: the barrier, if any.
-pub(crate) type Mover<'a> = dyn FnMut(&Arc<HostTexture>, u32) -> Option<D3D12_RESOURCE_BARRIER> + 'a;
+/// Moves a texture to a state for a copy: `(before, after)` if a transition
+/// is required.
+pub(crate) type Mover<'a> = dyn FnMut(&Arc<HostTexture>, TextureState) -> Option<(TextureState, TextureState)> + 'a;
+
+fn texture_footprint(f: D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> TextureFootprint {
+    TextureFootprint {
+        offset: f.Offset,
+        format: f.Footprint.Format.0 as u32,
+        width: f.Footprint.Width,
+        height: f.Footprint.Height,
+        depth: f.Footprint.Depth,
+        row_pitch: f.Footprint.RowPitch,
+    }
+}
 
 impl Twin {
     /// Records into `l` the copy of the newer side into the other: from
@@ -563,67 +577,72 @@ impl Twin {
     /// the copy states (tracked by the list, or from their real states in
     /// a prelude). True if it ran our conversion, which replaces the
     /// list's compute root signature and pipeline.
-    pub(crate) fn copy(&self, l: &ID3D12GraphicsCommandList, depth: &Arc<HostTexture>, to_depth: bool, mv: &mut Mover) -> bool {
-        let (src, dst) = if to_depth { (COPY_SOURCE, COPY_DEST) } else { (COPY_DEST, COPY_SOURCE) };
-        let mut barriers: Vec<_> = self.planes.iter().filter_map(|p| mv(p, src)).collect();
-        barriers.extend(mv(depth, dst));
-        let at = |r: &ID3D12Resource, sub: u32| D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the copy does not release.
-            pResource: unsafe { std::mem::transmute_copy(r) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+    pub(crate) fn copy<L>(&self, l: &L, depth: &Arc<HostTexture>, to_depth: bool, mv: &mut Mover) -> bool
+    where
+        L: HostCommands<Buffer = ID3D12Resource>
+            + HostTextures<Resource = ID3D12Resource>
+            + HostCompute<RootSignature = ID3D12RootSignature, PipelineState = ID3D12PipelineState>,
+    {
+        let (src, dst) = if to_depth {
+            (TextureState::COPY_SOURCE, TextureState::COPY_DEST)
+        } else {
+            (TextureState::COPY_DEST, TextureState::COPY_SOURCE)
         };
-        let placed = |f: D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: as above.
-            pResource: unsafe { std::mem::transmute_copy(&self.scratch) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: f },
+        let mut barriers: Vec<_> = self
+            .planes
+            .iter()
+            .filter_map(|p| mv(p, src).map(|(before, after)| (&p.texture, before, after)))
+            .collect();
+        if let Some((before, after)) = mv(depth, dst) {
+            barriers.push((&depth.texture, before, after));
+        }
+        let at = |resource, index| TextureCopyLocation::Subresource { resource, index };
+        let placed = |f| TextureCopyLocation::PlacedFootprint {
+            resource: &self.scratch,
+            footprint: texture_footprint(f),
         };
         let converts = self.routes.iter().any(|r| r.depth.is_some());
-        let state = |from, to| transition(&self.scratch, D3D12_RESOURCE_STATES(from), D3D12_RESOURCE_STATES(to));
         let mut converted = false;
-        // SAFETY: an open list; live resources in the states named (the
-        // scratch buffer starts common: its first copy promotes it).
-        unsafe {
-            if !barriers.is_empty() {
-                l.ResourceBarrier(&barriers);
-            }
-            for r in &self.routes {
-                let plane = &self.planes[r.plane].texture;
-                if to_depth {
-                    l.CopyTextureRegion(&placed(r.twin), 0, 0, 0, &at(plane, r.twin_sub), None);
-                } else {
-                    l.CopyTextureRegion(&placed(r.depth.unwrap_or(r.twin)), 0, 0, 0, &at(&depth.texture, r.depth_sub), None);
-                }
-            }
-            if converts && let Some(c) = converter() {
-                l.ResourceBarrier(&[state(COPY_DEST as i32, UNORDERED_ACCESS as i32)]);
-                l.SetComputeRootSignature(&c.root);
-                l.SetPipelineState(&c.pso);
-                l.SetComputeRootUnorderedAccessView(1, self.scratch.GetGPUVirtualAddress());
-                l.SetComputeRootUnorderedAccessView(2, self.scratch.GetGPUVirtualAddress());
-                for r in &self.routes {
-                    let Some(d) = r.depth else { continue };
-                    let (t, d) = (r.twin.Footprint, d);
-                    let constants = [t.Width, t.Height, t.RowPitch, r.twin.Offset as u32, d.Footprint.RowPitch, d.Offset as u32, u32::from(to_depth), 0];
-                    l.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
-                    l.Dispatch(t.Width.div_ceil(2).div_ceil(64), t.Height, 1);
-                }
-                l.ResourceBarrier(&[uav_barrier(), state(UNORDERED_ACCESS as i32, COPY_SOURCE as i32)]);
-                converted = true;
-            } else {
-                l.ResourceBarrier(&[state(COPY_DEST as i32, COPY_SOURCE as i32)]);
-            }
-            for r in &self.routes {
-                let plane = &self.planes[r.plane].texture;
-                if to_depth {
-                    l.CopyTextureRegion(&at(&depth.texture, r.depth_sub), 0, 0, 0, &placed(r.depth.unwrap_or(r.twin)), None);
-                } else {
-                    l.CopyTextureRegion(&at(plane, r.twin_sub), 0, 0, 0, &placed(r.twin), None);
-                }
-            }
-            l.ResourceBarrier(&[state(COPY_SOURCE as i32, 0)]);
+        if !barriers.is_empty() {
+            l.texture_barriers(&barriers);
         }
+        for r in &self.routes {
+            let plane = &self.planes[r.plane].texture;
+            if to_depth {
+                l.copy_texture_region(&placed(r.twin), 0, 0, 0, &at(plane, r.twin_sub), None);
+            } else {
+                l.copy_texture_region(&placed(r.depth.unwrap_or(r.twin)), 0, 0, 0, &at(&depth.texture, r.depth_sub), None);
+            }
+        }
+        if converts && let Some(c) = converter() {
+            // SAFETY: live scratch buffer created by `shared_scratch`.
+            let scratch_va = unsafe { self.scratch.GetGPUVirtualAddress() };
+            l.buffer_barriers(&[(&self.scratch, BufferState::CopyDest, BufferState::UnorderedAccess)], false);
+            l.set_compute_root_signature(&c.root);
+            l.set_pipeline_state(&c.pso);
+            l.set_compute_uav(1, scratch_va);
+            l.set_compute_uav(2, scratch_va);
+            for r in &self.routes {
+                let Some(d) = r.depth else { continue };
+                let (t, d) = (r.twin.Footprint, d);
+                let constants = [t.Width, t.Height, t.RowPitch, r.twin.Offset as u32, d.Footprint.RowPitch, d.Offset as u32, u32::from(to_depth), 0];
+                l.set_compute_constants(0, &constants, 0);
+                l.dispatch(t.Width.div_ceil(2).div_ceil(64), t.Height, 1);
+            }
+            l.buffer_barriers(&[(&self.scratch, BufferState::UnorderedAccess, BufferState::CopySource)], true);
+            converted = true;
+        } else {
+            l.buffer_barriers(&[(&self.scratch, BufferState::CopyDest, BufferState::CopySource)], false);
+        }
+        for r in &self.routes {
+            let plane = &self.planes[r.plane].texture;
+            if to_depth {
+                l.copy_texture_region(&at(&depth.texture, r.depth_sub), 0, 0, 0, &placed(r.depth.unwrap_or(r.twin)), None);
+            } else {
+                l.copy_texture_region(&at(plane, r.twin_sub), 0, 0, 0, &placed(r.twin), None);
+            }
+        }
+        l.buffer_barriers(&[(&self.scratch, BufferState::CopySource, BufferState::Common)], false);
         COPIES.fetch_add(1, Relaxed);
         if to_depth { &INTO_DEPTH } else { &INTO_TWIN }.fetch_add(1, Relaxed);
         let moved: u64 = self
@@ -732,6 +751,7 @@ fn compile() -> windows::core::Result<Converter> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::transition;
     use crate::backend::HostGpu;
 
     /// The material-depth frame of Grand Theft Auto VI: written through
