@@ -9,7 +9,7 @@
 //! such shaders first brings all of them up to date (what changed since,
 //! `crate::watch`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex};
 
@@ -301,6 +301,76 @@ impl Extreme {
     }
 }
 
+/// A set of heap slot indices as bits, in pages of [`SlotBits::PAGE`]
+/// slots made as slots in them are entered and dropped once empty: entering
+/// or leaving a slot is a bit set or cleared, where a hashed set took a
+/// probe of a table as large as the slots viewing the copy (hundreds of
+/// thousands in a title's world, as most of a heap's constant buffer views
+/// read one large copy).
+#[derive(Default)]
+struct SlotBits {
+    /// Per page of slots, its bits and how many are set.
+    pages: Vec<Option<Box<SlotPage>>>,
+}
+
+struct SlotPage {
+    bits: [u64; SlotBits::PAGE / 64],
+    set: u32,
+}
+
+impl SlotBits {
+    const PAGE: usize = 4096;
+
+    fn insert(&mut self, index: u32) {
+        let (page, bit) = (index as usize / Self::PAGE, index as usize % Self::PAGE);
+        if page >= self.pages.len() {
+            self.pages.resize_with(page + 1, || None);
+        }
+        let page = self.pages[page].get_or_insert_with(|| {
+            Box::new(SlotPage {
+                bits: [0; Self::PAGE / 64],
+                set: 0,
+            })
+        });
+        let (word, mask) = (bit / 64, 1u64 << (bit % 64));
+        if page.bits[word] & mask == 0 {
+            page.bits[word] |= mask;
+            page.set += 1;
+        }
+    }
+
+    fn remove(&mut self, index: u32) {
+        let (at, bit) = (index as usize / Self::PAGE, index as usize % Self::PAGE);
+        let Some(Some(page)) = self.pages.get_mut(at) else {
+            return;
+        };
+        let (word, mask) = (bit / 64, 1u64 << (bit % 64));
+        if page.bits[word] & mask != 0 {
+            page.bits[word] &= !mask;
+            page.set -= 1;
+            if page.set == 0 {
+                self.pages[at] = None;
+            }
+        }
+    }
+
+    /// The slots entered, ascending.
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.pages.iter().enumerate().flat_map(|(at, page)| {
+            page.iter().flat_map(move |page| {
+                page.bits.iter().enumerate().flat_map(move |(word, &bits)| {
+                    let base = (at * Self::PAGE + word * 64) as u32;
+                    std::iter::successors((bits != 0).then_some(bits), |&b| {
+                        let b = b & (b - 1);
+                        (b != 0).then_some(b)
+                    })
+                    .map(move |b| base + b.trailing_zeros())
+                })
+            })
+        })
+    }
+}
+
 /// Active range contributions and lazily coalesced disjoint sub-intervals for
 /// one `(Shadow, uav)` pair.
 struct CopySpans {
@@ -318,15 +388,17 @@ struct CopySpans {
     chunks: BTreeMap<u64, PageBucket>,
     /// Exact ref-counted ranges spanning `> MAX_SMALL_CHUNKS` pages (>512 KiB).
     large: BTreeMap<(u64, u64), u32>,
-    /// Total distinct active ranges (from `Inner::ranges` `was == 0 <-> now == 0`),
-    /// including any zero-length ranges, so emptiness is O(1).
+    /// Active ranges, including any zero-length ranges, so emptiness is
+    /// O(1): of unordered views each distinct range once (from
+    /// `Inner::ranges` `was == 0 <-> now == 0`), of the others each slot's
+    /// ([`Inner::count`]).
     active_ranges: u32,
     /// Heap slot indices currently referencing this `(shadow, uav)` in
-    /// `Inner::slots`, so evicting a dead copy touches only its `k` slots in
-    /// O(k) instead of scanning the entire heap. Hashed by multiplying and
-    /// folding (`Hashing::Fold`): an entry and a release of one is a heap
-    /// sync's every slot made again or null.
-    slots: HashSet<u32, Hashing>,
+    /// `Inner::slots`, so evicting a dead copy touches only its `k` slots
+    /// instead of scanning the entire heap. A bit a slot ([`SlotBits`]): an
+    /// entry and a release of one is a heap sync's every slot made again or
+    /// null.
+    slots: SlotBits,
     /// Coalesced disjoint `[from, to)` sub-intervals (recomputed lazily when `dirty`).
     spans: Vec<(u64, u64)>,
     /// Bytes excluded as holes relative to this copy's single `(min, max)` envelope.
@@ -347,7 +419,7 @@ impl CopySpans {
             chunks: BTreeMap::new(),
             large: BTreeMap::new(),
             active_ranges: 0,
-            slots: HashSet::with_hasher(Hashing::Fold),
+            slots: SlotBits::default(),
             spans: Vec::new(),
             hole_bytes: 0,
             dirty: true,
@@ -580,6 +652,8 @@ struct Inner {
     /// What each slot views, by slot index (pages of neighbouring slots: a
     /// sync updates them side by side, see [`crate::slot_table`]).
     slots: crate::slot_table::SlotTable<Seen>,
+    /// The distinct ranges unordered views reach, each with how many slots
+    /// view it ([`Inner::count`]; [`widened_writes_into`] lists them).
     ranges: RangesMap<Range, (u32, Arc<Shadow>)>,
     /// Per title texture, the slots viewing it: an entry names its slots, so
     /// releasing the texture ([`Inner::forget`]) does not search the heap.
@@ -890,13 +964,25 @@ impl Inner {
         match seen {
             Seen::Buffer(shadow, address, len, uav) => {
                 let key = (Arc::as_ptr(shadow) as usize, *address, address + len, *uav);
-                let e = self.ranges.entry_or(key, || (0, shadow.clone()));
-                let was = e.0;
-                step(&mut e.0);
-                let now = e.0;
-                if now == 0 {
-                    self.ranges.remove(&key);
-                }
+                // Only unordered views' ranges are counted apart
+                // (`Inner::ranges`): the others' each slot enters and leaves
+                // its copy's spans itself, which come out the same (their
+                // starts, ends and pages are counted, not told apart), without
+                // a lookup in a table of every range the heap's slots view.
+                let (was, now) = if key.3 {
+                    let e = self.ranges.entry_or(key, || (0, shadow.clone()));
+                    let was = e.0;
+                    step(&mut e.0);
+                    let now = e.0;
+                    if now == 0 {
+                        self.ranges.remove(&key);
+                    }
+                    (was, now)
+                } else if add {
+                    (0, 1)
+                } else {
+                    (1, 0)
+                };
                 if (was == 0) != (now == 0)
                     && key.3
                     && let Some(unordered) = &mut self.unordered
@@ -935,7 +1021,7 @@ impl Inner {
                     {
                         let entry = &mut self.hulls[idx as usize];
                         if let Some(index) = slot {
-                            entry.slots.remove(&index);
+                            entry.slots.remove(index);
                         }
                         if was > 0 && now == 0 {
                             let (empty, changed) = entry.remove_range(key.1, key.2, disjoint);
@@ -988,7 +1074,7 @@ impl Inner {
         let mut stale = Vec::new();
         for uav in [false, true] {
             if let Some(&idx) = self.hull_pos.get(&(copy_ptr, uav)) {
-                stale.extend(self.hulls[idx as usize].slots.iter().copied());
+                stale.extend(self.hulls[idx as usize].slots.iter());
             }
         }
         if stale.is_empty() {
@@ -1940,7 +2026,7 @@ pub(crate) fn log(frames: f64) {
             }
         }
         let copies = {
-            let mut c: Vec<usize> = inner.ranges.keys().map(|k| k.0).collect();
+            let mut c: Vec<usize> = inner.hulls.iter().map(|h| Arc::as_ptr(&h.shadow) as usize).collect();
             c.sort_unstable();
             c.dedup();
             c.len()
@@ -1951,7 +2037,7 @@ pub(crate) fn log(frames: f64) {
         tracing::info!(
             "heap views: {draws:.0} draws/frame index the heap ({writes:.0} writing through it), \
              {uploaded:.0} textures uploaded/frame, {forgotten:.1} released textures/frame viewed in a heap \
-             ({taken:.1} slots); slots: {buffers} buffer views ({} ranges, \
+             ({taken:.1} slots); slots: {buffers} buffer views ({} unordered ranges, \
              {:.1} MB, {copies} copies), {textures} title-written textures ({} distinct); \
              left null: {} (placed textures at {} addresses, {placed_mb:.0} MB); \
              host copies of title memory: {} ({:.1} MB); hulls {:.1} MB ({span_count} spans, holes {:.1} MB), unordered {:.1} MB",
@@ -2249,6 +2335,97 @@ void main(uint3 id : SV_DispatchThreadID) {
         set(2, None);
         assert!(hull().is_empty());
         crate::shadow::unregister(at as usize, at);
+    }
+
+    /// Only unordered views' ranges are counted apart (`Inner::ranges`); the
+    /// others' slots enter their copy's spans each, and a copy's slots are
+    /// found again from its bits when it goes.
+    #[test]
+    fn only_unordered_ranges_are_told_apart() {
+        let memory = vec![0u8; 0x1000];
+        let at = memory.as_ptr() as u64;
+        crate::shadow::register(at as usize, at, 0x1000);
+        let Some(copy) = crate::shadow::find(at, 0x1000) else {
+            crate::shadow::unregister(at as usize, at);
+            return; // no host GPU here
+        };
+        let viewed = Viewed::default();
+        let set = |slot: u32, range: Option<(u64, u64, bool)>| {
+            let mut inner = viewed.inner.lock().unwrap();
+            if let Some(old) = inner.slots.remove(&slot) {
+                inner.count(Some(slot), &old, false);
+            }
+            if let Some((from, len, uav)) = range {
+                let seen = Seen::Buffer(copy.clone(), at + from, len, uav);
+                inner.count(Some(slot), &seen, true);
+                inner.slots.insert(slot, seen);
+            }
+        };
+        let hull = |uav: bool| {
+            viewed
+                .ranges()
+                .iter()
+                .filter(|h| h.3 == uav)
+                .map(|h| (h.1 - at, h.2))
+                .collect::<Vec<_>>()
+        };
+        for slot in [3, 70_000, 4_100] {
+            set(slot, Some((0x200, 0x100, false)));
+        }
+        set(9, Some((0x400, 0x100, true)));
+        set(10, Some((0x400, 0x100, true)));
+        {
+            let inner = viewed.inner.lock().unwrap();
+            assert_eq!(inner.ranges.len(), 1, "the unordered range, once");
+            let srv = &inner.hulls[inner.hull_pos[&(Arc::as_ptr(&copy) as usize, false)] as usize];
+            assert_eq!(srv.active_ranges, 3, "a shader resource range a slot");
+            assert_eq!(srv.slots.iter().collect::<Vec<_>>(), [3, 4_100, 70_000]);
+        }
+        assert_eq!(hull(false), [(0x200, 0x100)]);
+        assert_eq!(hull(true), [(0x400, 0x100)]);
+        set(70_000, None);
+        set(3, None);
+        assert_eq!(hull(false), [(0x200, 0x100)], "one slot still views it");
+        set(9, None);
+        assert_eq!(hull(true), [(0x400, 0x100)], "one slot still views it");
+        // The copy going takes its slots from the heap, found from its bits.
+        viewed
+            .inner
+            .lock()
+            .unwrap()
+            .forget_copy(Arc::as_ptr(&copy) as usize);
+        {
+            let inner = viewed.inner.lock().unwrap();
+            assert!(inner.slots.get(&4_100).is_none() && inner.slots.get(&10).is_none());
+            assert!(inner.hulls.is_empty() && inner.ranges.len() == 0);
+        }
+        assert!(viewed.ranges().is_empty());
+        crate::shadow::unregister(at as usize, at);
+    }
+
+    /// A copy's slot bits: entered and left in any order, listed ascending,
+    /// a page let go once none of its slots is left.
+    #[test]
+    fn slot_bits_enter_and_leave() {
+        let mut bits = SlotBits::default();
+        let slots = [0u32, 63, 64, 4_095, 4_096, 1_000_000, 12_345];
+        for &slot in &slots {
+            bits.insert(slot);
+            bits.insert(slot);
+        }
+        let mut sorted = slots.to_vec();
+        sorted.sort_unstable();
+        assert_eq!(bits.iter().collect::<Vec<_>>(), sorted);
+        bits.remove(7); // never entered
+        bits.remove(1_000_000);
+        bits.remove(1_000_000);
+        assert!(bits.pages[1_000_000 / SlotBits::PAGE].is_none(), "its page let go");
+        for slot in [0, 63, 64, 4_095] {
+            bits.remove(slot);
+        }
+        assert!(bits.pages[0].is_none());
+        assert_eq!(bits.iter().collect::<Vec<_>>(), [4_096, 12_345]);
+        assert_eq!(bits.pages[1].as_ref().map(|p| p.set), Some(1));
     }
 
     /// `refresh` scans `watch::DIRTY` words for tracked hulls (covering SRV and
@@ -3401,7 +3578,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             );
             assert_eq!(inner.hulls.len(), 1);
             assert!(!inner.hull_pos.contains_key(&(dead_ptr, false)));
-            let mut live_slots: Vec<u32> = inner.hulls[0].slots.iter().copied().collect();
+            let mut live_slots: Vec<u32> = inner.hulls[0].slots.iter().collect();
             live_slots.sort_unstable();
             assert_eq!(live_slots, vec![10, 900_000]);
         }
