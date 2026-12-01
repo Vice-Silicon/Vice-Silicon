@@ -16,6 +16,9 @@ struct State {
     /// Objects let go while work sent before may still use them: whether
     /// each is in the set, and the work it waits for (`submit::ticket`).
     retired: Vec<(Handle, bool, u64)>,
+    /// Writable aliases of title memory (`alias`) let go: address, bytes,
+    /// and the work they wait for, freed after the buffers over them.
+    aliases: Vec<(usize, usize, u64)>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -23,6 +26,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     pending: Vec::new(),
     failed: false,
     retired: Vec::new(),
+    aliases: Vec::new(),
 });
 
 fn state() -> std::sync::MutexGuard<'static, State> {
@@ -81,6 +85,15 @@ pub(crate) fn release(gpu: &Gpu, h: Handle) {
     }
 }
 
+/// The writable alias `[at, at + len)` (`alias`) is freed once the work
+/// sent before is done, after the buffer over it (let go before it).
+pub(crate) fn release_alias(at: usize, len: usize) {
+    match submit::ticket() {
+        Some(t) => state().aliases.push((at, len, t)),
+        None => alias::free(at, len),
+    }
+}
+
 /// Adds what is pending, and lets go of what no work still uses, before
 /// a submission.
 pub(crate) fn flush(gpu: &Gpu) {
@@ -93,10 +106,18 @@ pub(crate) fn flush(gpu: &Gpu) {
     if !s.failed && (s.set == 0 || !s.pending.is_empty() || !remove.is_empty()) {
         apply(gpu, &mut s, &remove);
     }
+    let (aliases, later): (Vec<_>, Vec<_>) = std::mem::take(&mut s.aliases)
+        .into_iter()
+        .partition(|&(_, _, t)| submit::reached(t));
+    s.aliases = later;
     drop(s);
     for (h, _, _) in ready {
         // SAFETY: our object, released once, out of the set and of any work.
         unsafe { (gpu.wm.NSObject_release)(h) };
+    }
+    // After the buffers over them.
+    for (at, len, _) in aliases {
+        alias::free(at, len);
     }
 }
 

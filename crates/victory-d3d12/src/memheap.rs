@@ -106,6 +106,9 @@ struct Wrap {
     buffer: Handle,
     gpu: u64,
     refs: usize,
+    /// The writable alias of the range the buffer is made over (`alias`),
+    /// 0 where the buffer is over the title's address itself.
+    alias: usize,
 }
 
 /// Every wrapped range, by its number (which its placed buffers keep).
@@ -135,12 +138,47 @@ fn wrap(gpu: &Gpu, heap: usize, cpu: usize, len: usize) -> Option<(usize, Handle
             );
         }
     }
-    // SAFETY: committed memory of this process, which the caller keeps
-    // mapped while the heap and what is placed in it live.
-    let (buffer, va) = unsafe {
+    // `VICTORY_D3D12_WRITABLE_ALIAS=1`: the GPU writes the range through a
+    // writable alias of its pages. Metal maps pages read-only when the
+    // buffer is made (guarded, write-watched) for reading only: an M5 drops
+    // GPU writes there, an M1 Max faults (`alias`).
+    let alias = if alias::on() {
+        match alias::writable(cpu, len) {
+            Ok(at) => at,
+            Err(why) => {
+                static TOLD: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!(
+                        "victory-d3d12: title memory wrapped as it is, with no writable alias ({why})"
+                    );
+                }
+                0
+            }
+        }
+    } else {
+        0
+    };
+    static TOLD_ALIAS: std::sync::Once = std::sync::Once::new();
+    if alias != 0 {
+        TOLD_ALIAS.call_once(|| {
+            eprintln!(
+                "victory-d3d12: title memory reaches the GPU through writable aliases (VICTORY_D3D12_WRITABLE_ALIAS=1)"
+            );
+        });
+    }
+    let over = if alias != 0 { alias } else { cpu };
+    // SAFETY: committed memory of this process (or our alias of it), which
+    // the caller keeps mapped while the heap and what is placed in it live.
+    let Some((buffer, va)) = (unsafe {
         gpu.wm
-            .buffer_over(gpu.device, cpu as *mut c_void, len as u64)
-    }?;
+            .buffer_over(gpu.device, over as *mut c_void, len as u64)
+    }) else {
+        if alias != 0 {
+            alias::free(alias, len);
+        }
+        return None;
+    };
     BUFFERS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -161,6 +199,7 @@ fn wrap(gpu: &Gpu, heap: usize, cpu: usize, len: usize) -> Option<(usize, Handle
             buffer,
             gpu: va,
             refs: 1,
+            alias,
         },
     );
     Some((key, buffer, va, 0))
@@ -186,6 +225,10 @@ pub(crate) fn unwrap(gpu: &Gpu, key: usize) {
         .remove(&w.gpu);
     textures::forget_views(0, w.buffer);
     residency::release(gpu, w.buffer);
+    // After the buffer over it, once the work sent before is done.
+    if w.alias != 0 {
+        residency::release_alias(w.alias, w.len);
+    }
 }
 
 /// A buffer placed at `offset` in `heap`.
