@@ -38,6 +38,9 @@ mod batch;
 mod bindless;
 #[cfg(windows)]
 mod slot_group;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod slot_table;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 // Plain std, so its tests run everywhere.
