@@ -9854,6 +9854,14 @@ impl Meter {
                      from title memory {:.0} {:.0} {:.0}",
                     gpu[0], gpu[1], gpu[2], title[0], title[1], title[2]
                 );
+                let (unreached, top, viewed, all, never) = crate::resource::reach_census();
+                tracing::info!(
+                    "host textures from title memory by the mips shader views reach: {all} textures, {viewed} reached \
+                     by a shader view, {top} of them with their most detailed mip unreached; {:.0} MB in mips no view \
+                     reaches; {:.0} MB in textures no shader view reached",
+                    unreached as f64 / 1e6,
+                    never as f64 / 1e6,
+                );
                 let [given, given_bytes, remade, soon] =
                     [0, 1, 2, 3].map(|i| crate::resource::EVICTIONS[i].swap(0, Ordering::Relaxed));
                 tracing::info!(
