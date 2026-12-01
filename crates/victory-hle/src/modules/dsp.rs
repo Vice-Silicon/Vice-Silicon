@@ -267,13 +267,22 @@ pub extern "system" fn XDspSubmitCommand(
         && !command.input.is_null()
         && let Some(convolver) = stream.convolver.as_mut()
     {
-        // SAFETY: the title's input and output buffers each hold one block of the stream.
-        let (input, output) = unsafe {
-            (
-                std::slice::from_raw_parts(command.input, samples),
-                std::slice::from_raw_parts_mut(command.output, samples),
-            )
+        // SAFETY: the input holds one block of the stream. Keep a copy
+        // when output covers any of the same samples, so the slices passed
+        // to the convolver never alias.
+        let input = unsafe { std::slice::from_raw_parts(command.input, samples) };
+        let scratch;
+        let input = if command.input.addr().abs_diff(command.output.addr())
+            < std::mem::size_of_val(input)
+        {
+            // Computed convolutions are enabled only for 1024-sample mono blocks.
+            scratch = <[f32; 0x400]>::try_from(input).expect("mono convolution block");
+            scratch.as_slice()
+        } else {
+            input
         };
+        // SAFETY: the output holds one block and is disjoint from the input slice.
+        let output = unsafe { std::slice::from_raw_parts_mut(command.output, samples) };
         convolver.process(input, output, gain());
         ramp(output, stream.frames, stream.channels, command.gains);
     } else if !command.output.is_null() {
@@ -434,6 +443,15 @@ mod tests {
             let want = earlier * 0.5 * gain() * (1.0 - n as f32 / 0x400 as f32);
             // The FFT leaves noise of about 1e-4 across the block boundary.
             assert!((output[n] - want).abs() < 1e-3, "sample {n}: {} vs {want}", output[n]);
+        }
+        // An in-place block must use its original input samples.
+        let mut in_place = input.clone();
+        let ptr = in_place.as_mut_ptr();
+        let command = Command { gains: [1.0, 1.0], input: ptr, output: ptr, ..command };
+        assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+        for (n, &sample) in in_place.iter().enumerate() {
+            let want = input[(n + 0x400 - 2) % 0x400] * 0.5 * gain();
+            assert!((sample - want).abs() < 1e-3, "sample {n}: {sample} vs {want}");
         }
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
