@@ -1428,15 +1428,15 @@ fn plane_resources(planes: u32, plane: *const Plane) -> (Vec<Vec<This>>, bool) {
     (all, sdr_alternate)
 }
 
-/// Logs what the title presents whenever it changes: each plane's
+/// Logs when the available planes or selected picture change: each plane's
 /// resources as (width, height, host format) (#15: the first plane held a
 /// black 1920x1080 texture while a larger render target held the picture).
 #[cfg(windows)]
-fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
+fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], selected: Option<usize>) {
     use std::sync::Mutex;
     /// A resource's width, height and host format.
     type Shown = (u64, u32, i32);
-    static LAST: Mutex<Option<(u32, Vec<Vec<Shown>>)>> = Mutex::new(None);
+    static LAST: Mutex<Option<(u32, Vec<Vec<Shown>>, Option<usize>)>> = Mutex::new(None);
     let sizes: Vec<Vec<Shown>> = found
         .iter()
         .map(|plane| {
@@ -1452,17 +1452,17 @@ fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
                 .collect()
         })
         .collect();
-    let now = Some((planes, sizes));
+    let now = Some((planes, sizes, selected));
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if *last != now {
-        let (planes, sizes) = now.as_ref().expect("just set");
+        let (planes, sizes, selected) = now.as_ref().expect("just set");
         tracing::info!(
             frame,
             planes,
             found = sizes.len(),
-            shown,
+            selected = ?selected,
             resources = ?sizes,
-            "presented planes: each plane's resources as (width, height, format); the first resource of plane `shown` is shown"
+            "presented planes: each plane's resources as (width, height, format), and the selected source if usable"
         );
         *last = now;
     }
@@ -2112,7 +2112,7 @@ fn show(planes: u32, found: &[Vec<This>], sdr_alternate: bool, drained: bool) {
     #[cfg(windows)]
     let (shown, picture) = shown_plane(found, sdr_alternate);
     #[cfg(windows)]
-    log_planes(frame, planes, found, shown);
+    log_planes(frame, planes, found, picture.as_ref().map(|_| shown));
     #[cfg(windows)]
     if let Some((resource, picture)) = picture
         && let Some(host) = crate::host::host()
