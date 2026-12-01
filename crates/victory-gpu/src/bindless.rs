@@ -1970,9 +1970,26 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::{HostCompute, HostExecution, HostGraphicsBindings};
     use crate::object::{HRESULT, S_OK};
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::core::s;
+
+    /// Binds one resource descriptor heap, sets compute root table 0, and
+    /// dispatches four thread groups through the backend traits.
+    fn dispatch_with_heap_table(
+        list: &crate::host::HostList,
+        heap: &ID3D12DescriptorHeap,
+        table: D3D12_GPU_DESCRIPTOR_HANDLE,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+    ) {
+        HostExecution::set_descriptor_heaps(list, &[heap]);
+        HostCompute::set_compute_root_signature(list, root);
+        HostGraphicsBindings::set_compute_descriptor_table(list, 0, &table);
+        HostCompute::set_pipeline_state(list, pso);
+        HostCompute::dispatch(list, 4, 1, 1);
+    }
 
     mod worker_width;
 
@@ -3066,14 +3083,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             if round > 0 {
                 list.reset();
             }
-            // SAFETY: an open list, live objects of ours.
-            unsafe {
-                list.list.SetDescriptorHeaps(&[Some(heap_host.heap.clone())]);
-                list.list.SetComputeRootSignature(&root);
-                list.list.SetComputeRootDescriptorTable(0, heap_host.gpu(0));
-                list.list.SetPipelineState(&pso);
-                list.list.Dispatch(4, 1, 1);
-            }
+            dispatch_with_heap_table(&list, &heap_host.heap, heap_host.gpu(0), &root, &pso);
             list.defer_heap(&heap_host.viewed);
             list.close();
             // The title writes after recording, before submitting.
@@ -3166,14 +3176,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         let (root, pso) = compile();
         let list = host.new_list().unwrap();
         crate::texture::upload(&list, tex_c, &copy_c.texture);
-        // SAFETY: open list, live objects.
-        unsafe {
-            list.list.SetDescriptorHeaps(&[Some(heap_host.heap.clone())]);
-            list.list.SetComputeRootSignature(&root);
-            list.list.SetComputeRootDescriptorTable(0, heap_host.gpu(0));
-            list.list.SetPipelineState(&pso);
-            list.list.Dispatch(4, 1, 1);
-        }
+        dispatch_with_heap_table(&list, &heap_host.heap, heap_host.gpu(0), &root, &pso);
         list.defer_heap(&heap_host.viewed);
         list.close();
         host.execute(&[&list]);
