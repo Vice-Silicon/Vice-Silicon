@@ -556,6 +556,7 @@ mod cmds;
 mod debug;
 mod draw;
 pub mod dxgi;
+mod entry;
 mod exec;
 mod external;
 mod features;
@@ -565,6 +566,7 @@ mod graphics;
 pub mod heaps;
 mod indirect;
 mod memheap;
+mod msvc;
 mod order;
 pub mod patches;
 mod pipeline;
@@ -590,6 +592,9 @@ pub(crate) fn hand_out<I: Interface>(
     if out.is_null() {
         return Err(E_POINTER.into());
     }
+    // Methods returning structures return their buffer, as MSVC-built
+    // callers read them (`msvc`).
+    msvc::fit(object.as_raw(), &I::IID);
     // SAFETY: a valid interface and the caller's out-pointer.
     unsafe { object.query(riid, out) }.ok()
 }

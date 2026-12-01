@@ -15,9 +15,21 @@ pub(crate) fn compute(
         windows_core::Error::from(E_FAIL)
     })?;
     let desc = root.desc();
-    // SAFETY: the description and the storage it points into outlive the call.
-    let converted = cache::converted(&[b"cs", dxil, &root.bytes], || unsafe {
-        msc.convert(dxil, c"main", (&raw const desc).cast())
+    // Our translations' entry point is `main`; others' is in the container
+    // (`entry`): each name tried until one converts, the first error said.
+    let converted = cache::converted(&[b"cs", dxil, &root.bytes], || {
+        let mut first = None;
+        for name in entry::candidates(dxil) {
+            // SAFETY: the description and the storage it points into
+            // outlive the call.
+            match unsafe { msc.convert(dxil, &name, (&raw const desc).cast()) } {
+                Ok(c) => return Ok(c),
+                Err(why) => {
+                    first.get_or_insert(format!("{why} (entry point {name:?})"));
+                }
+            }
+        }
+        Err(first.unwrap_or_default())
     })
     .map_err(|why| {
         tracing::warn!(%why, "victory-d3d12: a compute shader was not converted");
@@ -26,9 +38,18 @@ pub(crate) fn compute(
     })?;
     debug::dump(dxil, &converted);
     let started = std::time::Instant::now();
-    let pso = gpu
-        .wm
-        .compute_pipeline(gpu.device, &converted.metallib, c"main")
+    // The Metal function has the entry point's name: the first of the
+    // candidates the library has (`main` for our translations).
+    let mut made: Result<Handle, &'static str> = Err("no entry point");
+    for name in entry::candidates(dxil) {
+        made = gpu
+            .wm
+            .compute_pipeline(gpu.device, &converted.metallib, &name);
+        if made.is_ok() {
+            break;
+        }
+    }
+    let pso = made
         .inspect(|_| submit::add_since(submit::S::PsoUs, started))
         .map_err(|why| {
             eprintln!("victory-d3d12: no Metal pipeline: {why}");
