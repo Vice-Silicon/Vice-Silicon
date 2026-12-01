@@ -24,8 +24,9 @@ shift
 export PATH="$(brew --prefix)/opt/rustup/bin:$PATH"
 target=x86_64-pc-windows-gnullvm
 cargo build --quiet -p victory-d3d12 -p victory-dxgi --target $target || exit 1
-# The test executables first, so the DLLs can sit by them.
-tools/macos/test-wine.sh -p "$pkg" "$@" --no-run > /dev/null 2>&1
+# Build the test executables before putting the DLLs beside them. Keep this
+# Cargo flag ahead of any `--` in the forwarded test arguments.
+tools/macos/test-wine.sh -p "$pkg" --no-run "$@" || exit $?
 dir="$(cargo metadata --format-version 1 --no-deps | /usr/bin/plutil -extract target_directory raw -o - -)/$target/debug"
 cp "$dir/victory_d3d12.dll" "$dir/deps/d3d12.dll"
 cp "$dir/victory_dxgi.dll" "$dir/deps/dxgi.dll"
