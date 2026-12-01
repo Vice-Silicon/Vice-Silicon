@@ -1237,6 +1237,9 @@ pub(crate) fn texture_census() -> [[u64; 3]; 2] {
 #[cfg(windows)]
 impl Drop for HostTexture {
     fn drop(&mut self) {
+        if self.key.is_some() {
+            by_raw_remove(windows::core::Interface::as_raw(&self.texture) as usize);
+        }
         if let Some(p) = self.placement.take() {
             crate::placement::free(self.texture.clone(), p);
         }
@@ -1660,6 +1663,9 @@ fn shared_texture(
     }
     t.key = key;
     let t = std::sync::Arc::new(t);
+    if key.is_some() {
+        by_raw_insert(&t);
+    }
     if let Some(k) = key {
         remade(&k);
         if live.is_some() {
@@ -2180,13 +2186,25 @@ pub(crate) fn evict_unused() {
     // Read through the heap since the last pass: used (a slot's read mark is
     // reported as new only once, so its first read alone stamped it; run
     // evict1 gave up and made again hundreds of textures a frame).
+    // Stamped every frame, whole pass or not: the uploads of heap-indexed
+    // textures follow these stamps (`HostTexture::used_recently`, the last
+    // frame's), and a texture left unstamped kept stale or empty contents
+    // (faces drawn black).
     let read = crate::descriptor::read_textures(&crate::shadow::reads_since());
+    let now = now_ms();
+    stamp_read(&read, frame, now);
     part.lap(EvictPart::ReadMarks);
-    let candidates = candidates();
-    part.lap(EvictPart::Candidates);
     let pressure = over.max(ram_left);
-    let (_, texture_bytes) = evict_among(&candidates, &read, frame, now_ms(), pressure);
-    drop(candidates);
+    let texture_bytes = if whole_pass_due(frame, pressure) {
+        WHOLE_PASS_IN.store(frame, Relaxed);
+        let candidates = candidates();
+        part.lap(EvictPart::Candidates);
+        let (_, bytes) = evict_among(&candidates, &read, frame, now, pressure);
+        drop(candidates);
+        bytes
+    } else {
+        0
+    };
     part.lap(EvictPart::GiveUp);
     empty_sparse_heap(frame);
     part.lap(EvictPart::SparseHeap);
@@ -2204,6 +2222,105 @@ pub(crate) fn evict_unused() {
         crate::host::trim_idle_clamp_group_buffers();
     }
     part.lap(EvictPart::Trim);
+}
+
+/// Host textures fed from title memory, by their host resource (raw
+/// pointer): [`evict_unused`] stamps those shaders read through the heap
+/// every frame without listing every host texture ([`candidates`]).
+#[cfg(windows)]
+static BY_RAW: std::sync::Mutex<Option<std::collections::HashMap<usize, std::sync::Weak<HostTexture>>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+fn by_raw_insert(t: &std::sync::Arc<HostTexture>) {
+    let raw = windows::core::Interface::as_raw(&t.texture) as usize;
+    BY_RAW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(raw, std::sync::Arc::downgrade(t));
+}
+
+/// A host texture of `raw` is let go: its entry goes, unless the resource
+/// already names a newer host texture.
+#[cfg(windows)]
+fn by_raw_remove(raw: usize) {
+    if let Some(map) = BY_RAW.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        && map.get(&raw).is_some_and(|w| w.strong_count() == 0)
+    {
+        map.remove(&raw);
+    }
+}
+
+/// Stamps as used at (`frame`, `now` ms) the host textures `read` (raw
+/// pointers) names.
+#[cfg(windows)]
+fn stamp_read(read: &std::collections::HashSet<usize>, frame: u64, now: u64) {
+    if read.is_empty() {
+        return;
+    }
+    // Taken out under the lock and stamped (and let go) without it: the last
+    // hold on one going runs its `Drop`, which takes the lock.
+    let read: Vec<std::sync::Arc<HostTexture>> = {
+        let map = BY_RAW.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = map.as_ref() else {
+            return;
+        };
+        read.iter().filter_map(|raw| map.get(raw)?.upgrade()).collect()
+    };
+    for t in &read {
+        t.stamp_at(frame, now);
+    }
+}
+
+/// The frame [`evict_unused`] last went over every host texture in.
+#[cfg(windows)]
+static WHOLE_PASS_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Without memory pressure, [`evict_unused`] goes over every host texture
+/// once in this many presented frames, not every frame: only textures idle
+/// for [`IDLE_MS`] and [`IDLE_FRAMES`] go then, so they go at most this
+/// many frames late. Listing and choosing among ~18,000 host textures took
+/// 14 to 16 ms a frame on an M5 Pro (Series S at 720p, a 265 ms frame),
+/// with nothing to give up. Under pressure the pass runs every frame, as
+/// before. The textures shaders read through the heap are stamped every
+/// frame all the same ([`stamp_read`]). `VICTORY_EVICT_EVERY=<frames>` sets
+/// it (1: every frame).
+#[cfg(windows)]
+const WHOLE_PASS_EVERY: u64 = 30;
+
+#[cfg(windows)]
+fn whole_pass_every() -> u64 {
+    if cfg!(test) {
+        return 1;
+    }
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let every = std::env::var("VICTORY_EVICT_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(WHOLE_PASS_EVERY);
+        if every != WHOLE_PASS_EVERY {
+            tracing::info!(every, "host textures gone over for eviction once in `every` frames without pressure");
+        }
+        every
+    })
+}
+
+/// Whether [`evict_unused`] goes over every host texture at `frame` with
+/// `pressure` bytes to give up.
+#[cfg(windows)]
+fn whole_pass_due(frame: u64, pressure: u64) -> bool {
+    let last = WHOLE_PASS_IN.load(std::sync::atomic::Ordering::Relaxed);
+    pressure > 0 || whole_pass_after(last, frame, whole_pass_every())
+}
+
+/// [`whole_pass_due`]'s rule without pressure: the first pass, or `every`
+/// frames after the `last`.
+#[cfg(windows)]
+fn whole_pass_after(last: u64, frame: u64, every: u64) -> bool {
+    last == u64::MAX || frame < last || frame - last >= every
 }
 
 #[cfg(windows)]
@@ -3971,6 +4088,44 @@ mod tests {
             0,
             "zero turns giving up for free memory off"
         );
+    }
+
+    /// A title texture's host texture read through the heap is stamped from
+    /// its host resource alone, as every frame's eviction pass does without
+    /// listing every host texture; let go, it leaves the map.
+    #[cfg(windows)]
+    #[test]
+    fn a_texture_read_through_the_heap_is_stamped_without_a_whole_pass() {
+        if crate::host::host().is_none() {
+            return; // no host GPU here
+        }
+        let null = std::ptr::null();
+        let h = heap(1 << 20);
+        let mut out = null;
+        assert_eq!(create_placed(null, h, 0, &texture(64, 64, 28, 1), 0, null.cast(), &RESOURCE_IIDS[0], &mut out), S_OK);
+        let copy = host_copy(out).expect("a host texture");
+        let raw = windows::core::Interface::as_raw(&copy.texture) as usize;
+        copy.unstamp();
+        assert!(!copy.used_recently());
+        stamp_read(&std::collections::HashSet::from([raw]), crate::queue::presented(), now_ms());
+        assert!(copy.used_recently(), "stamped through the map");
+        assert!(give_up_now(out));
+        drop(copy);
+        let listed = BY_RAW.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&raw).map(|w| w.strong_count()));
+        assert!(listed.is_none_or(|n| n == 0), "let go: no live entry");
+        assert_eq!(slot::<Release>(out, 0x10)(out), 0);
+        assert_eq!(slot::<Release>(h, 0x10)(h), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_whole_eviction_pass_runs_first_then_once_in_every_frames() {
+        assert!(whole_pass_after(u64::MAX, 0, 30), "the first pass");
+        assert!(!whole_pass_after(10, 10, 30), "the same frame");
+        assert!(!whole_pass_after(10, 39, 30), "29 frames later");
+        assert!(whole_pass_after(10, 40, 30), "30 frames later");
+        assert!(whole_pass_after(10, 11, 1), "every frame");
+        assert!(whole_pass_after(10, 5, 30), "a frame count gone back");
     }
 
     /// Textures idle for the idle time and frames are given up; past the

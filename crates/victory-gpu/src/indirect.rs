@@ -346,7 +346,12 @@ uint clamped(uint s, uint kind, uint stride, uint from, uint to) {
         base_bytes = 12u;
     } else {
         uint3 raw_g = uint3(word(s, from), word(s, from + 1u), word(s, from + 2u));
-        uint3 g = uint3(raw_g.x, min(raw_g.y, 1u), min(raw_g.z, 1u));
+        // The console's mesh dispatches are one-dimensional: the counts after the
+        // first mean nothing, as for a direct one (`dispatch_mesh(x, 1, 1)`). The
+        // terrain's tessellation stores (n, 0, 0): multiplied out it drew nothing
+        // and the ground was shaded black (VIctory AMD 803a301, ReVIctory f165475).
+        uint one = raw_g.x > 0u ? 1u : 0u;
+        uint3 g = uint3(raw_g.x, one, one);
         if (raw_g.x > 65535u) {
             g = uint3(0u, 0u, 0u);
         }
@@ -868,7 +873,12 @@ uint clamped(uint at) {
         base_bytes = 12u;
     } else {
         uint3 raw_g = load3(at);
-        uint3 g = uint3(raw_g.x, min(raw_g.y, 1u), min(raw_g.z, 1u));
+        // The console's mesh dispatches are one-dimensional: the counts after the
+        // first mean nothing, as for a direct one (`dispatch_mesh(x, 1, 1)`). The
+        // terrain's tessellation stores (n, 0, 0): multiplied out it drew nothing
+        // and the ground was shaded black (VIctory AMD 803a301, ReVIctory f165475).
+        uint one = raw_g.x > 0u ? 1u : 0u;
+        uint3 g = uint3(raw_g.x, one, one);
         if (raw_g.x > 65535u) {
             g = uint3(0u, 0u, 0u);
         }
@@ -979,7 +989,12 @@ uint clamped(uint at) {
         base_bytes = 12u;
     } else {
         uint3 raw_g = load3(at);
-        uint3 g = uint3(raw_g.x, min(raw_g.y, 1u), min(raw_g.z, 1u));
+        // The console's mesh dispatches are one-dimensional: the counts after the
+        // first mean nothing, as for a direct one (`dispatch_mesh(x, 1, 1)`). The
+        // terrain's tessellation stores (n, 0, 0): multiplied out it drew nothing
+        // and the ground was shaded black (VIctory AMD 803a301, ReVIctory f165475).
+        uint one = raw_g.x > 0u ? 1u : 0u;
+        uint3 g = uint3(raw_g.x, one, one);
         if (raw_g.x > 65535u) {
             g = uint3(0u, 0u, 0u);
         }
@@ -1811,6 +1826,34 @@ mod tests {
                 );
             }
             out_m.Unmap(0, None);
+        }
+    }
+
+    /// An indirect mesh record runs its first count alone, as `(x, 1, 1)`,
+    /// whatever its other two hold, as a direct mesh dispatch does: the
+    /// terrain's tessellation stores `(n, 0, 0)`, which multiplied out drew
+    /// nothing (black ground). A record of no groups stays empty.
+    #[test]
+    fn mesh_records_run_their_first_count_alone() {
+        let Some(host) = super::host() else {
+            return; // no host GPU here
+        };
+        let records: [[u32; 3]; 4] = [[7, 0, 0], [7, 1, 0], [7, 9, 5], [0, 3, 3]];
+        let (buf, ptr) = host.shared_buffer((records.len() * 12) as u64).unwrap();
+        // SAFETY: our mapped buffers, written before execution and read after.
+        unsafe {
+            std::slice::from_raw_parts_mut(ptr.cast::<[u32; 3]>(), records.len()).copy_from_slice(&records);
+            let list = host.new_list().unwrap();
+            let (out, off) =
+                super::bound(&list, buf.GetGPUVirtualAddress(), (10, 12, records.len() as u32), None).unwrap();
+            super::done(&list, &out);
+            list.close();
+            host.execute(&[&list]);
+            let mut p = std::ptr::null_mut();
+            out.Map(0, None, Some(&mut p)).unwrap();
+            let got = std::slice::from_raw_parts(p.cast::<u8>().add(off as usize).cast::<[u32; 3]>(), records.len());
+            assert_eq!(got, [[7, 1, 1], [7, 1, 1], [7, 1, 1], [0, 0, 0]]);
+            out.Unmap(0, None);
         }
     }
 
