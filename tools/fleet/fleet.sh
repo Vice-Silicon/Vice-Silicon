@@ -344,17 +344,20 @@ cmd_run() {
 
 cmd_submit() {
     need_number "${1:-}"
-    local n=$1 file="$CACHE/logs/$1/result.json" result
+    local n=$1 file="$CACHE/logs/$1/result.json" result done_label issue
     load_task "$n"
     require_lease "$n"
     [ -f "$file" ] || die "no result for task #$n yet; run tools/fleet/fleet.sh run $n"
-    result=$(jq -c . "$file")
+    result=$(jq -c . "$file") || die "could not read result for task #$n"
     validate_result "$result" "$T_COMMIT" "$T_CHIP" "$T_MACOS" > /dev/null || die "$file does not pass the schema"
-    gh issue comment "$n" -R "$REPO" --body "$(printf '/result\n```json\n%s\n```\n' "$result")" > /dev/null
+    done_label=$(label "done") || die "could not read the fleet done label"
+    gh issue comment "$n" -R "$REPO" --body "$(printf '/result\n```json\n%s\n```\n' "$result")" > /dev/null ||
+        die "could not post result for task #$n"
     say "result posted; waiting for the queue to check it"
     for _ in $(seq 1 24); do
         sleep 5
-        if [ "$(gh issue view "$n" -R "$REPO" --json state --jq .state)" = CLOSED ]; then
+        if issue=$(gh issue view "$n" -R "$REPO" --json state,labels) &&
+            jq -e --arg want "$done_label" '.state == "CLOSED" and any(.labels[]; .name == $want)' <<< "$issue" > /dev/null; then
             say "accepted: https://github.com/$REPO/issues/$n"
             return
         fi
