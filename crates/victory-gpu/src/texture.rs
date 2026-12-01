@@ -41,6 +41,9 @@ use crate::host::{HostList, host};
 use crate::object::This;
 use windows::core::Interface;
 
+#[cfg(target_arch = "x86_64")]
+mod direct_read;
+
 macro_rules! once {
     ($($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1196,7 +1199,11 @@ impl Staging {
                 &last.unmapped,
                 coalesce_reads(),
                 |off, dst| {
-                    crate::host::copy_tracked_texture(dst, self.memory.wrapping_add(off));
+                    let src = self.memory.wrapping_add(off);
+                    #[cfg(target_arch = "x86_64")]
+                    direct_read::copy(dst, src);
+                    #[cfg(not(target_arch = "x86_64"))]
+                    crate::host::copy_tracked_texture(dst, src);
                 },
             );
             #[cfg(feature = "diagnostics")]
