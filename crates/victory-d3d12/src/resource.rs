@@ -38,6 +38,7 @@ pub(crate) fn committed(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(va, (desc.Width, buffer));
+    buffers_changed();
     BUFFER_CPU
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -172,6 +173,7 @@ impl Drop for Resource {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&self.gpu);
+            buffers_changed();
             BUFFER_CPU
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

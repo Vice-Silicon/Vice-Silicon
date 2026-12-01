@@ -145,6 +145,7 @@ fn wrap(gpu: &Gpu, heap: usize, cpu: usize, len: usize) -> Option<(usize, Handle
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(va, (len as u64, buffer));
+    buffers_changed();
     BUFFER_CPU
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -178,6 +179,7 @@ pub(crate) fn unwrap(gpu: &Gpu, key: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&w.gpu);
+    buffers_changed();
     BUFFER_CPU
         .lock()
         .unwrap_or_else(|e| e.into_inner())

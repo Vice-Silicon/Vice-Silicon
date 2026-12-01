@@ -134,11 +134,43 @@ pub(crate) fn buffer_at(va: u64) -> Option<Handle> {
     buffer_span(va).map(|(b, _)| b)
 }
 
-/// The Metal buffer that holds GPU address `va` and `va`'s offset in it.
+/// Bumped whenever [`BUFFERS`] changes ([`buffers_changed`]): what a
+/// thread found in it before ([`buffer_span`]) may be gone.
+static BUFFERS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Notes a change of [`BUFFERS`] (a buffer added or removed), after it.
+pub(crate) fn buffers_changed() {
+    BUFFERS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+thread_local! {
+    /// The buffer [`buffer_span`] found last on this thread: [`BUFFERS_GEN`]
+    /// then, its start, length and Metal buffer.
+    static LAST_BUFFER: std::cell::Cell<Option<(u64, u64, u64, Handle)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The Metal buffer that holds GPU address `va` and `va`'s offset in it. A
+/// thread making many views of one buffer (a heap sync's constant buffer
+/// views of the title's ring) finds it again without [`BUFFERS`]'s lock
+/// while no buffer was added or removed since.
 pub(crate) fn buffer_span(va: u64) -> Option<(Handle, u64)> {
+    let generation = BUFFERS_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if let Some((g, start, len, handle)) = LAST_BUFFER.with(std::cell::Cell::get)
+        && g == generation
+        && va >= start
+        && va < start + len.max(1)
+    {
+        return Some((handle, va - start));
+    }
     let buffers = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
     let (&start, &(len, handle)) = buffers.range(..=va).next_back()?;
-    (va < start + len.max(1)).then_some((handle, va - start))
+    let found = (va < start + len.max(1)).then_some((handle, va - start));
+    if found.is_some() {
+        // The generation read before the lock: a change made meanwhile
+        // leaves this entry stale at the next look.
+        LAST_BUFFER.with(|l| l.set(Some((generation, start, len, handle))));
+    }
+    found
 }
 
 /// A descriptor heap's CPU entries, by CPU address of its first entry:
@@ -148,21 +180,97 @@ pub(crate) struct Slots {
     /// The heap's GPU address (0 for CPU-only heaps).
     pub gpu: u64,
     pub count: usize,
-    pub resources: Mutex<Vec<Handle>>,
+    /// The Metal resource each slot's view names (0: none), one word a
+    /// slot: written by every view made or copied into the heap, from any
+    /// thread, without a lock (the title's threads write views at once, and
+    /// a heap sync may make its slots on several).
+    pub resources: Resources,
     /// A shader-visible heap written in GPU order (`patches`): `cpu` is
     /// then the CPU's memory of its entries, not its Metal buffer's.
     pub patched: Option<patches::Patched>,
 }
 
+/// [`Slots::resources`]: a word a slot.
+pub(crate) struct Resources(Box<[std::sync::atomic::AtomicU64]>);
+
+impl Resources {
+    pub(crate) fn new(count: usize) -> Self {
+        Self(
+            (0..count)
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn set(&self, i: usize, resource: Handle) {
+        self.0[i].store(resource, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn get(&self, i: usize) -> Handle {
+        self.0[i].load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Slots `from..from + n`'s.
+    pub(crate) fn range(&self, from: usize, n: usize) -> Vec<Handle> {
+        (from..from + n).map(|i| self.get(i)).collect()
+    }
+
+    /// Every slot's.
+    pub(crate) fn all(&self) -> impl Iterator<Item = Handle> + '_ {
+        self.0
+            .iter()
+            .map(|r| r.load(std::sync::atomic::Ordering::Acquire))
+    }
+}
+
+/// Every heap made (never removed: their `Slots` live as long as the
+/// process), in the order made.
 pub(crate) static HEAPS: Mutex<Vec<&'static Slots>> = Mutex::new(Vec::new());
 
-/// The heap and slot of the CPU descriptor handle `ptr`.
-pub(crate) fn slot_of(ptr: usize) -> Option<(&'static Slots, usize)> {
-    let heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
-    heaps
+/// Whether two heaps' CPU memory overlaps (a heap's memory freed and taken
+/// by a later one): then [`slot_of`] asks [`HEAPS`] every time, where the
+/// first heap made over an address wins.
+pub(crate) static HEAPS_OVERLAP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Notes `slots` in [`HEAPS`], and whether it overlaps one made before.
+pub(crate) fn add_heap(slots: &'static Slots) {
+    let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let (from, to) = (slots.cpu, slots.cpu + slots.count * ENTRY);
+    if heaps
         .iter()
-        .find(|s| ptr >= s.cpu && ptr < s.cpu + s.count * ENTRY)
-        .map(|s| (*s, (ptr - s.cpu) / ENTRY))
+        .any(|s| from < s.cpu + s.count * ENTRY && s.cpu < to)
+    {
+        HEAPS_OVERLAP.store(true, std::sync::atomic::Ordering::Release);
+    }
+    heaps.push(slots);
+}
+
+thread_local! {
+    /// The heap [`slot_of`] found last on this thread.
+    static LAST_HEAP: std::cell::Cell<Option<&'static Slots>> = const { std::cell::Cell::new(None) };
+}
+
+/// The heap and slot of the CPU descriptor handle `ptr`. A thread writing
+/// many views into one heap finds it again without [`HEAPS`]'s lock (a
+/// heap sync's parts each took it for every slot they made): heaps are
+/// never removed, so the one found stays the first over its memory unless
+/// heaps overlap.
+pub(crate) fn slot_of(ptr: usize) -> Option<(&'static Slots, usize)> {
+    let within = |s: &Slots| ptr >= s.cpu && ptr < s.cpu + s.count * ENTRY;
+    let overlap = HEAPS_OVERLAP.load(std::sync::atomic::Ordering::Acquire);
+    if !overlap
+        && let Some(s) = LAST_HEAP.with(std::cell::Cell::get)
+        && within(s)
+    {
+        return Some((s, (ptr - s.cpu) / ENTRY));
+    }
+    let heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let found = heaps.iter().copied().find(|s| within(s))?;
+    if !overlap {
+        LAST_HEAP.with(|l| l.set(Some(found)));
+    }
+    Some((found, (ptr - found.cpu) / ENTRY))
 }
 
 /// Bytes of one descriptor: the converter's entry.
