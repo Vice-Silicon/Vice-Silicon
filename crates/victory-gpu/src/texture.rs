@@ -1196,12 +1196,7 @@ impl Staging {
                 &last.unmapped,
                 coalesce_reads(),
                 |off, dst| {
-                    crate::host::copy_mapped(
-                        dst.as_mut_ptr(),
-                        self.memory.wrapping_add(off),
-                        dst.len(),
-                        false,
-                    );
+                    crate::host::copy_tracked_texture(dst, self.memory.wrapping_add(off));
                 },
             );
             #[cfg(feature = "diagnostics")]

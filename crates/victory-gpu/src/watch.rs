@@ -328,6 +328,10 @@ struct Guards {
     /// with no question to the runtime (whose lock its page mappings hold
     /// for long).
     alias_of: BTreeMap<usize, Vec<usize>>,
+    /// The frame ([`frame_end`]) each guarded page was last opened by the
+    /// title's stores, with [`gpu_writes_guarded`]: shaders' writes open
+    /// such a page as before ([`notify_written`]).
+    stored_in: BTreeMap<usize, u32>,
     /// Tracked pages written this frame and the frame before (diagnostics).
     #[cfg(feature = "diagnostics")]
     written: BTreeSet<usize>,
@@ -343,6 +347,7 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     holders: BTreeMap::new(),
     busy: Vec::new(),
     alias_of: BTreeMap::new(),
+    stored_in: BTreeMap::new(),
     #[cfg(feature = "diagnostics")]
     written: BTreeSet::new(),
     #[cfg(feature = "diagnostics")]
@@ -755,6 +760,7 @@ impl Drop for Tracked {
                 .get(&page)
                 .is_some_and(|o| o.iter().any(|p| g.holders.contains_key(p)));
             if !watched_elsewhere {
+                g.stored_in.remove(&page);
                 if g.protected.remove(&page) {
                     to_open.push(page);
                 }
@@ -1611,6 +1617,14 @@ fn changed(g: &mut Held, first: usize, last: usize, save: bool, why: Open) -> bo
         op.skip_commit = true;
     }
     let guarded = !to_open.is_empty();
+    // The title's stores opened these pages: with shaders' writes leaving
+    // the guards on, a page the title is writing is still opened by them.
+    if matches!(why, Open::Fault) && to_open.first().is_some_and(|&p| gpu_writes_guarded_at(p)) {
+        let now = FRAME.load(Ordering::Relaxed);
+        for &page in &to_open {
+            g.stored_in.insert(page, now);
+        }
+    }
     let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
     cancel_guarding_aliases(g, &others);
     #[cfg(feature = "diagnostics")]
@@ -1817,6 +1831,12 @@ fn remapped(g: &mut Held, first: usize, last: usize) {
 /// any other trackers over those pages (such as textures' staging) know they
 /// changed and re-upload on next use. Fast-paths out when no tracker or alias
 /// covers the range.
+///
+/// With [`gpu_writes_guarded`], the trackers holding the pages (and the
+/// pages showing their memory elsewhere) are marked changed and their
+/// guards stay on: nothing on the CPU writes the pages now, so opening them
+/// only made the next take guard them again, two Wine calls a page under
+/// its lock on memory, which the title's faults wait for too.
 pub(crate) fn notify_written(at: usize, len: usize) {
     if len == 0 {
         return;
@@ -1829,7 +1849,112 @@ pub(crate) fn notify_written(at: usize, len: usize) {
         return;
     }
     causes::own_bytes(len);
-    changed(&mut g, first, last, false, Open::Own(causes::own()));
+    let why = Open::Own(causes::own());
+    if gpu_writes_guarded_at(first) {
+        // Pages the title's stores opened this frame or the last are
+        // opened as before: the title is likely to write them again before
+        // the next take, and a fault would cost its thread more than the
+        // opening costs here.
+        let now = FRAME.load(Ordering::Relaxed);
+        let stored: Vec<usize> = g
+            .protected
+            .range(first..last)
+            .copied()
+            .filter(|p| {
+                g.stored_in
+                    .get(p)
+                    .is_some_and(|f| f.saturating_add(1) >= now)
+            })
+            .collect();
+        mark_written_guarded(&mut g, first, last, &stored, why);
+    } else {
+        changed(&mut g, first, last, false, why);
+    }
+}
+
+/// Pages `[first, last)` were written where no guard sees it (by shaders):
+/// marked changed in every tracker holding them, and the pages showing the
+/// same memory elsewhere too, with their protection left as it is. A take
+/// guarding one of them now keeps its guard but leaves it changed. A
+/// guarded page then stays guarded: the title's next write still faults,
+/// and the next take copies it with no protection call (its guard is there
+/// already); except the guarded pages `open` (sorted), which are opened, as
+/// [`changed`] opens them.
+fn mark_written_guarded(g: &mut Held, first: usize, last: usize, open: &[usize], why: Open) {
+    for (_, op) in g.guarding.range_mut(first..last) {
+        op.skip_commit = true;
+    }
+    for page in open {
+        g.protected.remove(page);
+    }
+    causes::opened(why, open.len());
+    causes::kept_guarded(g.protected.range(first..last).count());
+    let others: Vec<usize> = g
+        .alias_of
+        .range(first..last)
+        .flat_map(|(_, o)| o.iter().copied())
+        .collect();
+    cancel_guarding_aliases(g, &others);
+    mark_changed(g, first, last, false);
+    for page in others {
+        mark_changed(g, page, page + 1, false);
+    }
+    open_sorted_pages(g, open);
+}
+
+/// Whether shaders' writes into title memory leave the guards of the pages
+/// they mark on (`VICTORY_GPU_WRITES_GUARDED=1`, off by default):
+/// [`notify_written`]. In Grand Theft Auto VI's world, shaders' writes into
+/// in-place memory marked 2,300-3,000 host copies' pages a frame, and each
+/// guarded one was opened at the landing (a Wine call, ~50 us with the
+/// title's faults about) only to be guarded again at its copy's next take.
+pub(crate) fn gpu_writes_guarded() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = fault_tracking() && crate::switch::on("VICTORY_GPU_WRITES_GUARDED");
+        if on {
+            tracing::info!(
+                "shaders' writes into title memory mark the copies of its pages and leave their guards on (VICTORY_GPU_WRITES_GUARDED=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Page ranges `[first, last)` where tests have shaders' writes leave the
+/// guards on ([`gpu_writes_guarded`]): tests share the guards.
+#[cfg(test)]
+pub(crate) static GPU_GUARDED_TEST_PAGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// [`gpu_writes_guarded`] for a write starting at page `page`.
+fn gpu_writes_guarded_at(page: usize) -> bool {
+    #[cfg(test)]
+    {
+        GPU_GUARDED_TEST_PAGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|&(a, b)| (a..b).contains(&page))
+    }
+    #[cfg(not(test))]
+    {
+        let _ = page;
+        gpu_writes_guarded()
+    }
+}
+
+/// Presented frames ([`frame_end`]), for [`Guards::stored_in`].
+static FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// After each presented frame: counts it, and every eighth frame forgets
+/// the title's stores older than the frame before ([`Guards::stored_in`]).
+pub(crate) fn frame_end() {
+    let now = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+    if !(gpu_writes_guarded() || cfg!(test)) || !now.is_multiple_of(8) {
+        return;
+    }
+    let mut g = guards();
+    g.stored_in.retain(|_, f| f.saturating_add(1) >= now);
 }
 
 /// What shaders wrote into host copies of `[at, at + len)` is dropped:
@@ -2105,6 +2230,9 @@ impl Drop for Timed {
         crate::copystat::add(c, self.0.elapsed().as_micros() as u64);
     }
 }
+
+#[cfg(test)]
+mod gpu_mark_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -3589,6 +3717,9 @@ pub(crate) mod causes {
     /// they guarded, and calls that failed.
     static PROTECT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
     static FLIGHTS: AtomicU64 = AtomicU64::new(0);
+    /// Guarded pages shaders' writes marked and left guarded
+    /// (`VICTORY_GPU_WRITES_GUARDED`).
+    static KEPT: AtomicU64 = AtomicU64::new(0);
 
     pub(super) fn opened(why: Open, pages: usize) {
         if pages > 0 {
@@ -3596,6 +3727,10 @@ pub(crate) mod causes {
             o[0].fetch_add(1, Ordering::Relaxed);
             o[1].fetch_add(pages as u64, Ordering::Relaxed);
         }
+    }
+
+    pub(super) fn kept_guarded(pages: usize) {
+        KEPT.fetch_add(pages as u64, Ordering::Relaxed);
     }
 
     pub(super) fn own_bytes(len: usize) {
@@ -3632,6 +3767,7 @@ pub(crate) mod causes {
         own_mb: [f64; 4],
         protect: [f64; 5],
         flights: f64,
+        kept: f64,
     }
 
     fn take(frames: f64) -> Taken {
@@ -3641,6 +3777,7 @@ pub(crate) mod causes {
             own_mb: OWN_BYTES.each_ref().map(|a| per(a) / f64::from(1u32 << 20)),
             protect: PROTECT.each_ref().map(per),
             flights: per(&FLIGHTS),
+            kept: per(&KEPT),
         }
     }
 
@@ -3655,9 +3792,9 @@ pub(crate) mod causes {
              {:.0}, {:.0} ({mapped_mb:.1} MB); kernel and DirectStorage writes {:.0}, {:.0} ({kernel_mb:.1} MB); \
              remaps {:.0}, {:.0}; guarding: {already:.0} pages already guarded, {changing:.0} to guard, \
              VirtualProtect {calls:.0} calls for {pages:.0} pages ({failed:.0} failed), {per_flight:.1} pages \
-             a flight over {:.1} flights",
+             a flight over {:.1} flights; {:.0} pages shaders wrote left guarded (VICTORY_GPU_WRITES_GUARDED)",
             fault[0], fault[1], back[0], back[1], read[0], read[1], mapped[0], mapped[1], kernel[0], kernel[1],
-            remap[0], remap[1], t.flights,
+            remap[0], remap[1], t.flights, t.kept,
         )
     }
 
@@ -3684,11 +3821,13 @@ pub(crate) mod causes {
                 own_mb: [0.0, 18.5, 0.0, 0.0],
                 protect: [3600.0, 1500.0, 900.0, 1500.0, 0.0],
                 flights: 30.0,
+                kept: 120.0,
             };
             let l = line(&t);
             assert!(l.contains("title write faults 1230, 1230; our copy-back 40, 300 (18.5 MB written)"), "{l}");
             assert!(l.contains("3600 pages already guarded, 1500 to guard"), "{l}");
             assert!(l.contains("VirtualProtect 900 calls for 1500 pages (0 failed), 50.0 pages a flight"), "{l}");
+            assert!(l.contains("120 pages shaders wrote left guarded"), "{l}");
         }
 
         /// A marked write restores the thread's earlier cause.
