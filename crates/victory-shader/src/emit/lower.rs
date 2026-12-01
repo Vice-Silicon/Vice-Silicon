@@ -6998,9 +6998,33 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_mov_b32" => {
-                if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
+                if v.clamp || v.omod != 0 {
                     let a = f(self, 0)?;
                     return float(self, a);
+                }
+                if v.abs & 1 != 0 || v.neg & 1 != 0 {
+                    // RDNA2 moves the sign bit only: a host `fabs`/`fneg`
+                    // may flush a denormal or quiet a signalling NaN.
+                    let mut a = match self.src0 {
+                        Some(x) => x,
+                        None => {
+                            let op = *v.src.first().ok_or("a missing operand")?;
+                            let x = self.operand(inst, &op)?;
+                            match Self::sdwa_src(inst, 0) {
+                                Some((sel, sext)) => self.select_bits(x, sel, sext),
+                                None => x,
+                            }
+                        }
+                    };
+                    if v.abs & 1 != 0 {
+                        let m = self.s.m.i32(0x7FFF_FFFF);
+                        a = self.s.m.bin(c, Bin::And, a, m);
+                    }
+                    if v.neg & 1 != 0 {
+                        let m = self.s.m.i32(0x8000_0000);
+                        a = self.s.m.bin(c, Bin::Xor, a, m);
+                    }
+                    return int(self, a);
                 }
                 let a = s(self, 0)?;
                 int(self, a)
