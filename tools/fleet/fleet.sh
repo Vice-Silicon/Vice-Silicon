@@ -350,14 +350,14 @@ cmd_submit() {
     [ -f "$file" ] || die "no result for task #$n yet; run tools/fleet/fleet.sh run $n"
     result=$(jq -c . "$file") || die "could not read result for task #$n"
     validate_result "$result" "$T_COMMIT" "$T_CHIP" "$T_MACOS" > /dev/null || die "$file does not pass the schema"
-    done_label=$(label done) || die "could not read the fleet done label"
+    done_label=$(label "done") || die "could not read the fleet done label"
     gh issue comment "$n" -R "$REPO" --body "$(printf '/result\n```json\n%s\n```\n' "$result")" > /dev/null ||
         die "could not post result for task #$n"
     say "result posted; waiting for the queue to check it"
     for _ in $(seq 1 24); do
         sleep 5
         if issue=$(gh issue view "$n" -R "$REPO" --json state,labels) &&
-            jq -e --arg done "$done_label" '.state == "CLOSED" and any(.labels[]; .name == $done)' <<< "$issue" > /dev/null; then
+            jq -e --arg want "$done_label" '.state == "CLOSED" and any(.labels[]; .name == $want)' <<< "$issue" > /dev/null; then
             say "accepted: https://github.com/$REPO/issues/$n"
             return
         fi
