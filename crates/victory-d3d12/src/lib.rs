@@ -44,6 +44,13 @@ use windows_core::{GUID, HRESULT, IUnknownImpl, Interface, implement};
 
 mod stubs;
 
+/// mimalloc in place of the Windows heap (`victory-alloc`), unless
+/// `VICTORY_ALLOC=system`: a mimalloc of this DLL's own, apart from
+/// `victory.exe`'s (no Rust allocation crosses between the two).
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static ALLOC: victory_alloc::Alloc = victory_alloc::Alloc;
+
 use root::slice;
 
 /// Reports a method nobody implemented yet, once per method.

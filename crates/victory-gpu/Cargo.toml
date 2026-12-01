@@ -17,6 +17,7 @@ anyhow.workspace = true
 victory-formats.workspace = true
 victory-shader = { workspace = true, features = ["host"] }
 victory-metal.workspace = true
+victory-alloc = { workspace = true, optional = true }
 
 [dev-dependencies]
 tracing-subscriber.workspace = true
@@ -34,6 +35,9 @@ diagnostics = []
 # A made-up frame run through the host layer, for the tests of the frame
 # recorder (`replay::testing`). Not in any build of the runtime.
 replay-testing = []
+# mimalloc (`victory-alloc`) behind the diagnostics' `CountingAlloc`, and as
+# the global allocator of this crate's own test binaries.
+mimalloc = ["dep:victory-alloc"]
 
 [lints]
 workspace = true

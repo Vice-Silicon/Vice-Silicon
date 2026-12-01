@@ -881,14 +881,21 @@ mod bench {
     }
 }
 
-// SAFETY: every call goes to the system allocator unchanged. The hooks only
+/// What [`CountingAlloc`] counts in front of: the system allocator, or
+/// mimalloc with the `mimalloc` feature (`victory-alloc`).
+#[cfg(not(feature = "mimalloc"))]
+use std::alloc::System as Inner;
+#[cfg(feature = "mimalloc")]
+use victory_alloc::Alloc as Inner;
+
+// SAFETY: every call goes to the inner allocator unchanged. The hooks only
 // measure and count calls. Stack capture and logging can allocate again and
 // enter the loader while another Wine thread holds its lock.
 unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         let started = (layout.size() >= BIG).then(std::time::Instant::now);
         // SAFETY: the caller's layout, passed on.
-        let p = unsafe { std::alloc::System.alloc(layout) };
+        let p = unsafe { Inner.alloc(layout) };
         if !p.is_null() {
             if let Some(started) = started {
                 big(
@@ -905,7 +912,7 @@ unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         let started = (layout.size() >= BIG).then(std::time::Instant::now);
         // SAFETY: as above.
-        let p = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        let p = unsafe { Inner.alloc_zeroed(layout) };
         if !p.is_null() {
             if let Some(started) = started {
                 big(
@@ -923,7 +930,7 @@ unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
         HEAP_BYTES.fetch_sub(layout.size() as u64, Relaxed);
         let started = (layout.size() >= BIG).then(std::time::Instant::now);
         // SAFETY: a block this allocator handed out with this layout.
-        unsafe { std::alloc::System.dealloc(p, layout) }
+        unsafe { Inner.dealloc(p, layout) }
         if let Some(started) = started {
             big(
                 [C::BigFreed, C::BigFreedBytes, C::BigFreedNs],
@@ -936,7 +943,7 @@ unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
     unsafe fn realloc(&self, p: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         let started = (layout.size().max(size) >= BIG).then(std::time::Instant::now);
         // SAFETY: as above.
-        let q = unsafe { std::alloc::System.realloc(p, layout, size) };
+        let q = unsafe { Inner.realloc(p, layout, size) };
         if !q.is_null() {
             if let Some(started) = started {
                 big(

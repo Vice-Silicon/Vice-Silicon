@@ -323,6 +323,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -356,6 +365,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d1219ed1b7f229ee7104d281dd01d6802fe28bb6e95d292942c4daacdeb798c0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
 ]
 
 [[package]]
@@ -768,6 +786,7 @@ dependencies = [
  "memmap2",
  "tempfile",
  "tracing",
+ "victory-alloc",
  "victory-core",
  "victory-game",
  "victory-gpu",
@@ -776,6 +795,14 @@ dependencies = [
  "victory-pe",
  "victory-shader",
  "walkdir",
+]
+
+[[package]]
+name = "victory-alloc"
+version = "0.1.0"
+dependencies = [
+ "mimalloc",
+ "windows-sys",
 ]
 
 [[package]]
@@ -796,6 +823,7 @@ name = "victory-d3d12"
 version = "0.1.0"
 dependencies = [
  "tracing",
+ "victory-alloc",
  "victory-metal",
  "windows",
  "windows-core",
@@ -835,6 +863,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "victory-alloc",
  "victory-formats",
  "victory-game",
  "victory-gpu",
