@@ -156,6 +156,18 @@ pub(crate) fn create(
     }
     let Some((layer_format, _)) = path(desc.Format) else {
         eprintln!("victory-d3d12: no swap chain of {:?} on Metal", desc.Format);
+        if !cfg!(victory_present_kernel)
+            && matches!(
+                desc.Format,
+                DXGI_FORMAT_R8G8B8A8_UNORM
+                    | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                    | DXGI_FORMAT_R8G8B8A8_TYPELESS
+            )
+        {
+            eprintln!(
+                "victory-d3d12: this build has no present kernel, because Apple's Metal compiler (xcrun metal, from Xcode) was missing when it was built. Install Xcode and its Metal toolchain, then build again"
+            );
+        }
         return Err(invalid());
     };
     let (gpu, present) = (
