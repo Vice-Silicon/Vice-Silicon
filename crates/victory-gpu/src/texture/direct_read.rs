@@ -121,7 +121,7 @@ fn copy_with_fallback(dst: &mut [u8], src: *const u8, use_direct: bool) {
     if !use_direct || !try_copy(dst, src) {
         // On a fault the mapped read replaces the whole destination, including
         // any bytes written before the fault.
-        crate::host::copy_mapped(dst.as_mut_ptr(), src, dst.len(), false);
+        crate::host::copy_tracked_texture(dst, src);
     }
 }
 
