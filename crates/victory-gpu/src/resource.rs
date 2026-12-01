@@ -1017,6 +1017,9 @@ pub(crate) struct HostTexture {
     given_up: std::sync::atomic::AtomicBool,
     /// Its uploads from title memory (`crate::texture`), made on first use.
     pub(crate) staging: std::sync::Mutex<Option<std::sync::Arc<crate::texture::Staging>>>,
+    /// The immutable host layout for explicit texture readbacks, queried on first use.
+    pub(crate) readback_footprints:
+        std::sync::OnceLock<Option<std::sync::Arc<crate::texback::Footprints>>>,
     /// A depth texture's writable twin (`crate::twin`), made with its first
     /// unordered access view; `None` inside if it has none.
     pub(crate) twin: std::sync::OnceLock<Option<crate::twin::Twin>>,
@@ -1073,6 +1076,7 @@ impl HostTexture {
             heap_writable: false.into(),
             given_up: false.into(),
             staging: std::sync::Mutex::new(None),
+            readback_footprints: std::sync::OnceLock::new(),
             twin: std::sync::OnceLock::new(),
             flags: desc.Flags.0 as u32,
             bytes,
