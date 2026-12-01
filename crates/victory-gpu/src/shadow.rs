@@ -3813,7 +3813,7 @@ mod widened_bench;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::backend::HostGpu;
+    use crate::backend::{HostCommands, HostCompute, HostGpu};
 
     /// A shader's read mark of heap slot `slot` in the bitmap of shaders
     /// that use title memory (`memory`) or of the others.
@@ -4893,17 +4893,13 @@ void main(uint3 id : SV_DispatchThreadID) {
         let seed = 0x5000_0000u32;
         let dwords = (len / 4) as u32;
         let list = host.new_list().unwrap();
-        // SAFETY: an open list, our pipeline and a live buffer.
-        unsafe {
-            list.list.SetComputeRootSignature(&root);
-            list.list.SetPipelineState(&pso);
-            let constants = [dwords, seed];
-            list.list
-                .SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-            list.list.SetComputeRootUnorderedAccessView(1, writer_gpu);
-            list.list.Dispatch(dwords.div_ceil(64), 1, 1);
-            crate::backend::HostCommands::uav_barrier(&list);
-        }
+        let constants = [dwords, seed];
+        HostCompute::set_compute_root_signature(&list, &root);
+        HostCompute::set_pipeline_state(&list, &pso);
+        HostCompute::set_compute_constants(&list, 0, &constants, 0);
+        HostCompute::set_compute_uav(&list, 1, writer_gpu);
+        HostCompute::dispatch(&list, dwords.div_ceil(64), 1, 1);
+        HostCommands::uav_barrier(&list);
         list.keep(&root);
         list.keep(&pso);
         let writes = [(writer.clone(), start as usize + 4, len as usize)];

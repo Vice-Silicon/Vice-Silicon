@@ -1,5 +1,5 @@
 use super::*;
-use crate::backend::HostGpu;
+use crate::backend::{HostCompute, HostGpu};
 
 const COPY_LEN: usize = 2 * PAGE;
 const INITIAL: u8 = 0x19;
@@ -355,15 +355,10 @@ fn registered_physical_aliases_read_back_gpu_and_cpu_writes() {
     let writer = host.new_list().expect("record physical alias writer");
     a.refresh(&writer, starts[0] as u64, PAGE as u64);
     a.gpu_writes(&writer, starts[0] as u64, PAGE as u64, false);
-    // SAFETY: open list and live pipeline and guest shadow.
-    unsafe {
-        writer.list.SetComputeRootSignature(&write_root);
-        writer.list.SetPipelineState(&write_pipeline);
-        writer
-            .list
-            .SetComputeRootUnorderedAccessView(0, a.gpu(starts[0] as u64));
-        writer.list.Dispatch(1, 1, 1);
-    }
+    HostCompute::set_compute_root_signature(&writer, &write_root);
+    HostCompute::set_pipeline_state(&writer, &write_pipeline);
+    HostCompute::set_compute_uav(&writer, 0, a.gpu(starts[0] as u64));
+    HostCompute::dispatch(&writer, 1, 1, 1);
     writer.close();
     host.execute_sync(&[&writer], &[]);
     fill_title(starts[1] + 3, 1, 0xd8);
@@ -392,21 +387,14 @@ fn registered_physical_aliases_read_back_gpu_and_cpu_writes() {
     a.refresh(&reader, starts[0] as u64, PAGE as u64);
     b.refresh(&reader, starts[1] as u64, PAGE as u64);
     let (output, data) = host.shared_buffer(8).expect("readback buffer");
-    // SAFETY: open list and live pipeline, guest shadows and output buffer.
-    unsafe {
-        reader.list.SetComputeRootSignature(&read_root);
-        reader.list.SetPipelineState(&read_pipeline);
-        reader
-            .list
-            .SetComputeRootShaderResourceView(0, a.gpu(starts[0] as u64));
-        reader
-            .list
-            .SetComputeRootShaderResourceView(1, b.gpu(starts[1] as u64));
-        reader
-            .list
-            .SetComputeRootUnorderedAccessView(2, output.GetGPUVirtualAddress());
-        reader.list.Dispatch(1, 1, 1);
-    }
+    // SAFETY: output is a live committed buffer.
+    let output_gpu = unsafe { output.GetGPUVirtualAddress() };
+    HostCompute::set_compute_root_signature(&reader, &read_root);
+    HostCompute::set_pipeline_state(&reader, &read_pipeline);
+    HostCompute::set_compute_srv(&reader, 0, a.gpu(starts[0] as u64));
+    HostCompute::set_compute_srv(&reader, 1, b.gpu(starts[1] as u64));
+    HostCompute::set_compute_uav(&reader, 2, output_gpu);
+    HostCompute::dispatch(&reader, 1, 1, 1);
     reader.close();
     host.execute_sync(&[&reader], &[]);
     // SAFETY: both dwords are in the mapped buffer; the queue has completed.
