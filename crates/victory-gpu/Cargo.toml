@@ -16,6 +16,7 @@ tracing.workspace = true
 anyhow.workspace = true
 victory-formats.workspace = true
 victory-shader = { workspace = true, features = ["host"] }
+victory-metal.workspace = true
 
 [dev-dependencies]
 tracing-subscriber.workspace = true
