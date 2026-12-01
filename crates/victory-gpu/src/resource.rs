@@ -4886,30 +4886,34 @@ mod tests {
         assert_ne!(before, 0x800);
         // The upload list holds the texture until it is reset.
         assert!(std::sync::Arc::strong_count(&copy) > 2);
-        use windows::core::Interface;
-        let out_to = Location {
-            resource: readback.as_raw().cast_const().cast(),
-            kind: 1,
-            footprint: rows,
-        };
-        let out_from = Location {
-            resource: host_image.as_raw().cast_const().cast(),
-            kind: 0,
-            footprint: to.footprint,
-        };
-        // SAFETY: an open list, live resources, locations in the host layout.
-        unsafe {
-            back.list.ResourceBarrier(&[crate::host::transition(
+        {
+            use crate::backend::{
+                HostTextures, TextureCopyLocation, TextureFootprint, TextureState,
+            };
+            back.texture_barrier(
                 &host_image,
-                D3D12_RESOURCE_STATES(before as i32),
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            back.list.CopyTextureRegion(
-                (&raw const out_to).cast(),
+                TextureState(before),
+                TextureState::COPY_SOURCE,
+            );
+            back.copy_texture_region(
+                &TextureCopyLocation::PlacedFootprint {
+                    resource: &readback,
+                    footprint: TextureFootprint {
+                        offset: rows.offset,
+                        format: rows.format,
+                        width: rows.width,
+                        height: rows.height,
+                        depth: rows.depth,
+                        row_pitch: rows.row_pitch,
+                    },
+                },
                 0,
                 0,
                 0,
-                (&raw const out_from).cast(),
+                &TextureCopyLocation::Subresource {
+                    resource: &host_image,
+                    index: 0,
+                },
                 None,
             );
         }
@@ -5232,35 +5236,32 @@ mod tests {
                 }
             }
         }
+        use crate::backend::{HostTextures, TextureCopyLocation, TextureFootprint};
         let copy_into_source = |list: &crate::host::HostList, offset: u64| {
-            // SAFETY: borrowed COM pointers live through CopyTextureRegion.
-            unsafe {
-                let dst = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&written),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        SubresourceIndex: 0,
+            // SAFETY: live D3D12 resource description query.
+            let format = unsafe { written.GetDesc().Format.0 as u32 };
+            crate::list::ensure_state(list, source, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
+            list.copy_texture_region(
+                &TextureCopyLocation::Subresource {
+                    resource: &written,
+                    index: 0,
+                },
+                0,
+                0,
+                0,
+                &TextureCopyLocation::PlacedFootprint {
+                    resource: &upload,
+                    footprint: TextureFootprint {
+                        offset,
+                        format,
+                        width: 4,
+                        height: 4,
+                        depth: 1,
+                        row_pitch: 256,
                     },
-                };
-                let src = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&upload),
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                            Offset: offset,
-                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                                Format: written.GetDesc().Format,
-                                Width: 4,
-                                Height: 4,
-                                Depth: 1,
-                                RowPitch: 256,
-                            },
-                        },
-                    },
-                };
-                crate::list::ensure_state(list, source, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
-                list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
-            }
+                },
+                None,
+            );
         };
 
         let seed = host.new_list().unwrap();
@@ -5308,33 +5309,29 @@ mod tests {
         assert!(crate::texture::alias_copy(&list, source, view));
 
         crate::list::ensure_state(&list, view, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
-        // SAFETY: open list; valid readback footprint for 16x16 BC1 texture.
-        unsafe {
-            let dst = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&readback),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: sampled.GetDesc().Format,
-                            Width: 16,
-                            Height: 16,
-                            Depth: 1,
-                            RowPitch: 256,
-                        },
-                    },
+        // SAFETY: live D3D12 resource description query.
+        let sampled_format = unsafe { sampled.GetDesc().Format.0 as u32 };
+        list.copy_texture_region(
+            &TextureCopyLocation::PlacedFootprint {
+                resource: &readback,
+                footprint: TextureFootprint {
+                    offset: 0,
+                    format: sampled_format,
+                    width: 16,
+                    height: 16,
+                    depth: 1,
+                    row_pitch: 256,
                 },
-            };
-            let src = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&sampled),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: 0,
-                },
-            };
-            list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
-        }
+            },
+            0,
+            0,
+            0,
+            &TextureCopyLocation::Subresource {
+                resource: &sampled,
+                index: 0,
+            },
+            None,
+        );
         list.close();
         host.execute(&[&list]);
 
