@@ -971,12 +971,7 @@ pub(crate) fn draw(
         }
         // Tables are read through their address, not the binding.
         used.push((buffer, USAGE_READ));
-        for &r in slots
-            .resources
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-        {
+        for r in slots.resources.all() {
             if r != 0 && seen.insert(r) {
                 used.push((r, USAGE_READ | USAGE_WRITE | USAGE_SAMPLE));
             }
