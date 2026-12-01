@@ -552,6 +552,13 @@ struct Inner {
     /// `textures`, flat, with what each submission's walk found of them
     /// (`VICTORY_HEAP_WALK_CACHE=1`, [`Walk`]).
     walk: Option<Walk>,
+    /// With `VICTORY_SLOT_GROUP=check` only (`crate::slot_group`): per slot,
+    /// its changes by who made them: the title's views ([`Viewed::set`] from
+    /// `HostHeap::mirror`), the host's ([`Viewed::set_by_host`]: `make_null`,
+    /// `evict`), and releases ([`Inner::forget`], [`Inner::forget_copy`]).
+    /// Read under this lock, so a slot rewritten between two reads is told
+    /// exactly from an error.
+    slot_writes: Option<HashMap<u32, [u64; 3], Hashing>>,
 }
 
 /// Whether the heaps keep their textures' walk between submissions
@@ -714,7 +721,38 @@ impl Inner {
             unordered: fast.then(UnorderedIndex::new),
             disjoint_spans,
             walk: walk_cache_on().then(Walk::default),
+            slot_writes: crate::slot_group::check()
+                .then(|| HashMap::with_hasher(Hashing::new(quick_maps))),
         }
+    }
+}
+
+impl Inner {
+    /// Slot `index` changed, by `who` ([`Inner::slot_writes`]).
+    fn wrote(&mut self, index: u32, who: usize) {
+        if let Some(writes) = &mut self.slot_writes {
+            writes.entry(index).or_default()[who] += 1;
+        }
+    }
+
+    /// Slot `index` is set (`set`) or cleared, by `who`: counted only if it
+    /// changes. Returns at once while `VICTORY_SLOT_GROUP=check` is off, so
+    /// unset and `=1` pay no lookup in `slots` under this lock.
+    fn wrote_change(&mut self, index: u32, who: usize, set: bool) {
+        if self.slot_writes.is_none() {
+            return;
+        }
+        if set || self.slots.contains_key(&index) {
+            self.wrote(index, who);
+        }
+    }
+
+    /// Slot `index`'s changes so far ([`Inner::slot_writes`]).
+    fn writes(&self, index: u32) -> [u64; 3] {
+        self.slot_writes
+            .as_ref()
+            .and_then(|w| w.get(&index).copied())
+            .unwrap_or_default()
     }
 }
 
@@ -933,6 +971,7 @@ impl Inner {
         let (mut unordered_changed, mut hulls_changed) = (false, false);
         for slot in stale {
             if let Some(old) = self.slots.remove(&slot) {
+                self.wrote(slot, 2);
                 let (u, h) = self.count(Some(slot), &old, false);
                 unordered_changed |= u;
                 hulls_changed |= h;
@@ -953,7 +992,9 @@ impl Inner {
                 FORGOTTEN[1].fetch_add(slots.len() as u64, Relaxed);
             }
             for index in slots {
-                self.slots.remove(&index);
+                if self.slots.remove(&index).is_some() {
+                    self.wrote(index, 2);
+                }
             }
         }
     }
@@ -963,6 +1004,16 @@ impl Viewed {
     /// Title slot `index` now holds `view` (none: no view), made on the
     /// host (`made`) or left without a host view.
     pub(crate) fn set(&self, index: u32, view: Option<&View>, made: bool) {
+        self.set_from(index, view, made, 0);
+    }
+
+    /// [`Viewed::set`] by the host itself (`make_null`, `evict`), counted
+    /// apart from the title's views (`Inner::slot_writes`).
+    pub(crate) fn set_by_host(&self, index: u32, view: Option<&View>, made: bool) {
+        self.set_from(index, view, made, 1);
+    }
+
+    fn set_from(&self, index: u32, view: Option<&View>, made: bool, who: usize) {
         let seen = view.and_then(|v| if made { seen(v) } else { Some(Seen::Left(left_kind(v))) });
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(next) = &seen
@@ -973,6 +1024,9 @@ impl Viewed {
         {
             return;
         }
+        // Counted only when the slot changes: an unchanged set must not
+        // explain a difference `VICTORY_SLOT_GROUP=check` finds.
+        inner.wrote_change(index, who, seen.is_some());
         let (mut unordered_changed, mut hulls_changed) = (false, false);
         if let Some(old) = inner.slots.remove(&index) {
             let (u, h) = inner.count(Some(index), &old, false);
@@ -1058,6 +1112,9 @@ impl Viewed {
             {
                 continue;
             }
+            // `VICTORY_SLOT_GROUP=check`: a heap sync's change counts as the
+            // host's, like `set_by_host` (`Inner::slot_writes`).
+            inner.wrote_change(index, 1, entry.is_some());
             if let Some(old) = inner.slots.remove(&index) {
                 let (u, h) = inner.count(Some(index), &old, false);
                 unordered_changed |= u;
@@ -1553,8 +1610,47 @@ pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize, 
 pub(crate) fn refresh_slots(
     viewed: &Viewed,
     indices: &[u32],
-    mut add: impl FnMut(&Arc<Shadow>, usize, usize),
+    add: impl FnMut(&Arc<Shadow>, usize, usize),
 ) {
+    refresh_slots_recording(viewed, indices, add, None);
+}
+
+/// What a slot holds for a lookup: its buffer view's copy, address and
+/// bytes, or `None` (no buffer view).
+pub(crate) type SlotKey = Option<(usize, u64, u64)>;
+
+fn slot_key(seen: Option<&Seen>) -> SlotKey {
+    match seen {
+        Some(Seen::Buffer(shadow, address, len, _)) => {
+            Some((Arc::as_ptr(shadow) as usize, *address, *len))
+        }
+        _ => None,
+    }
+}
+
+/// [`refresh_slots`], also recording into `record` each slot's
+/// [`SlotKey`] and its changes so far ([`Inner::slot_writes`]), read under
+/// the same take of the lock (`VICTORY_SLOT_GROUP=check`).
+pub(crate) fn refresh_slots_recording(
+    viewed: &Viewed,
+    indices: &[u32],
+    mut add: impl FnMut(&Arc<Shadow>, usize, usize),
+    record: Option<&mut Vec<(u32, SlotKey, [u64; 3])>>,
+) {
+    if let Some(record) = record {
+        let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for &index in indices {
+            let seen = inner.slots.get(&index);
+            record.push((index, slot_key(seen), inner.writes(index)));
+            let Some(Seen::Buffer(shadow, address, len, _)) = seen else {
+                continue;
+            };
+            if !shadow.clean() && !crate::watch::clean_bit(shadow.dirty_bit()) {
+                add(shadow, *address as usize, *len as usize);
+            }
+        }
+        return;
+    }
     let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
     for index in indices {
         let Some(Seen::Buffer(shadow, address, len, _)) = inner.slots.get(index) else {
@@ -1563,6 +1659,21 @@ pub(crate) fn refresh_slots(
         if !shadow.clean() && !crate::watch::clean_bit(shadow.dirty_bit()) {
             add(shadow, *address as usize, *len as usize);
         }
+    }
+}
+
+/// `VICTORY_SLOT_GROUP=check`: the slots of `recorded` read again under
+/// one take, each compared with what its earlier read saw. For each slot,
+/// `seen` gets whether it differs and the slot's changes
+/// ([`Inner::slot_writes`]) then and now.
+pub(crate) fn compare_slots(
+    viewed: &Viewed,
+    recorded: &[(u32, SlotKey, [u64; 3])],
+    mut seen: impl FnMut(bool, [u64; 3], [u64; 3]),
+) {
+    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
+    for &(index, then, writes) in recorded {
+        seen(slot_key(inner.slots.get(&index)) != then, writes, inner.writes(index));
     }
 }
 

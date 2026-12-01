@@ -1189,7 +1189,7 @@ impl HostHeap {
         self.set_mark(index, None);
         self.note_address(index, None);
         if index < self.count {
-            self.viewed.set(index, None, false);
+            self.viewed.set_by_host(index, None, false);
         }
     }
 
@@ -2857,7 +2857,7 @@ impl HostHeap {
             }
             self.keep(index, None);
             if index < self.count {
-                self.viewed.set(index, view.as_deref(), false);
+                self.viewed.set_by_host(index, view.as_deref(), false);
                 crate::shadow::forget_read(index);
                 if view.as_deref().is_some_and(is_unordered_texture) {
                     self.nulled_unordered.lock().unwrap_or_else(|e| e.into_inner()).push(index);
