@@ -8,6 +8,7 @@
 //! signature is version 1.1 with no flags, as Microsoft's compilers build
 //! it from an HLSL root signature string.
 
+use crate::backend::HostPipelines;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -76,7 +77,7 @@ pub(crate) fn pipeline(
     flags: u32,
     params: &[Param],
 ) -> Result<(ID3D12RootSignature, ID3D12PipelineState)> {
-    let device = &crate::host::host().ok_or_else(Error::empty)?.device;
+    let host = crate::host::host().ok_or_else(Error::empty)?;
     let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
     // SAFETY: the source and names live through the call; out pointers ours.
     let compiled = unsafe {
@@ -108,18 +109,16 @@ pub(crate) fn pipeline(
         return Err(e);
     }
     let code = code.ok_or_else(Error::empty)?;
-    let root = root_signature(device, params)?;
-    // SAFETY: the bytecode and the root signature live through the call.
-    let pso = unsafe {
-        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
-            CS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: code.GetBufferPointer(),
-                BytecodeLength: code.GetBufferSize(),
-            },
-            ..Default::default()
-        })
-    }?;
+    let rs_blob = serialize_root_signature(params)?;
+    // SAFETY: `rs_blob` and `code` own their serialized byte slices.
+    let (rs_bytes, cs_bytes) = unsafe {
+        (
+            std::slice::from_raw_parts(rs_blob.GetBufferPointer().cast::<u8>(), rs_blob.GetBufferSize()),
+            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize()),
+        )
+    };
+    let root = host.create_root_signature(rs_bytes)?;
+    let pso = host.create_compute_pipeline(&root, cs_bytes)?;
     // A pass of ours, by the name it was compiled under: what a frame
     // replay's reports call it (`VICTORY_RECORD`).
     // SAFETY: the caller's name, a string that ends with a NUL.
@@ -128,6 +127,16 @@ pub(crate) fn pipeline(
 }
 
 pub(crate) fn root_signature(device: &ID3D12Device, params: &[Param]) -> Result<ID3D12RootSignature> {
+    let blob = serialize_root_signature(params)?;
+    // SAFETY: `blob` owns its serialized root signature bytes.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+    };
+    // SAFETY: `bytes` is a valid serialized root signature.
+    unsafe { device.CreateRootSignature(0, bytes) }
+}
+
+fn serialize_root_signature(params: &[Param]) -> Result<ID3DBlob> {
     let ranges: Vec<Vec<D3D12_DESCRIPTOR_RANGE1>> = params
         .iter()
         .map(|p| match p {
@@ -218,8 +227,6 @@ pub(crate) fn root_signature(device: &ID3D12Device, params: &[Param]) -> Result<
             return Err(e);
         }
         let blob = blob.ok_or_else(Error::empty)?;
-        let bytes =
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        device.CreateRootSignature(0, bytes)
+        Ok(blob)
     }
 }

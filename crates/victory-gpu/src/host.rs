@@ -5,7 +5,9 @@
 //! overlap them with per-submission fences once more than clears run.
 
 mod calls;
+mod descriptors;
 mod flight;
+mod pipelines;
 #[cfg(test)]
 mod present_probe;
 pub(crate) mod same_copy;
@@ -19,9 +21,9 @@ use std::time::{Duration, Instant};
 
 use crate::backend::{
     BackendKind, BufferState, ClearRect, HostBackend, HostCommands, HostCompute, HostExecution,
-    HostGpu, HostGraphics, HostMemory, HostPipelines, HostPresent, HostRect, HostRenderTargets,
-    HostTextures, IndexBufferView, TextureBox, TextureCopyLocation, TextureState, TitleBuffer,
-    VertexBufferView, Viewport,
+    HostGpu, HostGraphics, HostGraphicsBindings, HostMemory, HostPresent, HostRect,
+    HostRenderTargets, HostTextures, IndexBufferView, TextureBox, TextureCopyLocation,
+    TextureState, TitleBuffer, VertexBufferView, Viewport,
 };
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -487,6 +489,236 @@ impl PhaseClock {
 /// (counted in nanoseconds: a phase between two lists is often less than one).
 fn take_phases() -> [u64; PHASE_NAMES.len()] {
     PREP_PHASES.each_ref().map(|c| c.swap(0, Ordering::Relaxed) / 1000)
+}
+
+/// `(VICTORY_INPLACE_MARKED_ONLY, VICTORY_INPLACE_MARKED_WIDENED)` from
+/// their values: both off when unset; `VICTORY_INPLACE_MARKED_WIDENED=1`
+/// turns the first on too unless it is set (`0` keeps it off, and then the
+/// second does nothing).
+fn marked_in_place_switches(
+    only: Option<&std::ffi::OsStr>,
+    widened: Option<&std::ffi::OsStr>,
+) -> (bool, bool) {
+    let widened = crate::switch::value_is_on(widened);
+    let only = match only {
+        Some(_) => crate::switch::value_is_on(only),
+        None => widened,
+    };
+    (only, widened && only)
+}
+
+/// [`marked_in_place_switches`] from the environment, read once.
+fn marked_in_place() -> (bool, bool) {
+    static ON: OnceLock<(bool, bool)> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = marked_in_place_switches(
+            std::env::var_os("VICTORY_INPLACE_MARKED_ONLY").as_deref(),
+            std::env::var_os("VICTORY_INPLACE_MARKED_WIDENED").as_deref(),
+        );
+        match on {
+            (true, true) => tracing::info!(
+                "shaders' writes declared over in-place memory are left to the pages they marked, over copies with widened views too (VICTORY_INPLACE_MARKED_WIDENED=1)"
+            ),
+            (true, false) => tracing::info!(
+                "shaders' writes declared over in-place memory are left to the pages they marked (VICTORY_INPLACE_MARKED_ONLY=1)"
+            ),
+            _ => {}
+        }
+        on
+    })
+}
+
+/// [`marked_in_place`], for tests.
+#[cfg(test)]
+pub(crate) fn marked_in_place_for_test() -> (bool, bool) {
+    marked_in_place()
+}
+
+/// Whether shaders' writes declared over in-place title memory mark the
+/// trackers over the range (textures' staging, other copies of its pages)
+/// changed only over the pages shaders marked, where every declaration of
+/// the range in the submission was marked (`VICTORY_INPLACE_MARKED_ONLY=1`,
+/// off by default).
+fn marked_in_place_only() -> bool {
+    marked_in_place().0
+}
+
+/// Whether in-place ranges over a copy with widened views are left to their
+/// marks too (`VICTORY_INPLACE_MARKED_WIDENED=1`, off by default; it turns
+/// [`marked_in_place_only`] on unless that is set): the marked copy-back
+/// refreshes the widened views over the marked pages
+/// ([`crate::shadow::Shadow::copy_back_marked`]).
+fn marked_in_place_widened() -> bool {
+    marked_in_place().1
+}
+
+/// Why shaders' writes declared over in-place memory mark the whole range at
+/// the landing instead of only the pages they marked ([`whole_why`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Whole {
+    /// `VICTORY_INPLACE_MARKED_ONLY` is off.
+    NoMarks = 0,
+    /// A declaration of the range was not marked (a host clear, a root view
+    /// with no heap view, a title copy on the GPU).
+    Unmarked = 1,
+    /// Withheld (shaders that read title memory with no copy missed).
+    Withheld = 2,
+    /// The copy has widened views (`VICTORY_INPLACE_MARKED_WIDENED=1` leaves
+    /// those to their marks).
+    Widened = 3,
+}
+
+const WHOLE_NAMES: [&str; 4] = [
+    "switch off",
+    "a declaration not marked",
+    "withheld",
+    "widened views over the copy",
+];
+
+/// For a declared range over in-place memory: `None` when it is left to the
+/// pages shaders marked, else why it is marked whole. `marks_on`:
+/// `VICTORY_INPLACE_MARKED_ONLY` is on; `marked`: every declaration of the
+/// range was marked; `goes_back`: it is not withheld; `widened`: the copy
+/// has widened views; `widened_ok`: `VICTORY_INPLACE_MARKED_WIDENED=1`.
+pub(crate) fn whole_why(
+    marks_on: bool,
+    marked: bool,
+    goes_back: bool,
+    widened: bool,
+    widened_ok: bool,
+) -> Option<Whole> {
+    if !marks_on {
+        Some(Whole::NoMarks)
+    } else if !marked {
+        Some(Whole::Unmarked)
+    } else if !goes_back {
+        Some(Whole::Withheld)
+    } else if widened && !widened_ok {
+        Some(Whole::Widened)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn declared_in_place_ranges_go_to_their_marks_unless_something_says_whole() {
+    // marks on, every declaration marked, goes back, widened, widened ok
+    assert_eq!(
+        whole_why(false, true, true, false, false),
+        Some(Whole::NoMarks)
+    );
+    assert_eq!(
+        whole_why(true, false, true, false, true),
+        Some(Whole::Unmarked)
+    );
+    assert_eq!(
+        whole_why(true, true, false, false, true),
+        Some(Whole::Withheld)
+    );
+    assert_eq!(
+        whole_why(true, true, true, true, false),
+        Some(Whole::Widened)
+    );
+    assert_eq!(
+        whole_why(true, true, true, true, true),
+        None,
+        "VICTORY_INPLACE_MARKED_WIDENED=1"
+    );
+    assert_eq!(whole_why(true, true, true, false, false), None);
+}
+
+#[cfg(test)]
+#[test]
+fn the_marked_in_place_switches_are_off_unless_set() {
+    use std::ffi::OsStr;
+    let s = |v: &'static str| Some(OsStr::new(v));
+    assert_eq!(marked_in_place_switches(None, None), (false, false));
+    assert_eq!(marked_in_place_switches(s("1"), None), (true, false));
+    assert_eq!(marked_in_place_switches(s("0"), None), (false, false));
+    assert_eq!(
+        marked_in_place_switches(None, s("1")),
+        (true, true),
+        "widened turns marked-only on"
+    );
+    assert_eq!(marked_in_place_switches(s("1"), s("1")), (true, true));
+    assert_eq!(
+        marked_in_place_switches(s("0"), s("1")),
+        (false, false),
+        "marked-only off wins"
+    );
+    assert_eq!(marked_in_place_switches(s("1"), s("0")), (true, false));
+}
+
+/// Declared in-place ranges since the last report: bytes left to their
+/// marks, bytes marked whole by [`Whole`], and the ranges marked whole
+/// (address, length) with their landings and why.
+static IN_PLACE_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static IN_PLACE_WHOLE: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+type WholeRanges = std::collections::BTreeMap<(usize, usize), (u64, u8)>;
+static IN_PLACE_WHOLE_RANGES: Mutex<WholeRanges> = Mutex::new(std::collections::BTreeMap::new());
+
+fn note_in_place_whole(why: Whole, address: usize, len: usize) {
+    IN_PLACE_WHOLE[why as usize].fetch_add(len as u64, Ordering::Relaxed);
+    let mut ranges = IN_PLACE_WHOLE_RANGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if ranges.len() < 4096 || ranges.contains_key(&(address, len)) {
+        let e = ranges.entry((address, len)).or_insert((0, why as u8));
+        e.0 += 1;
+        e.1 = why as u8;
+    }
+}
+
+/// The frame report's line on shaders' writes declared over in-place
+/// memory, per frame over `frames` frames: MB left to their marks, MB
+/// marked whole by why, and the largest ranges marked whole.
+pub(crate) fn log_in_place_whole(frames: f64) {
+    let left = IN_PLACE_LEFT.swap(0, Ordering::Relaxed);
+    let bytes = IN_PLACE_WHOLE
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed));
+    let ranges = std::mem::take(
+        &mut *IN_PLACE_WHOLE_RANGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
+    if left == 0 && bytes.iter().all(|&b| b == 0) {
+        return;
+    }
+    let mut largest: Vec<((usize, usize), (u64, u8))> = ranges.into_iter().collect();
+    largest.sort_by_key(|&((_, len), (n, _))| std::cmp::Reverse(len as u64 * n));
+    let largest: Vec<String> = largest
+        .iter()
+        .take(6)
+        .map(|&((at, len), (n, why))| {
+            format!(
+                "{at:#x}+{:.1} MB {:.1}x ({})",
+                len as f64 / 1e6,
+                n as f64 / frames,
+                WHOLE_NAMES[usize::from(why)]
+            )
+        })
+        .collect();
+    let parts: Vec<String> = WHOLE_NAMES
+        .iter()
+        .zip(bytes)
+        .map(|(name, b)| format!("{name} {:.1}", b as f64 / 1e6 / frames))
+        .collect();
+    tracing::info!(
+        "shaders' writes declared over in-place memory per frame: {:.1} MB left to the pages they marked; \
+         MB marked whole at the landing by why: {} (VICTORY_INPLACE_MARKED_ONLY {}, VICTORY_INPLACE_MARKED_WIDENED {}); largest: {}",
+        left as f64 / 1e6 / frames,
+        parts.join(", "),
+        if marked_in_place_only() { "on" } else { "off" },
+        if marked_in_place_widened() {
+            "on"
+        } else {
+            "off"
+        },
+        largest.join(", ")
+    );
 }
 
 /// What the runtime does when the host GPU fails for good: report it like a
@@ -3655,6 +3887,9 @@ impl Host {
             .collect();
         crate::memory::note_submission(missed.contains(&true));
         let withholding = crate::memory::withholding();
+        // Whether every declaration of each range was marked (its shaders
+        // mark the pages they write through it).
+        let mut marked_only: Vec<bool> = Vec::new();
         for (list, &missed) in runs.iter().zip(&missed) {
             let deferred = list.deferred();
             if !deferred.has_gpu_writes {
@@ -3662,15 +3897,19 @@ impl Host {
             }
             let missed = missed || withholding && !deferred.missed.is_empty();
             for step in &deferred.copies {
-                if let Step::GpuWrite(shadow, address, len, _, memory) = step {
+                if let Step::GpuWrite(shadow, address, len, marked, memory) = step {
                     let key = (std::sync::Arc::as_ptr(shadow) as usize, *address, *len);
                     // A range both kinds declare is withheld whole.
                     let goes_back = !(missed && *memory);
                     match index.get(&key) {
-                        Some(&i) => back[i].3 &= goes_back,
+                        Some(&i) => {
+                            back[i].3 &= goes_back;
+                            marked_only[i] &= *marked;
+                        }
                         None => {
                             index.insert(key, back.len());
                             back.push((shadow.clone(), *address, *len, goes_back));
+                            marked_only.push(*marked);
                         }
                     }
                 }
@@ -3720,6 +3959,45 @@ impl Host {
                     "lanes gave up waiting for a 64-bit atomic's lock and went on without it, so their updates may be lost (#240)"
                 );
             }
+        }
+        // In-place memory: a declared range "goes back" by marking every
+        // tracker over it changed (textures' staging, other copies of its
+        // pages: nothing can tell what shaders wrote there), and by
+        // refreshing every widened view over it, so whatever reads a big
+        // declared range was brought up again after every submission. Where
+        // every declaration of the range was marked, the marked pages
+        // (`copy_back_marks` above, which refreshes the widened views over
+        // them too) are what shaders wrote: with
+        // `VICTORY_INPLACE_MARKED_ONLY=1` only those are marked. A copy with
+        // widened views keeps its whole ranges unless
+        // `VICTORY_INPLACE_MARKED_WIDENED=1`. Why the others are marked
+        // whole is counted ([`log_in_place_whole`]).
+        {
+            let (marks_on, widened_ok) = (marked_in_place_only(), marked_in_place_widened());
+            let mut i = 0;
+            back.retain(|(shadow, address, len, goes_back)| {
+                let marked = marked_only[i];
+                i += 1;
+                if !shadow.is_aliased() {
+                    return true;
+                }
+                match whole_why(
+                    marks_on,
+                    marked,
+                    *goes_back,
+                    shadow.has_widened(),
+                    widened_ok,
+                ) {
+                    None => {
+                        IN_PLACE_LEFT.fetch_add(*len as u64, Ordering::Relaxed);
+                        false
+                    }
+                    Some(why) => {
+                        note_in_place_whole(why, *address, *len);
+                        true
+                    }
+                }
+            });
         }
         let total_back_bytes: usize = back.iter().filter(|b| b.3).map(|b| b.2).sum();
         if crate::shadow::parallel_copies_enabled()
@@ -6206,7 +6484,7 @@ impl HostList {
         // its lock (`bindless::refresh_slots`); done before any other step,
         // so the batch sees them in list order.
         let mut slot_run: Option<&std::sync::Arc<crate::bindless::Viewed>> = None;
-        let mut slot_indices: Vec<u32> = Vec::new();
+        let mut slot_indices = std::mem::take(&mut batch.slot_indices);
         let mut locks_saved = 0;
         let mut flush_slots = |run: &mut Option<&std::sync::Arc<crate::bindless::Viewed>>,
                                indices: &mut Vec<u32>,
@@ -6423,6 +6701,7 @@ impl HostList {
             }
         }
         flush_slots(&mut slot_run, &mut slot_indices, batch);
+        batch.slot_indices = slot_indices;
         if locks_saved > 0 {
             SLOT_LOCKS_SAVED.fetch_add(locks_saved, Ordering::Relaxed);
         }
@@ -6590,6 +6869,7 @@ struct BatchBuffers {
     heaps_seen: Vec<(usize, u64)>,
     memories_seen: Vec<(usize, u64)>,
     slots_seen: SlotSet,
+    slot_indices: Vec<u32>,
     deferred_gpu_writes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool)>,
 }
 
@@ -6625,6 +6905,8 @@ struct Batch {
     /// Table slots (`(viewed_ptr, index)`) already asked since the last
     /// title write or copy ([`slot_once`]).
     slots_seen: SlotSet,
+    /// Scratch reused by the consecutive table-slot runs of each list.
+    slot_indices: Vec<u32>,
     /// The constant ranges the submission's passes read through tables so
     /// far: a title copy into one reaches passes recorded before it.
     constants: crate::rewritten::Reads,
@@ -6654,6 +6936,7 @@ impl Drop for Batch {
             && self.pending.capacity() == 0
             && self.heaps_seen.capacity() == 0
             && self.memories_seen.capacity() == 0
+            && self.slot_indices.capacity() == 0
         {
             return;
         }
@@ -6668,6 +6951,7 @@ impl Drop for Batch {
                 heaps_seen: std::mem::take(&mut self.heaps_seen),
                 memories_seen: std::mem::take(&mut self.memories_seen),
                 slots_seen: std::mem::take(&mut self.slots_seen),
+                slot_indices: std::mem::take(&mut self.slot_indices),
                 deferred_gpu_writes: std::mem::take(&mut self.deferred_gpu_writes),
             });
         }
@@ -6690,6 +6974,7 @@ impl Batch {
             heaps_seen: buffers.heaps_seen,
             memories_seen: buffers.memories_seen,
             slots_seen: buffers.slots_seen,
+            slot_indices: buffers.slot_indices,
             constants: Default::default(),
             deferred_gpu_writes: buffers.deferred_gpu_writes,
         }
@@ -7107,6 +7392,21 @@ fn taken(from: usize, to: usize, memory: (usize, usize)) -> (usize, usize) {
 /// its copy has failed (asked before each, the world's 80 copies per frame
 /// cost 60 ms).
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    copy_mapped_inner(dst, src, len, title_dst, false);
+}
+
+/// Reads a mapped span of a tracked texture into scratch memory at submission.
+pub(crate) fn copy_tracked_texture(dst: &mut [u8], src: *const u8) {
+    copy_mapped_inner(dst.as_mut_ptr(), src, dst.len(), false, true);
+}
+
+fn copy_mapped_inner(
+    dst: *mut u8,
+    src: *const u8,
+    len: usize,
+    title_dst: bool,
+    _tracked_texture: bool,
+) {
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
@@ -7127,10 +7427,13 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     let moved = std::time::Instant::now();
     let whole = read(src, dst, len);
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(
-        crate::copystat::C::MoveUs,
-        moved.elapsed().as_micros() as u64,
-    );
+    {
+        let elapsed_us = moved.elapsed().as_micros() as u64;
+        crate::copystat::add(crate::copystat::C::MoveUs, elapsed_us);
+        if _tracked_texture {
+            crate::copystat::texture_read(len, elapsed_us, whole);
+        }
+    }
     if whole {
         return;
     }
@@ -7721,35 +8024,6 @@ impl HostMemory for Host {
     }
 }
 
-impl HostPipelines for Host {
-    type RootSignature = ID3D12RootSignature;
-    type PipelineState = ID3D12PipelineState;
-    type PipelineError = windows::core::Error;
-
-    fn create_root_signature(&self, blob: &[u8]) -> windows::core::Result<ID3D12RootSignature> {
-        // SAFETY: `blob` contains serialized root signature bytes or embedded container bytes.
-        unsafe { self.device.CreateRootSignature(0, blob) }
-    }
-
-    fn create_compute_pipeline(
-        &self,
-        root: &ID3D12RootSignature,
-        bytecode: &[u8],
-    ) -> windows::core::Result<ID3D12PipelineState> {
-        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            // SAFETY: a borrowed pointer the description never releases.
-            pRootSignature: unsafe { std::mem::transmute_copy(root) },
-            CS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: bytecode.as_ptr().cast(),
-                BytecodeLength: bytecode.len(),
-            },
-            ..Default::default()
-        };
-        // SAFETY: `desc` points to `root` and `bytecode` for the duration of the call.
-        unsafe { self.device.CreateComputePipelineState(&desc) }
-    }
-}
-
 impl HostPresent for Host {
     type Texture = ID3D12Resource;
 
@@ -8313,6 +8587,52 @@ impl HostExecution for HostList {
     }
 }
 
+impl HostGraphicsBindings for HostList {
+    type RootSignature = ID3D12RootSignature;
+    type GpuView = D3D12_GPU_DESCRIPTOR_HANDLE;
+
+    fn set_graphics_root_signature(&self, root: &ID3D12RootSignature) {
+        // SAFETY: an open command list and a live root signature.
+        unsafe { self.list.SetGraphicsRootSignature(root) };
+    }
+
+    fn set_graphics_constants(&self, slot: u32, words: &[u32], offset: u32) {
+        if words.is_empty() {
+            return;
+        }
+        // SAFETY: an open command list and `words` covers `words.len()` dwords.
+        unsafe {
+            self.list
+                .SetGraphicsRoot32BitConstants(slot, words.len() as u32, words.as_ptr().cast(), offset);
+        }
+    }
+
+    fn set_graphics_cbv(&self, slot: u32, gpu_address: u64) {
+        // SAFETY: an open command list and a live host GPU buffer address.
+        unsafe { self.list.SetGraphicsRootConstantBufferView(slot, gpu_address) };
+    }
+
+    fn set_graphics_srv(&self, slot: u32, gpu_address: u64) {
+        // SAFETY: an open command list and a live host GPU buffer address.
+        unsafe { self.list.SetGraphicsRootShaderResourceView(slot, gpu_address) };
+    }
+
+    fn set_graphics_uav(&self, slot: u32, gpu_address: u64) {
+        // SAFETY: an open command list and a live host GPU buffer address.
+        unsafe { self.list.SetGraphicsRootUnorderedAccessView(slot, gpu_address) };
+    }
+
+    fn set_graphics_descriptor_table(&self, slot: u32, base: &D3D12_GPU_DESCRIPTOR_HANDLE) {
+        // SAFETY: an open command list and a live shader-visible descriptor handle.
+        unsafe { self.list.SetGraphicsRootDescriptorTable(slot, *base) };
+    }
+
+    fn set_compute_descriptor_table(&self, slot: u32, base: &D3D12_GPU_DESCRIPTOR_HANDLE) {
+        // SAFETY: an open command list and a live shader-visible descriptor handle.
+        unsafe { self.list.SetComputeRootDescriptorTable(slot, *base) };
+    }
+}
+
 impl Host {
     /// An unmapped `D3D12_HEAP_TYPE_READBACK` buffer of `size` bytes in
     /// `D3D12_RESOURCE_STATE_COPY_DEST`.
@@ -8552,6 +8872,7 @@ impl Meter {
         self.frames += 1;
         crate::memory::log_frame();
         crate::rewritten::frame();
+        crate::watch::frame_end();
         #[cfg(feature = "diagnostics")]
         crate::watch::frame_done();
         let next = FrameWindow {
@@ -8653,6 +8974,9 @@ impl Meter {
             crate::twin::log(report_frames);
             crate::census::log(report_frames);
             crate::draw::table_memo_line(report_frames);
+            if let Some(line) = crate::list::defer_line(report_frames) {
+                tracing::info!("{line}");
+            }
             // How long the threads that ran held work were held by it: a
             // title thread waits there instead of going on with its frame.
             let ms = |us: u64| us as f64 / 1e3 / report_frames;
@@ -8718,6 +9042,7 @@ impl Meter {
             #[cfg(windows)]
             crate::descriptor::log_sync(report_frames);
             crate::shadow::log_refreshed(report_frames);
+            log_in_place_whole(report_frames);
             crate::tiled::log_made(report_frames);
             crate::alias::log_unaliased();
             {
@@ -10444,6 +10769,13 @@ mod batch {
         batch.pending.insert(0x1234_5678, 0);
         batch.extents.flushed(0x1234_5678, 0x1000, 0x2000);
         let cap = batch.pending.capacity();
+        let viewed = Arc::new(crate::bindless::Viewed::new(false));
+        super::HostList::run_steps(&mut batch, &[super::Step::Slot(viewed.clone(), 0)]);
+        assert!(batch.slot_indices.capacity() > 0);
+        let slots = batch.slot_indices.as_ptr();
+        super::HostList::run_steps(&mut batch, &[super::Step::Slot(viewed, 1)]);
+        assert_eq!(batch.slot_indices.as_ptr(), slots);
+        assert!(batch.slot_indices.is_empty());
         drop(batch);
 
         let recycled = Batch::take();
@@ -10451,6 +10783,7 @@ mod batch {
         assert!(recycled.current.is_empty());
         assert!(recycled.refreshes.is_empty());
         assert!(recycled.pending.capacity() >= cap);
+        assert!(recycled.slot_indices.is_empty());
     }
 }
 
@@ -12207,5 +12540,287 @@ void main(uint3 id : SV_DispatchThreadID) {
                 assert_eq!(got, &[0, 255, 0, 255], "pixel ({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn host_graphics_bindings_and_tables_roundtrip() {
+        use crate::backend::{
+            BufferState, HostCommands, HostCompute, HostExecution, HostGpu, HostGraphics,
+            HostGraphicsBindings, HostMemory, HostRect, Viewport,
+        };
+        use crate::compute::{Param, pipeline, root_signature, srv, uav};
+        use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::s;
+
+        let Some(host) = super::host() else {
+            return;
+        };
+        let _mode = super::ModeGuard::new(false, false);
+
+        // Compute pass using `set_compute_descriptor_table` + root constants:
+        // reads `t0` from slot 0 and writes `src[0] + addend` into `u0` at slot 1.
+        let cs_table = [srv(0, 1), uav(0, 1)];
+        let Ok((cs_root, cs_pso)) = pipeline(
+            r#"
+cbuffer C : register(b0) { uint addend; uint u0_pad; uint u1_pad; uint u2_pad; };
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[numthreads(1, 1, 1)]
+void main() {
+    dst.Store(0, src.Load(0) + addend);
+}
+"#,
+            s!("host_compute_table_roundtrip"),
+            0,
+            &[
+                Param::Constants {
+                    register: 0,
+                    count: 4,
+                },
+                Param::Table(&cs_table),
+            ],
+        ) else {
+            return;
+        };
+
+        let (cs_src, cs_src_ptr) = host.upload_buffer(64).expect("cs upload");
+        let (cs_dst, _) = host.shared_buffer(64).expect("cs shared");
+        let (cs_rb, cs_rb_ptr) = host.readback_buffer(64).expect("cs readback");
+        // SAFETY: mapped upload and readback buffers owned by this test.
+        unsafe {
+            cs_src_ptr.cast::<u32>().write_volatile(30);
+            std::ptr::write_bytes(cs_rb_ptr, 0, 16);
+        }
+
+        // Graphics pass exercising root signature, root constants, root CBV/SRV/UAV,
+        // and graphics descriptor table via a full-screen 1x1 triangle draw.
+        const GFX_HLSL: &str = r#"
+cbuffer RootConst : register(b0) { uint k0; uint k1; uint k2; uint k3; };
+cbuffer RootCbv : register(b1) { uint cbv_val; uint cbv1; uint cbv2; uint cbv3; };
+ByteAddressBuffer root_srv : register(t0);
+ByteAddressBuffer table_srv : register(t1);
+RWByteAddressBuffer root_uav : register(u0);
+
+float4 vs(uint vid : SV_VertexID) : SV_Position {
+    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);
+    return float4(p, 0.0, 1.0);
+}
+
+void ps() {
+    root_uav.Store(0, k0 + cbv_val + root_srv.Load(0) + table_srv.Load(0));
+}
+"#;
+        let compile = |entry: windows::core::PCSTR, target: windows::core::PCSTR| {
+            let mut blob: Option<ID3DBlob> = None;
+            // SAFETY: static strings and entry names outlive the call.
+            unsafe {
+                D3DCompile(
+                    GFX_HLSL.as_ptr().cast(),
+                    GFX_HLSL.len(),
+                    s!("host_gfx_bindings"),
+                    None,
+                    None,
+                    entry,
+                    target,
+                    0,
+                    0,
+                    &mut blob,
+                    None,
+                )
+            }
+            .ok()
+            .and(blob)
+        };
+        let (Some(vs), Some(ps)) = (compile(s!("vs"), s!("vs_5_1")), compile(s!("ps"), s!("ps_5_1")))
+        else {
+            return;
+        };
+        let gfx_table = [srv(1, 1)];
+        let Ok(gfx_root) = root_signature(
+            &host.device,
+            &[
+                Param::Constants {
+                    register: 0,
+                    count: 4,
+                },
+                Param::Cbv {
+                    register: 1,
+                    space: 0,
+                },
+                Param::Srv {
+                    register: 0,
+                    space: 0,
+                },
+                Param::Uav { register: 0 },
+                Param::Table(&gfx_table),
+            ],
+        ) else {
+            return;
+        };
+        // SAFETY: blobs own their bytecode.
+        let bytecode = |b: &ID3DBlob| unsafe {
+            D3D12_SHADER_BYTECODE {
+                pShaderBytecode: b.GetBufferPointer(),
+                BytecodeLength: b.GetBufferSize(),
+            }
+        };
+        let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            // SAFETY: borrowed for the call.
+            pRootSignature: unsafe { std::mem::transmute_copy(&gfx_root) },
+            VS: bytecode(&vs),
+            PS: bytecode(&ps),
+            SampleMask: u32::MAX,
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 0,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        pso_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        pso_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        // SAFETY: valid graphics pipeline description with no render targets (UAV output).
+        let gfx_pso: ID3D12PipelineState =
+            unsafe { host.device.CreateGraphicsPipelineState(&pso_desc) }
+                .expect("CreateGraphicsPipelineState");
+
+        let (gfx_cbv, gfx_cbv_ptr) = host.upload_buffer(256).expect("gfx cbv");
+        let (gfx_srv, gfx_srv_ptr) = host.upload_buffer(64).expect("gfx srv");
+        let (gfx_tbl, gfx_tbl_ptr) = host.upload_buffer(64).expect("gfx table srv");
+        let (gfx_uav, _) = host.shared_buffer(64).expect("gfx uav");
+        let (gfx_rb, gfx_rb_ptr) = host.readback_buffer(64).expect("gfx readback");
+        // SAFETY: mapped upload and readback buffers owned by this test.
+        unsafe {
+            gfx_cbv_ptr.cast::<u32>().write_volatile(200);
+            gfx_srv_ptr.cast::<u32>().write_volatile(3000);
+            gfx_tbl_ptr.cast::<u32>().write_volatile(40000);
+            std::ptr::write_bytes(gfx_rb_ptr, 0, 16);
+        }
+
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 3,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        };
+        // SAFETY: valid shader-visible CBV/SRV/UAV descriptor heap with 3 slots.
+        let heap: ID3D12DescriptorHeap =
+            unsafe { host.device.CreateDescriptorHeap(&heap_desc) }.expect("descriptor heap");
+        // SAFETY: live device and heap.
+        let (step, cpu0, gpu0) = unsafe {
+            (
+                host.device
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                    as usize,
+                heap.GetCPUDescriptorHandleForHeapStart(),
+                heap.GetGPUDescriptorHandleForHeapStart(),
+            )
+        };
+        let cpu = |slot: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: cpu0.ptr + slot * step,
+        };
+        let gpu = |slot: usize| D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: gpu0.ptr + (slot * step) as u64,
+        };
+        let raw_srv = |bytes: u32| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: bytes / 4,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        let raw_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: 16,
+                    StructureByteStride: 0,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: live buffers and descriptor slots within the 3-slot heap.
+        unsafe {
+            host.device
+                .CreateShaderResourceView(&cs_src, Some(&raw_srv(64)), cpu(0));
+            host.device
+                .CreateUnorderedAccessView(&cs_dst, None, Some(&raw_uav), cpu(1));
+            host.device
+                .CreateShaderResourceView(&gfx_tbl, Some(&raw_srv(64)), cpu(2));
+        }
+
+        // SAFETY: live buffers owned by this test.
+        let (cbv_va, srv_va, uav_va) = unsafe {
+            (
+                gfx_cbv.GetGPUVirtualAddress(),
+                gfx_srv.GetGPUVirtualAddress(),
+                gfx_uav.GetGPUVirtualAddress(),
+            )
+        };
+
+        let list = host.new_list().expect("new list");
+        list.set_descriptor_heaps(&[&heap]);
+
+        // Compute table dispatch.
+        list.buffer_barrier(&cs_dst, BufferState::Common, BufferState::UnorderedAccess);
+        list.set_compute_root_signature(&cs_root);
+        list.set_pipeline_state(&cs_pso);
+        list.set_compute_constants(0, &[12, 0, 0, 0], 0);
+        list.set_compute_descriptor_table(1, &gpu(0));
+        list.dispatch(1, 1, 1);
+        list.buffer_barrier(&cs_dst, BufferState::UnorderedAccess, BufferState::CopySource);
+        list.copy_buffer(&cs_rb, 0, &cs_dst, 0, 64);
+
+        // Graphics root bindings and table draw.
+        list.buffer_barrier(&gfx_uav, BufferState::Common, BufferState::UnorderedAccess);
+        list.set_graphics_root_signature(&gfx_root);
+        list.set_pipeline_state(&gfx_pso);
+        list.set_graphics_constants(0, &[10, 0, 0, 0], 0);
+        list.set_graphics_cbv(1, cbv_va);
+        list.set_graphics_srv(2, srv_va);
+        list.set_graphics_uav(3, uav_va);
+        list.set_graphics_descriptor_table(4, &gpu(2));
+        list.set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32);
+        list.set_viewports(&[Viewport {
+            top_left_x: 0.0,
+            top_left_y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }]);
+        list.set_scissor_rects(&[HostRect {
+            left: 0,
+            top: 0,
+            right: 1,
+            bottom: 1,
+        }]);
+        list.draw_instanced(3, 1, 0, 0);
+        list.buffer_barrier(&gfx_uav, BufferState::UnorderedAccess, BufferState::CopySource);
+        list.copy_buffer(&gfx_rb, 0, &gfx_uav, 0, 64);
+
+        HostCommands::close(&list);
+        host.execute(&[&list]);
+
+        // SAFETY: `host.execute` waited for completion.
+        let cs_got = unsafe { cs_rb_ptr.cast::<u32>().read_volatile() };
+        // SAFETY: `host.execute` waited for completion.
+        let gfx_got = unsafe { gfx_rb_ptr.cast::<u32>().read_volatile() };
+        assert_eq!(cs_got, 42);
+        assert_eq!(gfx_got, 43210);
     }
 }

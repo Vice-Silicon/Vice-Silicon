@@ -1022,14 +1022,18 @@ impl Viewed {
         if updates.is_empty() {
             return;
         }
-        let entries = if self.quick_maps {
-            resolve_updates(updates, Hashing::Fold)
+        use std::borrow::Cow;
+
+        let mut views = if self.quick_maps {
+            resolve_views(updates, Hashing::Fold)
         } else {
-            resolve_updates(updates, std::hash::RandomState::new())
-        };
+            resolve_views(updates, std::hash::RandomState::new())
+        }
+        .into_iter();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (mut unordered_changed, mut hulls_changed) = (false, false);
-        for (&(index, ref update), entry) in updates.iter().zip(entries) {
+        for (index, update) in updates {
+            let index = *index;
             // Unregister changes the epoch before acquiring this lock to evict
             // the old copy. Do not reinsert an entry after its eviction.
             if QUICK
@@ -1039,7 +1043,14 @@ impl Viewed {
                 retry.push(index);
                 continue;
             }
-            if let Some(next) = &entry
+            let entry = match update {
+                BatchUpdate::Clear => None,
+                BatchUpdate::Quick(entry, _) => entry.as_ref().map(Cow::Borrowed),
+                #[cfg(test)]
+                BatchUpdate::TestResolved(entry) => entry.as_ref().map(Cow::Borrowed),
+                BatchUpdate::View(..) => views.next().expect("resolved view").map(Cow::Owned),
+            };
+            if let Some(next) = entry.as_deref()
                 && inner
                     .slots
                     .get(&index)
@@ -1056,7 +1067,7 @@ impl Viewed {
                 let (u, h) = inner.count(Some(index), &entry, true);
                 unordered_changed |= u;
                 hulls_changed |= h;
-                inner.slots.insert(index, entry);
+                inner.slots.insert(index, entry.into_owned());
             }
         }
         if hulls_changed {
@@ -1149,33 +1160,28 @@ impl Viewed {
     }
 }
 
-/// Resolve each unresolved view once. Quick entries borrow the page's
-/// prepared data so each slot needs just one reference for the register.
-fn resolve_updates(
+/// Prepare only the unresolved views, in update order. Clears and quick
+/// entries need no storage between preparation and application.
+fn resolve_views(
     updates: &[(u32, BatchUpdate<'_>)],
     hasher: impl std::hash::BuildHasher,
 ) -> Vec<Option<Seen>> {
     let mut cache = HashMap::with_hasher(hasher);
     updates
         .iter()
-        .map(|(_, update)| match update {
-            BatchUpdate::Clear => None,
-            BatchUpdate::Quick(entry, _) => (*entry).clone(),
-            #[cfg(test)]
-            BatchUpdate::TestResolved(entry) => (*entry).clone(),
+        .filter_map(|(_, update)| match update {
             BatchUpdate::View(v, made) => {
                 let key = (std::ptr::from_ref(*v) as usize, *made);
-                cache
-                    .entry(key)
-                    .or_insert_with(|| {
-                        if *made {
-                            seen(v)
-                        } else {
-                            Some(Seen::Left(left_kind(v)))
-                        }
-                    })
-                    .clone()
+                let entry = cache.entry(key).or_insert_with(|| {
+                    if *made {
+                        seen(v)
+                    } else {
+                        Some(Seen::Left(left_kind(v)))
+                    }
+                });
+                Some(entry.clone())
             }
+            _ => None,
         })
         .collect()
 }
@@ -2563,22 +2569,31 @@ void main(uint3 id : SV_DispatchThreadID) {
         };
 
         // Mix pre-resolved SRVs, unresolved views, duplicates, and clears.
+        let missing = View::Constant(0, 0);
         for (idx, v) in variants.iter().enumerate() {
             if idx % 2 == 1 {
                 v.set_batch_resolved::<false>(&[
                     (0, BatchUpdate::TestResolved(&resolved_srv0)),
-                    (1, BatchUpdate::TestResolved(&resolved_srv0)),
+                    (1, BatchUpdate::View(&uav0, true)),
+                    (1, BatchUpdate::Clear),
+                    (2, BatchUpdate::TestResolved(&resolved_srv1)),
+                    (2, BatchUpdate::View(&missing, true)),
                     (2, BatchUpdate::TestResolved(&resolved_srv1)),
                     (3, BatchUpdate::View(&uav0, true)),
+                    (1, BatchUpdate::TestResolved(&resolved_srv0)),
                     (4, BatchUpdate::View(&uav1, true)),
                     (5, BatchUpdate::View(&uav1, false)),
                 ], &mut Vec::new());
             } else {
                 v.set_batch(&[
                     (0, Some(&srv0), true),
-                    (1, Some(&srv0), true),
+                    (1, Some(&uav0), true),
+                    (1, None, false),
+                    (2, Some(&srv1), true),
+                    (2, Some(&missing), true),
                     (2, Some(&srv1), true),
                     (3, Some(&uav0), true),
+                    (1, Some(&srv0), true),
                     (4, Some(&uav1), true),
                     (5, Some(&uav1), false),
                 ]);
