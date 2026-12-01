@@ -7374,6 +7374,9 @@ impl Batch {
         if work.is_empty() {
             return 0;
         }
+        if !flight::has_ahead_footprint() {
+            return self.flush_work_now(work);
+        }
         let (mut safe, mut conflicting) = (Vec::new(), Vec::new());
         for item in work {
             let key = std::sync::Arc::as_ptr(&item.0) as usize;
@@ -7403,6 +7406,8 @@ impl Batch {
         #[cfg(feature = "diagnostics")]
         let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::FlushUs);
         let mut total = 0;
+        // Charge the frame counters when the batch finishes, not per range.
+        let mut total_us: u64 = 0;
         #[cfg(feature = "diagnostics")]
         let mut counted = crate::copystat::hold();
         let mut remaining = crate::shadow::PARALLEL_REFRESH_MIN_BYTES;
@@ -7446,8 +7451,7 @@ impl Batch {
                         self.summary
                             .record(from as u64, (to - from) as u64, shadow.gpu(from as u64));
                     }
-                    PREPARING[0].fetch_add(us, Ordering::Relaxed);
-                    PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+                    total_us = total_us.wrapping_add(us);
                     total += copied;
                     let (from, to) = taken(from, to, (start as usize, (start + len) as usize));
                     let (_, have) = match self.current.entry(key) {
@@ -7461,6 +7465,8 @@ impl Batch {
                     have.insert(from, to, 0);
                 }
             }
+            PREPARING[0].fetch_add(total_us, Ordering::Relaxed);
+            PREPARING[1].fetch_add(total as u64, Ordering::Relaxed);
             return total;
         }
         for (shadow, ranges) in work {
@@ -7480,8 +7486,7 @@ impl Batch {
                     self.summary
                         .record(from as u64, (to - from) as u64, shadow.gpu(from as u64));
                 }
-                PREPARING[0].fetch_add(us, Ordering::Relaxed);
-                PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+                total_us = total_us.wrapping_add(us);
                 total += copied;
                 let (from, to) = taken(from, to, (start as usize, (start + len) as usize));
                 // The copy's memory joins the index as its first range
@@ -7498,6 +7503,8 @@ impl Batch {
                 have.insert(from, to, 0);
             }
         }
+        PREPARING[0].fetch_add(total_us, Ordering::Relaxed);
+        PREPARING[1].fetch_add(total as u64, Ordering::Relaxed);
         total
     }
 

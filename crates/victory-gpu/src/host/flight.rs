@@ -543,6 +543,11 @@ impl Writes {
     }
 }
 
+/// Whether the current preparation has an in-flight footprint to check.
+pub(crate) fn has_ahead_footprint() -> bool {
+    AHEAD_OF.with(|footprint| footprint.borrow().is_some())
+}
+
 /// Whether refreshing any range in `ranges` of copy `copy` conflicts with the
 /// flight currently in the air (`AHEAD_OF`).
 pub(crate) fn conflicts_refresh(copy: usize, ranges: &[(usize, usize)]) -> bool {
