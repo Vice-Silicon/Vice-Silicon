@@ -96,7 +96,7 @@ fn bytecode(b: &ID3DBlob) -> D3D12_SHADER_BYTECODE {
 
 fn compute_source(seed: u32, shift: u32) -> String {
     format!(
-        "RWStructuredBuffer<uint> outv : register(u0);\n\
+        "RWByteAddressBuffer outv : register(u0);\n\
          [numthreads(64, 1, 1)]\n\
          void main(uint3 id : SV_DispatchThreadID) {{\n\
              uint x = id.x * 2654435761u + {seed}u;\n\
@@ -106,7 +106,7 @@ fn compute_source(seed: u32, shift: u32) -> String {
                  x ^= x >> 13;\n\
                  f = f * 1.0001 + sin(f + float(i)) * 0.5 + float(x & 255u) * 1e-4;\n\
              }}\n\
-             outv[id.x] = x ^ asuint(f);\n\
+             outv.Store(id.x * 4, x ^ asuint(f));\n\
          }}\n",
         k = 7 + shift
     )
@@ -121,12 +121,12 @@ float4 main(uint id : SV_VertexID) : SV_Position {
 
 fn uav_pixel_source(seed: u32, shift: u32) -> String {
     format!(
-        "RWStructuredBuffer<uint> outv : register(u0);\n\
+        "RWByteAddressBuffer outv : register(u0);\n\
          void main(float4 at : SV_Position) {{\n\
              uint i = uint(at.y) * 8 + uint(at.x);\n\
              uint x = i * 2246822519u + {seed}u;\n\
              [unroll] for (uint k = 0; k < 32u; k++) {{ x = x * 747796405u + {c}u; x ^= x >> 15; }}\n\
-             outv[i] = x;\n\
+             outv.Store(i * 4, x);\n\
          }}\n",
         c = 2891336453u32.wrapping_add(shift)
     )
@@ -229,7 +229,8 @@ fn run(env: &[(&str, String)]) -> Run {
     }
     let line = stdout
         .lines()
-        .find_map(|l| l.strip_prefix("archive-child:"))
+        // The harness's `test archive_child ... ` comes first on the line.
+        .find_map(|l| l.split_once("archive-child:").map(|(_, r)| r))
         .unwrap_or_else(|| panic!("no report from the child\n{stdout}{stderr}"));
     let mut r = Run::default();
     for field in line.split_whitespace() {
@@ -315,12 +316,15 @@ fn env(dir: Option<&Path>, seed: u32, shift: u32, blend: bool) -> Vec<(&'static 
 #[test]
 fn pipelines_made_again_come_from_the_archive_exactly() {
     let (dir, seed) = fresh("again");
-    let off = run(&env(None, seed, 0, false));
-    if off.skipped {
+    // First, while the pipelines are new to Metal: a run without the archive
+    // before it would leave them in Metal's own cache (which, for these
+    // small pipelines in this Wine, kept them across processes).
+    let first = run(&env(Some(&dir), seed, 0, false));
+    if first.skipped {
         eprintln!("no Metal device or no archive-keeping victorymsc: skipped");
         return;
     }
-    let first = run(&env(Some(&dir), seed, 0, false));
+    let off = run(&env(None, seed, 0, false));
     println!(
         "first run: {} compiled, {:.1} ms each in Metal (create median {:.1} ms)",
         first.misses,
