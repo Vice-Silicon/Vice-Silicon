@@ -23,13 +23,37 @@ pkg=${1:?usage: test-metal.sh <package> [cargo test arguments...]}
 shift
 export PATH="$(brew --prefix)/opt/rustup/bin:$PATH"
 target=x86_64-pc-windows-gnullvm
-cargo build --quiet -p victory-d3d12 -p victory-dxgi --target $target || exit 1
+profile=dev
+profile_next=0
+for arg in "$@"; do
+    [ "$arg" != -- ] || break
+    if [ "$profile_next" = 1 ]; then
+        profile="$arg"
+        profile_next=0
+        continue
+    fi
+    case "$arg" in
+        --release) profile=release ;;
+        --profile) profile_next=1 ;;
+        --profile=*) profile="${arg#--profile=}" ;;
+    esac
+done
+if [ "$profile_next" = 1 ]; then
+    echo "--profile needs a Cargo profile name" >&2
+    exit 2
+fi
+case "$profile" in
+    dev|test) profile_dir=debug ;;
+    release|bench) profile_dir=release ;;
+    *) profile_dir="$profile" ;;
+esac
+cargo build --quiet -p victory-d3d12 -p victory-dxgi --target "$target" --profile "$profile" || exit $?
 # Build the test executables before putting the DLLs beside them. Keep this
 # Cargo flag ahead of any `--` in the forwarded test arguments.
 tools/macos/test-wine.sh -p "$pkg" --no-run "$@" || exit $?
 metadata=$(cargo metadata --format-version 1 --no-deps) || exit $?
 target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directory raw -o - -) || exit $?
-dir="$target_dir/$target/debug"
+dir="$target_dir/$target/$profile_dir"
 deps="$dir/deps"
 lock="$deps/.victory-metal-test"
 if ! mkdir "$lock"; then
