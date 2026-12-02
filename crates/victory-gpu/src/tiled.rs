@@ -112,11 +112,65 @@ fn one_run(tiles: &[Option<Tile>]) -> Option<(&Tile, u64)> {
         .then(|| (first, u64::from(first.index) * PAGE as u64))
 }
 
+/// Finds a live `direct` tiled copy whose pages contain `tiles` in the same
+/// order, returning `(canonical_shadow, canonical_start)` so virtual aliases of
+/// the same multi-run physical pages share one host GPU buffer.
+fn find_matching_direct(
+    list: &[Tiled],
+    tiles: &[Option<Tile>],
+    sub_page_offset: u64,
+    len: u64,
+) -> Option<(Arc<Shadow>, u64)> {
+    let need = tiles.len();
+    let head = tiles.first()?.as_ref()?;
+    for t in list {
+        if !t.direct || t.tiles.len() < need {
+            continue;
+        }
+        let Some(existing) = t.copy.upgrade() else {
+            continue;
+        };
+        for sub in 0..=t.tiles.len() - need {
+            let first_matches = t.tiles[sub]
+                .as_ref()
+                .is_some_and(|a| a.index == head.index && a.heap == head.heap);
+            if !first_matches {
+                continue;
+            }
+            let all_match = t.tiles[sub..sub + need]
+                .iter()
+                .zip(tiles)
+                .all(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => a.index == b.index && a.heap == b.heap,
+                    _ => false,
+                });
+            if all_match {
+                let (existing_start, existing_len) = existing.range();
+                let canonical_start = ((t.first + sub) * PAGE) as u64 + sub_page_offset;
+                if canonical_start >= existing_start
+                    && canonical_start
+                        .checked_add(len)
+                        .is_some_and(|end| end <= existing_start + existing_len)
+                {
+                    return Some((existing, canonical_start));
+                }
+            }
+        }
+    }
+    None
+}
+
 static TILED: Mutex<Vec<Tiled>> = Mutex::new(Vec::new());
 
 fn tiled() -> std::sync::MutexGuard<'static, Vec<Tiled>> {
     TILED.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+/// Remembers once `CreateReservedResource` returns an error (e.g. `E_NOTIMPL`
+/// on `victory-d3d12`), avoiding repeated calls before falling back to
+/// `OpenExistingHeapFromAddress`.
+static RESERVED_UNSUPPORTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// A zero-copy host copy of title buffer `[start, start + len)` over its
 /// physical pages, if every page of it is on a GPU heap; `None` otherwise
@@ -136,6 +190,66 @@ pub(crate) fn make(start: u64, len: u64) -> Option<Arc<Shadow>> {
     {
         return None;
     }
+    make_with_tiles(start, len, first, tiles)
+}
+
+/// A zero-copy host copy for a loose window `[window_start, window_start + window_len)`
+/// covering `[need_start, need_end)` over physical GPU heap pages.
+///
+/// If every page covering `[need_start, need_end)` is backed by a GPU physical
+/// heap, expands to the maximal contiguous run of physical pages inside the
+/// window and wraps that sub-range in place, returning `(phys_start, phys_len, copy)`.
+/// Call without holding `LOOSE` or `BUFFERS`.
+pub(crate) fn make_loose(
+    window_start: u64,
+    window_len: u64,
+    need_start: u64,
+    need_end: u64,
+) -> Option<(u64, u64, Arc<Shadow>)> {
+    if window_len == 0 || need_start >= need_end || !crate::alias::physical_tiles() {
+        return None;
+    }
+    let lookup = LOOKUP.get()?;
+    let win_first = window_start as usize / PAGE;
+    let win_end = window_start.checked_add(window_len)? as usize;
+    let win_pages = win_end.div_ceil(PAGE).checked_sub(win_first)?;
+    let need_first = need_start as usize / PAGE;
+    let need_last = (need_end as usize).div_ceil(PAGE);
+    if need_first < win_first || need_last > win_first + win_pages {
+        return None;
+    }
+    let mut tiles = Vec::with_capacity(win_pages);
+    if !lookup(win_first * PAGE, win_pages * PAGE, &mut tiles) || tiles.len() != win_pages {
+        return None;
+    }
+    let req_lo = need_first - win_first;
+    let req_hi = need_last - win_first;
+    if tiles[req_lo..req_hi].iter().any(Option::is_none) {
+        return None;
+    }
+    let mut lo = req_lo;
+    while lo > 0 && tiles[lo - 1].is_some() {
+        lo -= 1;
+    }
+    let mut hi = req_hi;
+    while hi < win_pages && tiles[hi].is_some() {
+        hi += 1;
+    }
+    let phys_first = win_first + lo;
+    let phys_start = (phys_first * PAGE) as u64;
+    let phys_len = ((hi - lo) * PAGE) as u64;
+    let phys_tiles = tiles.drain(lo..hi).collect();
+    let copy = make_with_tiles(phys_start, phys_len, phys_first, phys_tiles)?;
+    Some((phys_start, phys_len, copy))
+}
+
+fn make_with_tiles(
+    start: u64,
+    len: u64,
+    first: usize,
+    tiles: Vec<Option<Tile>>,
+) -> Option<Arc<Shadow>> {
+    let pages = tiles.len();
     if physical_runs()
         && let Some((tile, at)) = one_run(&tiles)
     {
@@ -185,11 +299,80 @@ pub(crate) fn make(start: u64, len: u64) -> Option<Arc<Shadow>> {
         ..Default::default()
     };
     let mut buffer: Option<ID3D12Resource> = None;
-    // SAFETY: plain creation with an output slot on this stack.
-    if let Err(error) = unsafe {
-        host.device
-            .CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
-    } {
+    let reserved = if RESERVED_UNSUPPORTED.load(std::sync::atomic::Ordering::Relaxed) {
+        Err(windows::core::Error::from(windows::Win32::Foundation::E_NOTIMPL))
+    } else {
+        // SAFETY: plain creation with an output slot on this stack.
+        unsafe {
+            host.device
+                .CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+        }
+    };
+    if let Err(error) = reserved {
+        if error.code() == windows::Win32::Foundation::E_NOTIMPL {
+            RESERVED_UNSUPPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        // Hosts without `CreateReservedResource` (such as `victory-d3d12`) can
+        // wrap the title's already-contiguous virtual view of the physical
+        // runs directly via `OpenExistingHeapFromAddress` (`direct: true`:
+        // dropped and remade if `physical_retiled` changes a page).
+        let base = start - (first * PAGE) as u64;
+        let reused = {
+            let mut list = tiled();
+            list.retain(|t| t.copy.strong_count() > 0);
+            find_matching_direct(&list, &tiles, base, len)
+        };
+        if let Some((canonical, canonical_start)) = reused {
+            let copy = Shadow::new_aliased_view(&canonical, start, canonical_start, len);
+            let buffer = canonical.buffer.clone();
+            let mut list = tiled();
+            list.retain(|t| t.copy.strong_count() > 0);
+            list.push(Tiled {
+                first,
+                copy: Arc::downgrade(&copy),
+                buffer,
+                tiles,
+                direct: true,
+            });
+            drop(list);
+            MADE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(copy);
+        }
+        // Temporarily open any watch guards around buffer creation so hosts
+        // without writable-alias wrapping never map a guarded page read-only.
+        let _open = crate::watch::writing(first * PAGE, pages * PAGE);
+        let opened = host.open_existing_buffer(first * PAGE, pages * PAGE);
+        drop(_open);
+        if let Some(mut tb) = opened {
+            tb.cpu = start as *mut u8;
+            tb.gpu += base;
+            tb.offset += base;
+            let buffer = tb.buffer.clone();
+            crate::host::name(&buffer, || {
+                format!("title buffer {start:#x}+{len:#x} on multi-run physical pages")
+            });
+            let copy = Shadow::new_in_place(tb, start, len);
+            let mut list = tiled();
+            list.retain(|t| t.copy.strong_count() > 0);
+            list.push(Tiled {
+                first,
+                copy: Arc::downgrade(&copy),
+                buffer,
+                tiles,
+                direct: true,
+            });
+            drop(list);
+            MADE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            static FIRST_OPEN: std::sync::Once = std::sync::Once::new();
+            FIRST_OPEN.call_once(|| {
+                tracing::info!(
+                    start = format_args!("{start:#x}"),
+                    len,
+                    "first multi-run physical title buffer wrapped in place (OpenExistingHeapFromAddress)"
+                );
+            });
+            return Some(copy);
+        }
         static WARNED_RESERVED: std::sync::Once = std::sync::Once::new();
         WARNED_RESERVED.call_once(|| {
             tracing::warn!(%error, len, "no reserved buffer over physical pages; copying multi-run buffers");

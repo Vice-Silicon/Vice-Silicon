@@ -257,6 +257,229 @@ fn a_buffer_off_gpu_pages_is_copied() {
     crate::alias::TEST_PHYSICAL_TILES.with(|c| c.set(None));
 }
 
+/// Multi-run physical views (`[2, 0, 3, 1]`): wrapped zero-copy even on hosts
+/// without `CreateReservedResource` (e.g. `victory-d3d12`), two virtual views
+/// of the same runs share one canonical GPU buffer, and `physical_retiled`
+/// replaces only the remapped view.
+#[test]
+fn multi_run_physical_views_share_canonical_buffer_and_retile_in_place() {
+    let Some(host) = super::host() else {
+        return;
+    };
+    let _mode = super::flight::ModeGuard::new(false, false);
+    crate::alias::TEST_PHYSICAL_TILES.with(|c| c.set(Some(true)));
+    if !crate::alias::physical_tiles() {
+        crate::alias::TEST_PHYSICAL_TILES.with(|c| c.set(None));
+        return;
+    }
+    crate::tiled::TEST_PHYSICAL_RUNS.with(|c| c.set(Some(true)));
+    crate::tiled::on_physical_tiles(lookup);
+    let heap = PhysicalHeap::new(&host.device, 4 * PAGE).expect("a CPU-visible heap");
+    let alloc = || {
+        // SAFETY: fresh 4-page reservation for this test.
+        let p = unsafe {
+            windows_sys::Win32::System::Memory::VirtualAlloc(
+                std::ptr::null(),
+                4 * PAGE,
+                windows_sys::Win32::System::Memory::MEM_RESERVE
+                    | windows_sys::Win32::System::Memory::MEM_COMMIT,
+                windows_sys::Win32::System::Memory::PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(p, 0);
+        p
+    };
+    let (at1, at2) = (alloc(), alloc());
+    let order = [2usize, 0, 3, 1];
+    for at in [at1, at2] {
+        for (k, &tile) in order.iter().enumerate() {
+            // SAFETY: our reservation's page and the heap's tile.
+            let mapped = unsafe { heap.alias_view(at + k * PAGE, tile * PAGE, PAGE) };
+            assert!(mapped, "remap page {k}");
+            SHOWN
+                .lock()
+                .unwrap()
+                .push((at + k * PAGE, heap.tile(tile * PAGE).unwrap()));
+        }
+    }
+    for k in 0..4 {
+        // SAFETY: mapped read-write.
+        unsafe { ((at1 + k * PAGE) as *mut u32).write_volatile(0x3000 + k as u32) };
+    }
+    let (res1, res2) = (0x7e57_2000_usize, 0x7e57_3000_usize);
+    crate::shadow::register(res1, at1 as u64, (4 * PAGE) as u64);
+    crate::shadow::register(res2, at2 as u64, (4 * PAGE) as u64);
+    let copy1 = crate::shadow::find(at1 as u64, (4 * PAGE) as u64).expect("copy1");
+    let copy2 = crate::shadow::find(at2 as u64, (4 * PAGE) as u64).expect("copy2");
+    assert!(copy1.is_aliased(), "copy1 reads multi-run physical pages in place");
+    assert!(copy2.is_aliased(), "copy2 reads multi-run physical pages in place");
+
+    let (out, out_ptr) = host.mapped_buffer(64, true).expect("readback");
+    let read = |copy: &crate::shadow::Shadow, base: usize, page: usize| {
+        // SAFETY: mapped readback memory, no copy into it in flight.
+        unsafe { out_ptr.cast::<u32>().write_volatile(0xDEAD_DEAD) };
+        let list = host.new_list().unwrap();
+        list.copy_buffer(
+            &out,
+            0,
+            &copy.buffer,
+            copy.offset((base + page * PAGE) as u64),
+            4,
+        );
+        list.keep(&out);
+        HostCommands::close(&list);
+        host.execute(&[&list]);
+        // SAFETY: the copy has run.
+        unsafe { out_ptr.cast::<u32>().read_volatile() }
+    };
+    for k in 0..4 {
+        assert_eq!(read(&copy1, at1, k), 0x3000 + k as u32, "copy1 page {k}");
+        assert_eq!(read(&copy2, at2, k), 0x3000 + k as u32, "copy2 page {k}");
+    }
+
+    // GPU write through copy1 is immediately visible to the CPU at both views.
+    let (src, src_ptr) = host.upload_buffer(64).expect("upload");
+    // SAFETY: mapped upload memory.
+    unsafe { src_ptr.cast::<u32>().write_volatile(0xCAFE_BABE) };
+    let list = host.new_list().unwrap();
+    list.copy_buffer(&copy1.buffer, copy1.offset((at1 + 2 * PAGE + 12) as u64), &src, 0, 4);
+    list.keep(&src);
+    HostCommands::close(&list);
+    host.execute(&[&list]);
+    // SAFETY: mapped read-write.
+    let seen1 = unsafe { ((at1 + 2 * PAGE + 12) as *const u32).read_volatile() };
+    assert_eq!(seen1, 0xCAFE_BABE);
+    // SAFETY: mapped read-write.
+    let seen2 = unsafe { ((at2 + 2 * PAGE + 12) as *const u32).read_volatile() };
+    assert_eq!(seen2, 0xCAFE_BABE);
+
+    // Retiling page 1 of `at1` to tile 3 updates `at1` without breaking `at2`.
+    // SAFETY: our reservation's page and the heap's tile.
+    let remapped = unsafe { heap.alias_view(at1 + PAGE, 3 * PAGE, PAGE) };
+    assert!(remapped);
+    {
+        let mut shown = SHOWN.lock().unwrap();
+        shown.retain(|(a, _)| *a != at1 + PAGE);
+        shown.push((at1 + PAGE, heap.tile(3 * PAGE).unwrap()));
+    }
+    crate::tiled::physical_retiled(at1 + PAGE, PAGE, &[heap.tile(3 * PAGE)]);
+    let copy1_new = crate::shadow::find(at1 as u64, (4 * PAGE) as u64).expect("copy1 after retile");
+    assert!(copy1_new.is_aliased());
+    assert_eq!(read(&copy1_new, at1, 1), 0x3002, "at1 page 1 now shows tile 3");
+    assert_eq!(read(&copy2, at2, 1), 0x3001, "at2 page 1 still shows tile 0");
+
+    crate::shadow::unregister(res1, at1 as u64);
+    crate::shadow::unregister(res2, at2 as u64);
+    SHOWN.lock().unwrap().retain(|(a, _)| {
+        (*a < at1 || *a >= at1 + 4 * PAGE) && (*a < at2 || *a >= at2 + 4 * PAGE)
+    });
+    crate::tiled::TEST_PHYSICAL_RUNS.with(|c| c.set(None));
+    crate::alias::TEST_PHYSICAL_TILES.with(|c| c.set(None));
+}
+
+/// Loose windows (outside any registered buffer) over physical GPU heap pages
+/// are wrapped in place too, shrinking to the contiguous mapped physical pages
+/// when a 256 KiB loose window is only partially backed by physical tiles.
+#[test]
+fn loose_window_on_partial_physical_pages_is_wrapped_in_place() {
+    let Some(host) = super::host() else {
+        return;
+    };
+    let _mode = super::flight::ModeGuard::new(false, false);
+    crate::alias::TEST_PHYSICAL_TILES.with(|c| c.set(Some(true)));
+    if !crate::alias::physical_tiles() {
+        crate::alias::TEST_PHYSICAL_TILES.with(|c| c.set(None));
+        return;
+    }
+    crate::tiled::TEST_PHYSICAL_RUNS.with(|c| c.set(Some(true)));
+    crate::tiled::on_physical_tiles(lookup);
+    let heap = PhysicalHeap::new(&host.device, 4 * PAGE).expect("a CPU-visible heap");
+    // Reserve 8 pages so we can find a 256 KiB-aligned 4-page window inside it.
+    // SAFETY: standalone 8-page allocation for this test.
+    let raw = unsafe {
+        windows_sys::Win32::System::Memory::VirtualAlloc(
+            std::ptr::null(),
+            8 * PAGE,
+            windows_sys::Win32::System::Memory::MEM_RESERVE
+                | windows_sys::Win32::System::Memory::MEM_COMMIT,
+            windows_sys::Win32::System::Memory::PAGE_READWRITE,
+        )
+    } as usize;
+    assert_ne!(raw, 0);
+    let window = raw.next_multiple_of(4 * PAGE);
+    // Map only pages 0..3 as physical tiles `[2, 0, 3]` (page 3 stays non-physical).
+    for (k, tile) in [2usize, 0, 3].into_iter().enumerate() {
+        // SAFETY: our reservation's page and the heap's tile.
+        let mapped = unsafe { heap.alias_view(window + k * PAGE, tile * PAGE, PAGE) };
+        assert!(mapped, "remap page {k}");
+        SHOWN
+            .lock()
+            .unwrap()
+            .push((window + k * PAGE, heap.tile(tile * PAGE).unwrap()));
+        // SAFETY: mapped read-write.
+        unsafe { ((window + k * PAGE) as *mut u32).write_volatile(0x4000 + k as u32) };
+    }
+    // Look up an unregistered (loose) range inside pages 0..3.
+    let copy = crate::shadow::find((window + 16) as u64, (2 * PAGE) as u64).expect("loose copy");
+    assert!(
+        copy.is_aliased(),
+        "loose window over 3 physical pages should be zero-copy"
+    );
+    assert_eq!(copy.range(), (window as u64, (3 * PAGE) as u64));
+
+    let (out, out_ptr) = host.mapped_buffer(64, true).expect("readback");
+    // SAFETY: mapped readback memory.
+    unsafe { out_ptr.cast::<u32>().write_volatile(0xDEAD_DEAD) };
+    let list = host.new_list().unwrap();
+    list.copy_buffer(
+        &out,
+        0,
+        &copy.buffer,
+        copy.offset((window + 2 * PAGE) as u64),
+        4,
+    );
+    list.keep(&out);
+    HostCommands::close(&list);
+    host.execute(&[&list]);
+    // SAFETY: copy completed.
+    let seen = unsafe { out_ptr.cast::<u32>().read_volatile() };
+    assert_eq!(seen, 0x4002);
+
+    // Retiling page 1 drops the LOOSE entry so the next lookup sees tile 1.
+    // SAFETY: our reservation's page and the heap's tile.
+    let remapped = unsafe { heap.alias_view(window + PAGE, PAGE, PAGE) };
+    assert!(remapped);
+    // SAFETY: mapped read-write.
+    unsafe { ((window + PAGE) as *mut u32).write_volatile(0x4100) };
+    {
+        let mut shown = SHOWN.lock().unwrap();
+        shown.retain(|(a, _)| *a != window + PAGE);
+        shown.push((window + PAGE, heap.tile(PAGE).unwrap()));
+    }
+    crate::tiled::physical_retiled(window + PAGE, PAGE, &[heap.tile(PAGE)]);
+    let again = crate::shadow::find((window + 16) as u64, (2 * PAGE) as u64).expect("loose again");
+    assert!(!std::sync::Arc::ptr_eq(&copy, &again));
+    assert!(again.is_aliased());
+    // SAFETY: mapped readback memory.
+    unsafe { out_ptr.cast::<u32>().write_volatile(0xDEAD_DEAD) };
+    let list = host.new_list().unwrap();
+    list.copy_buffer(&out, 0, &again.buffer, again.offset((window + PAGE) as u64), 4);
+    list.keep(&out);
+    HostCommands::close(&list);
+    host.execute(&[&list]);
+    // SAFETY: copy completed.
+    let seen_after = unsafe { out_ptr.cast::<u32>().read_volatile() };
+    assert_eq!(seen_after, 0x4100);
+
+    crate::shadow::drop_copy(&again);
+    SHOWN
+        .lock()
+        .unwrap()
+        .retain(|(a, _)| *a < window || *a >= window + 4 * PAGE);
+    crate::tiled::TEST_PHYSICAL_RUNS.with(|c| c.set(None));
+    crate::alias::TEST_PHYSICAL_TILES.with(|c| c.set(None));
+}
+
 fn copy_and_barrier_roundtrip<H>(host: &H)
 where
     H: HostGpu + HostMemory,
