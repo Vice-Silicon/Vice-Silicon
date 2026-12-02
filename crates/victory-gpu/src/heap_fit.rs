@@ -324,8 +324,11 @@ mod tests {
 
     /// `VICTORY_TEXTURE_HEAP_MB`: in the same model, heaps of 16 or 32 MiB
     /// hold less free space than heaps of 64 MiB (they empty whole sooner
-    /// and go back), with emptying as today; and keeping no spare heap holds
-    /// no more than keeping two.
+    /// and go back), with emptying as today. The spares
+    /// (`VICTORY_TEXTURE_HEAP_SPARE`) are only printed: their effect in the
+    /// model is small and goes either way (16 MiB with none against two, MB
+    /// free: 185/217, 182/195, 235/267, but 227/169 at seed 1234), so it is
+    /// the measured arm's question, not the model's.
     #[test]
     fn smaller_heaps_hold_less_free_space_in_the_model() {
         for seed in [1, 7, 42, 1234, 99991] {
@@ -342,7 +345,6 @@ mod tests {
             );
             assert!(free32 <= free64, "seed {seed}: 32 MiB heaps {free32} free, 64 MiB {free64}");
             assert!(free16 <= free64, "seed {seed}: 16 MiB heaps {free16} free, 64 MiB {free64}");
-            assert!(free16_0 <= free16, "seed {seed}: no spare {free16_0}, two {free16}");
         }
     }
 
