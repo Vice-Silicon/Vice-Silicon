@@ -1249,6 +1249,9 @@ impl HostHeap {
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         // A slot that held nothing and gets nothing is left alone (no page).
         if let Some(slot) = kept.slot(index as usize, resource.is_some()) {
+            if slot.is_none() && resource.is_none() {
+                return;
+            }
             let old_widened = slot.as_ref().and_then(|(_, source)| match source {
                 Some(HeldSource::Widened(view, _)) => Some(view.clone()),
                 _ => None,
@@ -1304,6 +1307,9 @@ impl HostHeap {
                 let Some(slot) = kept.slot(index as usize, resource.is_some()) else {
                     continue;
                 };
+                if slot.is_none() && resource.is_none() {
+                    continue;
+                }
                 if let Some((_, Some(HeldSource::Widened(view, _)))) = slot.as_ref() {
                     widened_changes.push((view.clone(), false));
                 }
@@ -2282,7 +2288,9 @@ impl HostHeap {
                         {
                             write_address(data, index as usize, None);
                         }
-                        kept_updates.push((index, None));
+                        if self.kept(index) {
+                            kept_updates.push((index, None));
+                        }
                         if !self.sampler {
                             viewed_updates
                                 .push((index, crate::bindless::BatchUpdate::Clear));
@@ -3169,7 +3177,7 @@ impl HostHeap {
 
     /// Whether slot `index` holds a host view of a resource.
     pub(crate) fn kept(&self, index: u32) -> bool {
-        self.kept.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize).is_some()
+        self.kept_raw.get(index as usize) != 0
     }
 }
 
@@ -3958,7 +3966,11 @@ impl Holds {
     /// `None` without the index.
     fn holding(&self, resources: &std::collections::HashSet<usize>) -> Option<Vec<u32>> {
         let by = self.by.as_ref()?;
-        Some(resources.iter().flat_map(|r| by.slots(*r)).copied().collect())
+        let mut out = Vec::new();
+        for &r in resources {
+            by.extend_slots(r, &mut out);
+        }
+        Some(out)
     }
 }
 
@@ -3970,60 +3982,22 @@ impl std::ops::Deref for Holds {
 }
 
 /// The slots holding each resource (raw pointer): most are held by one or a
-/// few, but in a world scene one resource can fill thousands (a shadow arena
-/// buffer under every buffer view), so a resource's slots also keep their
-/// positions once there are more than [`Slots::FEW`]: a move is then O(1)
-/// instead of a scan. With scans, about 11,000 moves a frame took 170-380 ms
-/// of a 16 GB M1 Pro's frame.
-#[derive(Default)]
-struct SlotIndex(std::collections::HashMap<usize, Slots>);
+/// few (stored inline in [`crate::slot_set::SlotSet::Few`] with no heap
+/// allocation), while in a world scene one resource can fill tens or hundreds
+/// of thousands (an aliased or arena buffer under every buffer view), which
+/// promotes to a paged bitset ([`crate::slot_set::SlotSet::Many`]) so each
+/// slot transition is a single bit flip in a 512-byte page with no per-slot
+/// hashing. Multiply-and-fold hashing ([`crate::census_maps::Hashing::Fold`])
+/// avoids SipHash on internal raw resource pointers.
+struct SlotIndex(
+    std::collections::HashMap<usize, crate::slot_set::SlotSet, crate::census_maps::Hashing>,
+);
 
-/// One resource's slots, unsorted, with their positions in `list` once it
-/// grows past [`Slots::FEW`].
-#[derive(Default)]
-struct Slots {
-    list: Vec<u32>,
-    at: Option<std::collections::HashMap<u32, u32>>,
-}
-
-impl Slots {
-    /// Up to this many, a scan of `list` is cheaper than a map.
-    const FEW: usize = 32;
-
-    fn insert(&mut self, index: u32) {
-        if let Some(at) = &mut self.at {
-            if let std::collections::hash_map::Entry::Vacant(entry) = at.entry(index) {
-                entry.insert(self.list.len() as u32);
-                self.list.push(index);
-            }
-            return;
-        }
-        if self.list.contains(&index) {
-            return;
-        }
-        self.list.push(index);
-        if self.list.len() > Self::FEW {
-            self.at = Some(self.list.iter().enumerate().map(|(p, &i)| (i, p as u32)).collect());
-        }
-    }
-
-    fn remove(&mut self, index: u32) {
-        let position = match &mut self.at {
-            Some(at) => at.remove(&index).map(|p| p as usize),
-            None => self.list.iter().position(|&i| i == index),
-        };
-        let Some(p) = position else {
-            return;
-        };
-        self.list.swap_remove(p);
-        if let Some(at) = &mut self.at {
-            if let Some(&moved) = self.list.get(p) {
-                at.insert(moved, p as u32);
-            }
-            if self.list.len() <= Self::FEW / 2 {
-                self.at = None;
-            }
-        }
+impl Default for SlotIndex {
+    fn default() -> Self {
+        Self(std::collections::HashMap::with_hasher(
+            crate::census_maps::Hashing::Fold,
+        ))
     }
 }
 
@@ -4033,7 +4007,7 @@ impl SlotIndex {
             && let std::collections::hash_map::Entry::Occupied(mut e) = self.0.entry(old)
         {
             e.get_mut().remove(index);
-            if e.get().list.is_empty() {
+            if e.get().is_empty() {
                 e.remove();
             }
         }
@@ -4042,8 +4016,17 @@ impl SlotIndex {
         }
     }
 
-    fn slots(&self, resource: usize) -> &[u32] {
-        self.0.get(&resource).map_or(&[], |s| s.list.as_slice())
+    fn extend_slots(&self, resource: usize, out: &mut Vec<u32>) {
+        if let Some(slots) = self.0.get(&resource) {
+            out.extend(slots.iter());
+        }
+    }
+
+    #[cfg(test)]
+    fn slots(&self, resource: usize) -> Vec<u32> {
+        let mut out = Vec::new();
+        self.extend_slots(resource, &mut out);
+        out
     }
 }
 
@@ -4058,7 +4041,7 @@ mod slot_index_tests {
         by.moved(5, None, Some(0xa));
         by.moved(7, None, Some(0xb));
         let sorted = |by: &SlotIndex, r| {
-            let mut v = by.slots(r).to_vec();
+            let mut v = by.slots(r);
             v.sort_unstable();
             v
         };
@@ -4105,7 +4088,7 @@ mod slot_index_tests {
         let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-6);
         assert!(ratio < 32.0, "8x the slots took {ratio:.1}x as long ({small:?} then {large:?})");
         let (mut by, _) = moves(N);
-        let mut held = by.slots(a).to_vec();
+        let mut held = by.slots(a);
         held.sort_unstable();
         assert_eq!(held, (0..N).collect::<Vec<_>>(), "every slot is back on a, once");
         assert!(by.slots(b).is_empty() && !by.0.contains_key(&b), "b is forgotten");

@@ -9,7 +9,8 @@
 //! such shaders first brings all of them up to date (what changed since,
 //! `crate::watch`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex};
 
@@ -20,6 +21,7 @@ use crate::descriptor::View;
 use crate::host::HostList;
 use crate::object::This;
 use crate::shadow::Shadow;
+use crate::slot_set::{SlotBits, SlotSet};
 
 /// What a title heap slot views that title memory feeds.
 #[derive(Clone)]
@@ -128,26 +130,7 @@ impl Viewed {
             Seen::Buffer(shadow.clone(), address, len, uav)
         });
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(next) = &seen
-            && inner
-                .slots
-                .get(&index)
-                .is_some_and(|old| same_buffer(old, next))
-        {
-            return;
-        }
-        let (mut unordered_changed, mut hulls_changed) = (false, false);
-        if let Some(old) = inner.slots.remove(&index) {
-            let (u, h) = inner.count(Some(index), &old, false);
-            unordered_changed |= u;
-            hulls_changed |= h;
-        }
-        if let Some(seen) = seen {
-            let (u, h) = inner.count(Some(index), &seen, true);
-            unordered_changed |= u;
-            hulls_changed |= h;
-            inner.slots.insert(index, seen);
-        }
+        let (unordered_changed, hulls_changed) = inner.apply_slot(index, seen.map(Cow::Owned), None);
         if hulls_changed {
             self.hull_generation.fetch_add(1, Release);
         }
@@ -301,82 +284,23 @@ impl Extreme {
     }
 }
 
-/// A set of heap slot indices as bits, in pages of [`SlotBits::PAGE`]
-/// slots made as slots in them are entered and dropped once empty: entering
-/// or leaving a slot is a bit set or cleared, where a hashed set took a
-/// probe of a table as large as the slots viewing the copy (hundreds of
-/// thousands in a title's world, as most of a heap's constant buffer views
-/// read one large copy).
-#[derive(Default)]
-struct SlotBits {
-    /// Per page of slots, its bits and how many are set.
-    pages: Vec<Option<Box<SlotPage>>>,
-}
-
-struct SlotPage {
-    bits: [u64; SlotBits::PAGE / 64],
-    set: u32,
-}
-
-impl SlotBits {
-    const PAGE: usize = 4096;
-
-    fn insert(&mut self, index: u32) {
-        let (page, bit) = (index as usize / Self::PAGE, index as usize % Self::PAGE);
-        if page >= self.pages.len() {
-            self.pages.resize_with(page + 1, || None);
-        }
-        let page = self.pages[page].get_or_insert_with(|| {
-            Box::new(SlotPage {
-                bits: [0; Self::PAGE / 64],
-                set: 0,
-            })
-        });
-        let (word, mask) = (bit / 64, 1u64 << (bit % 64));
-        if page.bits[word] & mask == 0 {
-            page.bits[word] |= mask;
-            page.set += 1;
-        }
-    }
-
-    fn remove(&mut self, index: u32) {
-        let (at, bit) = (index as usize / Self::PAGE, index as usize % Self::PAGE);
-        let Some(Some(page)) = self.pages.get_mut(at) else {
-            return;
-        };
-        let (word, mask) = (bit / 64, 1u64 << (bit % 64));
-        if page.bits[word] & mask != 0 {
-            page.bits[word] &= !mask;
-            page.set -= 1;
-            if page.set == 0 {
-                self.pages[at] = None;
-            }
-        }
-    }
-
-    /// The slots entered, ascending.
-    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
-        self.pages.iter().enumerate().flat_map(|(at, page)| {
-            page.iter().flat_map(move |page| {
-                page.bits.iter().enumerate().flat_map(move |(word, &bits)| {
-                    let base = (at * Self::PAGE + word * 64) as u32;
-                    std::iter::successors((bits != 0).then_some(bits), |&b| {
-                        let b = b & (b - 1);
-                        (b != 0).then_some(b)
-                    })
-                    .map(move |b| base + b.trailing_zeros())
-                })
-            })
-        })
-    }
-}
-
 /// Active range contributions and lazily coalesced disjoint sub-intervals for
 /// one `(Shadow, uav)` pair.
 struct CopySpans {
     shadow: Arc<Shadow>,
     uav: bool,
     bit: Option<u32>,
+    /// Whether `starts`/`ends`/`chunks`/`large` are maintained incrementally.
+    ///
+    /// Zero-copy aliased read-only shadows (`shadow.is_aliased() && !uav`)
+    /// never copy their own bytes on [`refresh`]: when `!shadow.has_widened()`,
+    /// `refresh` skips them entirely; when `shadow.has_widened()`, `refresh`
+    /// only needs to emit `shadow.widened_ranges()` (the live widened SRVs
+    /// backed by the aliased memory). Skipping per-page B-trees and min/max
+    /// heaps for these multi-gigabyte aliased buffers keeps every slot
+    /// transition O(1) (a bit flip in `slots`) and avoids recomputing thousands
+    /// of 64 KiB page buckets during heap scans.
+    track_spans: bool,
     /// Exact ref-counted range starts/ends so global `(min, max)` stays
     /// byte-exact in O(log R) without iterating all ranges, and removing a
     /// boundary range tightens the outer span even within a single 64 KiB page.
@@ -408,12 +332,13 @@ struct CopySpans {
 }
 
 impl CopySpans {
-    fn new(shadow: Arc<Shadow>, uav: bool) -> Self {
+    fn new(shadow: Arc<Shadow>, uav: bool, track_spans: bool) -> Self {
         let bit = shadow.dirty_bit();
         Self {
             shadow,
             uav,
             bit,
+            track_spans,
             starts: Extreme::new(false),
             ends: Extreme::new(true),
             chunks: BTreeMap::new(),
@@ -430,11 +355,41 @@ impl CopySpans {
         self.spans.iter().any(|&(a, b)| a <= from && to <= b)
     }
 
+    /// Computes coalesced spans and hole bytes for an untracked-spans entry
+    /// without permanently enabling incremental tracking (tests and
+    /// diagnostics).
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn snapshot_spans(
+        &self,
+        slots: &crate::slot_table::SlotTable<Seen>,
+        disjoint_spans: bool,
+    ) -> (Vec<(u64, u64)>, u64) {
+        let mut temp = CopySpans::new(self.shadow.clone(), self.uav, true);
+        let copy_ptr = Arc::as_ptr(&self.shadow) as usize;
+        for index in self.slots.iter() {
+            if let Some(Seen::Buffer(shadow, address, len, uav)) = slots.get(&index)
+                && Arc::as_ptr(shadow) as usize == copy_ptr
+                && *uav == self.uav
+            {
+                temp.add_range(*address, address + len, disjoint_spans);
+            }
+        }
+        temp.recompute(disjoint_spans);
+        (temp.spans, temp.hole_bytes)
+    }
+
     /// Records a newly active distinct range `[from, to)`. Returns `true` only
     /// if the coalesced refresh spans can change (keeping interior edits within
     /// existing spans/buckets generation-neutral per #613).
     fn add_range(&mut self, from: u64, to: u64, disjoint_spans: bool) -> bool {
         let was_empty = self.active_ranges == 0;
+        if !self.track_spans {
+            self.active_ranges += 1;
+            if was_empty {
+                self.dirty = true;
+            }
+            return was_empty;
+        }
         let prev_lo = self.starts.first();
         let prev_hi = self.ends.first();
         self.active_ranges += 1;
@@ -508,6 +463,13 @@ impl CopySpans {
     /// buckets keep `hull_generation` steady (#613).
     fn remove_range(&mut self, from: u64, to: u64, disjoint_spans: bool) -> (bool, bool) {
         self.active_ranges = self.active_ranges.saturating_sub(1);
+        let empty = self.active_ranges == 0;
+        if !self.track_spans {
+            if empty {
+                self.dirty = true;
+            }
+            return (empty, empty);
+        }
         let prev_lo = self.starts.first();
         let prev_hi = self.ends.first();
         self.starts.tally(from, false);
@@ -538,7 +500,6 @@ impl CopySpans {
                 }
             }
         }
-        let empty = self.active_ranges == 0;
         let changed = if !disjoint_spans {
             empty || outer_changed
         } else {
@@ -657,7 +618,7 @@ struct Inner {
     ranges: RangesMap<Range, (u32, Arc<Shadow>)>,
     /// Per title texture, the slots viewing it: an entry names its slots, so
     /// releasing the texture ([`Inner::forget`]) does not search the heap.
-    textures: BTreeMap<usize, BTreeSet<u32>>,
+    textures: HashMap<usize, SlotSet, Hashing>,
     /// Per `(copy, uav)` disjoint refresh sub-intervals (`CopySpans`), kept
     /// incrementally and coalesced lazily only when read. Stored densely so
     /// `refresh` indexes directly without hashing.
@@ -707,15 +668,24 @@ fn walk_cache_on() -> bool {
 /// It holds no texture: weak references, since a host texture still held
 /// is found again for its memory (`resource::shared_texture`) and would
 /// keep its heap space after eviction.
-#[derive(Default)]
 struct Walk {
     entries: Vec<Walked>,
     /// Each texture's place in `entries`.
-    at: HashMap<usize, u32>,
+    at: HashMap<usize, u32, Hashing>,
     /// [`crate::resource::GIVE_UPS`] when the entries were last looked at:
     /// once it moves, an entry's tracker may be gone and its bit taken by
     /// another tracker, so each is checked again.
     give_ups: u64,
+}
+
+impl Default for Walk {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            at: HashMap::with_hasher(Hashing::Fold),
+            give_ups: 0,
+        }
+    }
 }
 
 /// A texture of a [`Walk`], and what the walk found of it: its host
@@ -838,7 +808,7 @@ impl Inner {
         Inner {
             slots: crate::slot_table::SlotTable::new(quick_maps),
             ranges: RangesMap::new(quick_maps),
-            textures: BTreeMap::new(),
+            textures: HashMap::with_hasher(Hashing::Fold),
             hulls: Vec::new(),
             hull_pos: HashMap::with_hasher(Hashing::new(quick_maps)),
             active_words: Vec::new(),
@@ -860,18 +830,6 @@ impl Inner {
         }
     }
 
-    /// Slot `index` is set (`set`) or cleared, by `who`: counted only if it
-    /// changes. Returns at once while `VICTORY_SLOT_GROUP=check` is off, so
-    /// unset and `=1` pay no lookup in `slots` under this lock.
-    fn wrote_change(&mut self, index: u32, who: usize, set: bool) {
-        if self.slot_writes.is_none() {
-            return;
-        }
-        if set || self.slots.contains_key(&index) {
-            self.wrote(index, who);
-        }
-    }
-
     /// Slot `index`'s changes so far ([`Inner::slot_writes`]).
     fn writes(&self, index: u32) -> [u64; 3] {
         self.slot_writes
@@ -879,17 +837,115 @@ impl Inner {
             .and_then(|w| w.get(&index).copied())
             .unwrap_or_default()
     }
-}
 
-/// Whether two `Seen` entries name the exact same buffer shadow, byte range,
-/// and access kind (so overwriting a slot with an identical buffer view is a
-/// no-op).
-fn same_buffer(a: &Seen, b: &Seen) -> bool {
-    matches!(
-        (a, b),
-        (Seen::Buffer(sa, aa, la, ua), Seen::Buffer(sb, ab, lb, ub))
-            if Arc::ptr_eq(sa, sb) && aa == ab && la == lb && ua == ub
-    )
+    /// Applies one slot transition (clear or set), updating same-shadow
+    /// read-only buffer entries in place when possible to avoid `SlotTable`
+    /// remove/insert, `Arc` refcount traffic, and bitset/span churn.
+    fn apply_slot(
+        &mut self,
+        index: u32,
+        entry: Option<Cow<'_, Seen>>,
+        who: Option<usize>,
+    ) -> (bool, bool) {
+        let Some(entry) = entry else {
+            let Some(old) = self.slots.remove(&index) else {
+                return (false, false);
+            };
+            if let Some(who) = who {
+                self.wrote(index, who);
+            }
+            return self.count(Some(index), &old, false);
+        };
+        let disjoint = self.disjoint_spans;
+        enum FastPath {
+            Unchanged,
+            SameNonBuffer,
+            SameBufferInPlace {
+                copy_ptr: usize,
+                prev_from: u64,
+                prev_to: u64,
+                new_from: u64,
+                new_to: u64,
+            },
+            Replace,
+        }
+        let fast = match (self.slots.get_mut(&index), entry.as_ref()) {
+            (
+                Some(Seen::Buffer(old_s, old_a, old_l, old_u)),
+                Seen::Buffer(new_s, new_a, new_l, new_u),
+            ) if Arc::ptr_eq(old_s, new_s) && old_u == new_u => {
+                if old_a == new_a && old_l == new_l {
+                    FastPath::Unchanged
+                } else if !*old_u {
+                    let prev_from = *old_a;
+                    let prev_to = *old_a + *old_l;
+                    *old_a = *new_a;
+                    *old_l = *new_l;
+                    FastPath::SameBufferInPlace {
+                        copy_ptr: Arc::as_ptr(new_s) as usize,
+                        prev_from,
+                        prev_to,
+                        new_from: *new_a,
+                        new_to: *new_a + *new_l,
+                    }
+                } else {
+                    FastPath::Replace
+                }
+            }
+            (Some(Seen::Texture(old_r)), Seen::Texture(new_r)) if old_r == new_r => {
+                FastPath::SameNonBuffer
+            }
+            (Some(Seen::Left(old_k)), Seen::Left(new_k)) if old_k == new_k => {
+                FastPath::SameNonBuffer
+            }
+            _ => FastPath::Replace,
+        };
+        match fast {
+            FastPath::Unchanged => (false, false),
+            FastPath::SameNonBuffer => {
+                if let Some(who) = who {
+                    self.wrote(index, who);
+                }
+                (false, false)
+            }
+            FastPath::SameBufferInPlace {
+                copy_ptr,
+                prev_from,
+                prev_to,
+                new_from,
+                new_to,
+            } => {
+                if let Some(who) = who {
+                    self.wrote(index, who);
+                }
+                let mut hulls_changed = false;
+                if let Some(&hull_idx) = self.hull_pos.get(&(copy_ptr, false)) {
+                    let hull = &mut self.hulls[hull_idx as usize];
+                    if hull.track_spans {
+                        hulls_changed |= hull.remove_range(prev_from, prev_to, disjoint).1;
+                        hulls_changed |= hull.add_range(new_from, new_to, disjoint);
+                    }
+                }
+                (false, hulls_changed)
+            }
+            FastPath::Replace => {
+                if let Some(who) = who {
+                    self.wrote(index, who);
+                }
+                let (mut unordered_changed, mut hulls_changed) = (false, false);
+                if let Some(old) = self.slots.remove(&index) {
+                    let (u, h) = self.count(Some(index), &old, false);
+                    unordered_changed |= u;
+                    hulls_changed |= h;
+                }
+                let (u, h) = self.count(Some(index), &entry, true);
+                unordered_changed |= u;
+                hulls_changed |= h;
+                self.slots.insert(index, entry.into_owned());
+                (unordered_changed, hulls_changed)
+            }
+        }
+    }
 }
 
 impl Inner {
@@ -1000,7 +1056,9 @@ impl Inner {
                     let idx = match self.hull_pos.get(&hull_key) {
                         Some(&idx) => idx,
                         None => {
-                            let entry = CopySpans::new(shadow.clone(), key.3);
+                            let track_spans =
+                                !(slot.is_some() && shadow.is_aliased() && !key.3);
+                            let entry = CopySpans::new(shadow.clone(), key.3, track_spans);
                             let bit = entry.bit;
                             let idx = self.hulls.len() as u32;
                             self.hulls.push(entry);
@@ -1046,20 +1104,23 @@ impl Inner {
             }
             Seen::Texture(r) => {
                 if let Some(index) = slot {
-                    let slots = self.textures.entry(*r).or_default();
-                    let new = slots.is_empty();
                     if add {
+                        let slots = self.textures.entry(*r).or_default();
+                        let new = slots.is_empty();
                         slots.insert(index);
-                    } else {
-                        slots.remove(&index);
-                    }
-                    if slots.is_empty() {
-                        self.textures.remove(r);
-                        if let Some(walk) = &mut self.walk {
-                            walk.remove(*r);
+                        if new && let Some(walk) = &mut self.walk {
+                            walk.add(*r);
                         }
-                    } else if new && let Some(walk) = &mut self.walk {
-                        walk.add(*r);
+                    } else if let std::collections::hash_map::Entry::Occupied(mut e) =
+                        self.textures.entry(*r)
+                    {
+                        e.get_mut().remove(index);
+                        if e.get().is_empty() {
+                            e.remove();
+                            if let Some(walk) = &mut self.walk {
+                                walk.remove(*r);
+                            }
+                        }
                     }
                 }
             }
@@ -1103,7 +1164,7 @@ impl Inner {
                 FORGOTTEN[0].fetch_add(1, Relaxed);
                 FORGOTTEN[1].fetch_add(slots.len() as u64, Relaxed);
             }
-            for index in slots {
+            for index in slots.iter() {
                 if self.slots.remove(&index).is_some() {
                     self.wrote(index, 2);
                 }
@@ -1128,29 +1189,10 @@ impl Viewed {
     fn set_from(&self, index: u32, view: Option<&View>, made: bool, who: usize) {
         let seen = view.and_then(|v| if made { seen(v) } else { Some(Seen::Left(left_kind(v))) });
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(next) = &seen
-            && inner
-                .slots
-                .get(&index)
-                .is_some_and(|old| same_buffer(old, next))
-        {
-            return;
-        }
         // Counted only when the slot changes: an unchanged set must not
         // explain a difference `VICTORY_SLOT_GROUP=check` finds.
-        inner.wrote_change(index, who, seen.is_some());
-        let (mut unordered_changed, mut hulls_changed) = (false, false);
-        if let Some(old) = inner.slots.remove(&index) {
-            let (u, h) = inner.count(Some(index), &old, false);
-            unordered_changed |= u;
-            hulls_changed |= h;
-        }
-        if let Some(seen) = seen {
-            let (u, h) = inner.count(Some(index), &seen, true);
-            unordered_changed |= u;
-            hulls_changed |= h;
-            inner.slots.insert(index, seen);
-        }
+        let (unordered_changed, hulls_changed) =
+            inner.apply_slot(index, seen.map(Cow::Owned), Some(who));
         if hulls_changed {
             self.hull_generation.fetch_add(1, Release);
         }
@@ -1188,7 +1230,6 @@ impl Viewed {
         if updates.is_empty() {
             return;
         }
-        use std::borrow::Cow;
 
         let mut views = if self.quick_maps {
             resolve_views(updates, Hashing::Fold)
@@ -1216,28 +1257,11 @@ impl Viewed {
                 BatchUpdate::TestResolved(entry) => entry.as_ref().map(Cow::Borrowed),
                 BatchUpdate::View(..) => views.next().expect("resolved view").map(Cow::Owned),
             };
-            if let Some(next) = entry.as_deref()
-                && inner
-                    .slots
-                    .get(&index)
-                    .is_some_and(|old| same_buffer(old, next))
-            {
-                continue;
-            }
             // `VICTORY_SLOT_GROUP=check`: a heap sync's change counts as the
             // host's, like `set_by_host` (`Inner::slot_writes`).
-            inner.wrote_change(index, 1, entry.is_some());
-            if let Some(old) = inner.slots.remove(&index) {
-                let (u, h) = inner.count(Some(index), &old, false);
-                unordered_changed |= u;
-                hulls_changed |= h;
-            }
-            if let Some(entry) = entry {
-                let (u, h) = inner.count(Some(index), &entry, true);
-                unordered_changed |= u;
-                hulls_changed |= h;
-                inner.slots.insert(index, entry.into_owned());
-            }
+            let (u, h) = inner.apply_slot(index, entry, Some(1));
+            unordered_changed |= u;
+            hulls_changed |= h;
         }
         if hulls_changed {
             self.hull_generation.fetch_add(1, Release);
@@ -1264,7 +1288,7 @@ impl Viewed {
         let (mut unordered_changed, mut hulls_changed) = (false, false);
         for &index in slots {
             if let Some(old) = inner.slots.remove(&index) {
-                inner.wrote_change(index, 1, false);
+                inner.wrote(index, 1);
                 let (u, h) = inner.count(Some(index), &old, false);
                 unordered_changed |= u;
                 hulls_changed |= h;
@@ -1318,9 +1342,28 @@ impl Viewed {
     #[cfg(test)]
     fn ranges(&self) -> Vec<Hull> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let disjoint = inner.disjoint_spans;
-        let mut out = Vec::with_capacity(inner.hulls.len());
-        for entry in &mut inner.hulls {
+        let Inner {
+            slots,
+            hulls,
+            disjoint_spans,
+            ..
+        } = &mut *inner;
+        let disjoint = *disjoint_spans;
+        let mut out = Vec::with_capacity(hulls.len());
+        for entry in hulls.iter_mut() {
+            if !entry.track_spans {
+                let (spans, _) = entry.snapshot_spans(slots, disjoint);
+                for (from, to) in spans {
+                    out.push((
+                        entry.shadow.clone(),
+                        from,
+                        to - from,
+                        entry.uav,
+                        entry.bit,
+                    ));
+                }
+                continue;
+            }
             if entry.dirty {
                 entry.recompute(disjoint);
             }
@@ -1742,6 +1785,15 @@ pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize, 
         if entry.shadow.clean() {
             return;
         }
+        if !entry.track_spans {
+            // Zero-copy aliased read-only shadows never copy their own bytes on
+            // refresh; only live widened SRVs backed by this shadow need
+            // refreshing from the aliased title memory.
+            for (address, len) in entry.shadow.widened_ranges() {
+                add(&entry.shadow, address as usize, len as usize);
+            }
+            return;
+        }
         if entry.dirty {
             entry.recompute(disjoint);
         }
@@ -2044,13 +2096,21 @@ pub(crate) fn log(frames: f64) {
         let disjoint = inner.disjoint_spans;
         let (mut all_hulls, mut uav_hulls, mut hole_bytes, mut span_count) =
             (0u64, 0u64, 0u64, 0usize);
-        for entry in &mut inner.hulls {
-            if entry.dirty {
-                entry.recompute(disjoint);
-            }
-            hole_bytes = hole_bytes.saturating_add(entry.hole_bytes);
-            span_count += entry.spans.len();
-            let entry_bytes: u64 = entry.spans.iter().map(|&(a, b)| b - a).sum();
+        let Inner { slots, hulls, .. } = &mut *inner;
+        for entry in hulls.iter_mut() {
+            let (entry_bytes, entry_spans, entry_holes) = if !entry.track_spans {
+                let (spans, holes) = entry.snapshot_spans(slots, disjoint);
+                let bytes: u64 = spans.iter().map(|&(a, b)| b - a).sum();
+                (bytes, spans.len(), holes)
+            } else {
+                if entry.dirty {
+                    entry.recompute(disjoint);
+                }
+                let bytes: u64 = entry.spans.iter().map(|&(a, b)| b - a).sum();
+                (bytes, entry.spans.len(), entry.hole_bytes)
+            };
+            hole_bytes = hole_bytes.saturating_add(entry_holes);
+            span_count += entry_spans;
             all_hulls = all_hulls.saturating_add(entry_bytes);
             if entry.uav {
                 uav_hulls = uav_hulls.saturating_add(entry_bytes);
@@ -3798,5 +3858,140 @@ void main(uint3 id : SV_DispatchThreadID) {
         viewed.cache_walk(true);
         let cached = time("cached walk");
         eprintln!("cached walk {:.1}x faster", plain / cached);
+    }
+
+    /// Aliased read-only shadows skip incremental span bookkeeping
+    /// (`track_spans = false`), update same-shadow slots in place, report
+    /// exact spans to `ranges()`, evict cleanly via `forget_copy`, and emit
+    /// only live widened SRV ranges in `refresh()` (pruning dropped widened
+    /// views back to `clean() == true`).
+    #[test]
+    fn aliased_readonly_spans_stay_lazy_update_in_place_and_refresh_widened_only() {
+        use crate::backend::HostMemory;
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        const SIZE: usize = 1 << 20; // 1 MiB (> 256 KiB merge gap)
+        let backing = vec![0u8; SIZE];
+        let base = backing.as_ptr() as u64;
+        let (buf, data) = host.shared_buffer(SIZE as u64).unwrap();
+        // SAFETY: live D3D12 buffer owned by `buf`.
+        let gpu = unsafe { buf.GetGPUVirtualAddress() };
+        let shadow = Shadow::new_aliased(buf, data, gpu, base, SIZE as u64, 0);
+        assert!(shadow.is_aliased() && shadow.clean());
+
+        let viewed = Viewed::with_options(true, true, true);
+        let e0 = Some(Seen::Buffer(shadow.clone(), base + 0x1000, 0x1000, false));
+        let e1 = Some(Seen::Buffer(shadow.clone(), base + 0x8_0000, 0x1000, false));
+        let mut retry = Vec::new();
+        viewed.set_batch_resolved::<false>(
+            &[
+                (10, BatchUpdate::TestResolved(&e0)),
+                (20, BatchUpdate::TestResolved(&e1)),
+            ],
+            &mut retry,
+        );
+        assert!(retry.is_empty());
+
+        // Overwrite slot 20 in place with a different offset on the same shadow.
+        let e1_moved = Some(Seen::Buffer(shadow.clone(), base + 0xA_0000, 0x2000, false));
+        viewed.set_batch_resolved::<false>(
+            &[(20, BatchUpdate::TestResolved(&e1_moved))],
+            &mut retry,
+        );
+        {
+            let inner = viewed.inner.lock().unwrap();
+            assert_eq!(inner.hulls.len(), 1);
+            assert!(
+                !inner.hulls[0].track_spans,
+                "aliased read-only shadow must stay lazy"
+            );
+            assert!(inner.hulls[0].chunks.is_empty());
+        }
+
+        // `ranges()` computes exact disjoint spans without turning off laziness.
+        let mut got_ranges: Vec<(u64, u64)> = viewed
+            .ranges()
+            .into_iter()
+            .map(|(_, a, l, _, _)| (a - base, l))
+            .collect();
+        got_ranges.sort_unstable();
+        assert_eq!(got_ranges, vec![(0x1000, 0x1000), (0xA_0000, 0x2000)]);
+        assert!(
+            !viewed.inner.lock().unwrap().hulls[0].track_spans,
+            "snapshot_spans must preserve lazy mode"
+        );
+
+        // Clean aliased shadow emits nothing in `refresh()`.
+        let mut refreshed = Vec::new();
+        refresh(&viewed, |_, a, l| refreshed.push((a as u64 - base, l as u64)));
+        assert!(refreshed.is_empty());
+
+        // Creating a widened SRV makes `shadow.clean()` false: `refresh()` must
+        // emit only the live widened range while keeping `track_spans == false`.
+        let widened = shadow.widened(base + 0x1000, 120, 0).expect("widened SRV");
+        assert!(!shadow.clean());
+        refresh(&viewed, |_, a, l| refreshed.push((a as u64 - base, l as u64)));
+        assert_eq!(refreshed, vec![(0x1000, 120)]);
+        assert!(
+            !viewed.inner.lock().unwrap().hulls[0].track_spans,
+            "widened aliased shadow must still skip per-slot span B-trees"
+        );
+
+        // Dropping the last widened view prunes it and restores `clean() == true`.
+        drop(widened);
+        refreshed.clear();
+        refresh(&viewed, |_, a, l| refreshed.push((a as u64 - base, l as u64)));
+        assert!(refreshed.is_empty());
+        assert!(shadow.clean(), "dropping last widened view restores clean()");
+
+        // Also verify `forget_copy` evicts all slots of a lazy aliased shadow.
+        let (buf2, data2) = host.shared_buffer(0x10000).unwrap();
+        // SAFETY: live D3D12 buffer owned by `buf2`.
+        let gpu2 = unsafe { buf2.GetGPUVirtualAddress() };
+        let lazy_shadow = Shadow::new_aliased(buf2, data2, gpu2, base, 0x10000, 0);
+        let viewed2 = Viewed::with_options(true, true, true);
+        viewed2.set_buffer_slot(5, Some((&lazy_shadow, base, 0x1000, false)));
+        viewed2.set_buffer_slot(9000, Some((&lazy_shadow, base + 0x2000, 0x1000, false)));
+        {
+            let mut inner = viewed2.inner.lock().unwrap();
+            assert!(!inner.hulls[0].track_spans);
+            let (_, hulls_changed) = inner.forget_copy(Arc::as_ptr(&lazy_shadow) as usize);
+            assert!(hulls_changed);
+            assert!(inner.hulls.is_empty());
+            assert!(!inner.slots.contains_key(&5));
+            assert!(!inner.slots.contains_key(&9000));
+        }
+    }
+
+    /// Texture slot tracking promotes from inline `SmallVec` to paged `SlotBits`
+    /// above `SlotSet::INLINE` and clears every slot when `forget` runs.
+    #[test]
+    fn texture_slot_set_promotes_and_forgets_all_slots() {
+        let mut inner = Inner::new(false, true, true);
+        inner.walk = Some(Walk::default());
+        let tex = 0xDEAD_BEEF_usize;
+        let count = (SlotSet::INLINE + 16) as u32;
+        for i in 0..count {
+            let slot = i * 513 + 7;
+            inner.apply_slot(slot, Some(Cow::Owned(Seen::Texture(tex))), None);
+        }
+        assert_eq!(inner.textures[&tex].len(), count as usize);
+        assert!(matches!(inner.textures[&tex], SlotSet::Many(_)));
+        // Overwriting an existing texture slot with the same texture stays intact.
+        inner.apply_slot(7, Some(Cow::Owned(Seen::Texture(tex))), None);
+        assert_eq!(inner.textures[&tex].len(), count as usize);
+        // Clearing a couple slots leaves the texture active.
+        inner.apply_slot(7, None, None);
+        assert_eq!(inner.textures[&tex].len(), (count - 1) as usize);
+        // Releasing the texture forgets every remaining slot.
+        inner.forget(tex);
+        assert!(!inner.textures.contains_key(&tex));
+        assert!(inner.walk.as_ref().unwrap().entries.is_empty());
+        for i in 0..count {
+            let slot = i * 513 + 7;
+            assert!(!inner.slots.contains_key(&slot));
+        }
     }
 }

@@ -637,6 +637,7 @@ impl Shadow {
             views.retain(|(_, _, _, view)| view.strong_count() > 0);
         }
         views.push((address, len, w, Arc::downgrade(&widened)));
+        self.has_widened.store(true, Ordering::Release);
         drop(views);
         let mut ranges = WIDENED_RANGES.lock().unwrap_or_else(|e| e.into_inner());
         if ranges.len().is_power_of_two() {
@@ -644,19 +645,51 @@ impl Shadow {
         }
         ranges.push((address, len, Arc::downgrade(&widened)));
         WIDENED_ANY.store(true, Ordering::Release);
-        self.has_widened.store(true, Ordering::Release);
         Some(widened)
     }
 
+    /// Live `(start, len)` title-memory ranges of widened SRVs backed by this
+    /// shadow, pruning expired weak references and clearing `has_widened` once
+    /// none remain.
+    pub(crate) fn widened_ranges(&self) -> Vec<(u64, u64)> {
+        if !self.has_widened.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut views = self.widened.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        views.retain(|&(start, len, _, ref view)| {
+            if view.strong_count() > 0 {
+                out.push((start, len));
+                true
+            } else {
+                false
+            }
+        });
+        if views.is_empty() {
+            self.has_widened.store(false, Ordering::Release);
+        }
+        out
+    }
+
+    fn live_widened(&self) -> Vec<Arc<Widened>> {
+        let mut views = self.widened.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = Vec::new();
+        views.retain(|(_, _, _, view)| {
+            if let Some(upgraded) = view.upgrade() {
+                live.push(upgraded);
+                true
+            } else {
+                false
+            }
+        });
+        if views.is_empty() {
+            self.has_widened.store(false, Ordering::Release);
+        }
+        live
+    }
+
     fn refresh_widened(&self, from: usize, to: usize) {
-        let views: Vec<_> = self
-            .widened
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter_map(|(_, _, _, view)| view.upgrade())
-            .collect();
-        for view in views {
+        for view in self.live_widened() {
             view.refresh(self, from, to);
         }
     }
@@ -1400,10 +1433,13 @@ impl Shadow {
             if self.has_widened.load(Ordering::Acquire) {
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
                 let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
+                let views = self.live_widened();
                 for &(from, to) in ranges {
                     let (from, to) = (from.max(start), to.min(end));
                     if from < to {
-                        self.refresh_widened(from, to);
+                        for view in &views {
+                            view.refresh(self, from, to);
+                        }
                     }
                 }
             }

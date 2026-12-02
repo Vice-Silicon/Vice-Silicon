@@ -58,7 +58,6 @@ impl<T> SlotTable<T> {
             .as_ref()
     }
 
-    #[cfg(test)]
     pub(crate) fn get_mut(&mut self, index: &u32) -> Option<&mut T> {
         let index = *index;
         if index >= DENSE_LIMIT {
@@ -70,6 +69,7 @@ impl<T> SlotTable<T> {
             .as_mut()
     }
 
+    #[cfg(test)]
     pub(crate) fn contains_key(&self, index: &u32) -> bool {
         self.get(index).is_some()
     }
