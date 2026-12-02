@@ -23,6 +23,7 @@
 
 #[cfg(windows)]
 mod crash;
+pub mod descriptor_sites;
 pub mod graphics_experiments;
 pub mod masked;
 pub mod probe_guard;
