@@ -34,9 +34,7 @@
 //! `VICTORY_TEST_FREEZE_SECS` (12) after it: a page of the same buffer onto
 //! an old heap (A), a page of a second reserved buffer onto a small heap of
 //! its own (B), and, where the new heap was mapped, a page of the same
-//! buffer onto it (C). Where this d3d12 has its kernel watch (the
-//! zero-copy line's `kernel_watch`), its GPU pulse and allocation pulse run
-//! beside and tell on stderr what of theirs took 100 ms or more. `VICTORY_TEST_FREEZE_READS=0` leaves the reads out,
+//! buffer onto it (C). `VICTORY_TEST_FREEZE_READS=0` leaves the reads out,
 //! `VICTORY_TEST_FREEZE_ALLOCS` puts that many buffers in the residency set
 //! and one more each round, `VICTORY_TEST_FREEZE_HEAP_TILES` makes the
 //! heaps smaller, `VICTORY_TEST_FREEZE_CHUNK` the calls.
@@ -50,8 +48,8 @@
 //! them as the write guards do. None of them was needed for the freeze.
 //!
 //! Ignored in the suite (memory and time): run it alone with `--ignored`,
-//! with the zero-copy line's switches (`VICTORY_D3D12_TILES_CPU_WAIT=2`
-//! and the rest) under wine-zc, one case at a time; `VICTORY_TEST_FREEZE_MAX_MS`
+//! with direct memory's switches (`VICTORY_D3D12_TILES_CPU_WAIT=2` and
+//! the rest), one case at a time; `VICTORY_TEST_FREEZE_MAX_MS`
 //! makes it fail when a probe took longer. Skipped without tiles unless
 //! `VICTORY_TEST_NO_SKIP=1`.
 
@@ -994,7 +992,7 @@ fn mappings_hold_nothing_up_after_a_big_load_and_an_idle_queue() {
         probe(&mut probes, 1, &probe_b, i, "after");
         if allocs > 0 {
             // One allocation more, committed into the set by the next
-            // mapping's flush (watched by d3d12's kernel watch).
+            // mapping's flush.
             more.push(k.buffer(D3D12_HEAP_TYPE_DEFAULT, TILE));
         }
         if first {
@@ -1024,7 +1022,7 @@ fn mappings_hold_nothing_up_after_a_big_load_and_an_idle_queue() {
             .collect::<Vec<_>>()
             .join("; ")
     );
-    // What the pulse thread saw is on stderr; give it a last summary.
+    // Let what our D3D12 tells on stderr come out before the end.
     std::thread::sleep(Duration::from_millis(300));
     drop(new);
     keep_stop.store(true, std::sync::atomic::Ordering::Relaxed);
