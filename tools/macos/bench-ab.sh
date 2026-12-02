@@ -44,6 +44,18 @@ while [ $# -gt 0 ]; do
         *) echo "unknown argument $1" >&2; exit 2 ;;
     esac
 done
+check_count() {
+    case "$2" in
+        ''|*[!0-9]*) ;;
+        *) [ "$2" -ge "$3" ] 2>/dev/null && return 0 ;;
+    esac
+    echo "$1 must be an integer of at least $3, got '$2'" >&2
+    exit 2
+}
+# The comparator needs two runs per side, and zero measured frames never exits.
+check_count --runs "$runs" 2
+check_count --frames "$frames" 1
+check_count --warmup "$warmup" 0
 [ -n "$exe" ] || { echo "--exe <game executable> is needed" >&2; exit 2; }
 [ -f "$replay" ] || { echo "no replay script $replay" >&2; exit 2; }
 mkdir -p "$out"

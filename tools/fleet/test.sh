@@ -405,6 +405,8 @@ eq "newest round with only verifications" "" "$(newest_round_at "$(jq -c '.[2:]'
 eq "newest round with no tasks" "" "$(newest_round_at '[]')"
 eq "time limit default with few samples" 6 "$(printf '3600\n3600\n' | time_limit_hours 6)"
 eq "time limit from the 90th percentile" 6 "$(printf '3600\n3600\n7200\n' | time_limit_hours 6)"
+eq "time limit uses nearest-rank P90 with ten samples" 8 \
+    "$(printf '%s\n' 1000 2000 3000 4000 5000 6000 7000 8000 9000 10000 | time_limit_hours 6)"
 eq "time limit at least 2 hours" 2 "$(printf '60\n60\n60\n' | time_limit_hours 6)"
 eq "time limit at most 12 hours" 12 "$(printf '90000\n90000\n90000\n' | time_limit_hours 6)"
 clean=$(jq -c '.failures = [] | .wine.failed = 0' <<< "$good")

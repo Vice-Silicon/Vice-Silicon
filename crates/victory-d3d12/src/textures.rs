@@ -97,7 +97,9 @@ pub(crate) fn usage(desc: &D3D12_RESOURCE_DESC, metal: u32) -> u32 {
     let mut usage = texture_usage::SHADER_READ | texture_usage::PIXEL_FORMAT_VIEW;
     if desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 {
         usage |= texture_usage::SHADER_WRITE;
-        if matches!(metal, 53 | 54 | 103) {
+        // no RG32Uint: needs 64-bit texture atomics (not on M1), and
+        // we never report them, so no shader asks for them
+        if matches!(metal, 53 | 54) {
             usage |= texture_usage::SHADER_ATOMIC;
         }
     }
@@ -953,5 +955,20 @@ pub(crate) fn forget_views(texture: Handle, buffer: Handle) {
         if v != 0 && v != texture {
             residency::release(gpu, v);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rg32_uint_uavs_are_made_without_atomics() {
+        let desc = D3D12_RESOURCE_DESC {
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        assert_eq!(usage(&desc, 103) & texture_usage::SHADER_ATOMIC, 0);
+        assert_ne!(usage(&desc, 53) & texture_usage::SHADER_ATOMIC, 0);
     }
 }

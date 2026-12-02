@@ -5,17 +5,24 @@
 #   tools/macos/replay.sh <capture folder> [replay arguments]
 # Paths among the arguments (the capture, --shaders, --retranslate, --image)
 # are macOS paths; they are handed to Wine as Z: paths.
-# WINE defaults to the Wine that tools/macos/build-crossover-wine.sh builds,
-# WINEPREFIX to target/wineprefix-replay. VICTORY_DIAGNOSTICS=1 runs the
+# WINE defaults to this checkout's Wine, then the shared cache link.
+# WINEPREFIX defaults to target/wineprefix-replay. VICTORY_DIAGNOSTICS=1 runs the
 # build with the diagnostics feature (the one a recording run uses). The
 # VICTORY_* switches of the translator are passed on (for --retranslate).
 # The GPU is shared: do not run this while a title runs.
 set -e
+case "${WINE:-}" in
+    ''|/*) ;;
+    *) WINE="$PWD/$WINE" ;;
+esac
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 TARGET=x86_64-pc-windows-gnullvm
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
-WINE="${WINE:-$HOME/Library/Caches/victory-macos/target/wine-cx/bin/wine}"
+if [ -z "${WINE:-}" ]; then
+    WINE="$ROOT/target/wine-cx/bin/wine"
+    [ -x "$WINE" ] || WINE="$HOME/Library/Caches/victory-macos/target/wine-cx/bin/wine"
+fi
 [ -x "$WINE" ] || { echo "no Wine at $WINE: run tools/macos/build-crossover-wine.sh first" >&2; exit 1; }
 [ $# -ge 1 ] || { echo "usage: tools/macos/replay.sh <capture folder> [replay arguments]" >&2; exit 1; }
 if [ "${VICTORY_DIAGNOSTICS:-0}" = 1 ]; then

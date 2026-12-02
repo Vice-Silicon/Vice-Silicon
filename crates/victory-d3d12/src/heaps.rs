@@ -381,20 +381,7 @@ pub(crate) fn encode_ahead(batch: &mut Batch, queued: &mut [Ahead]) -> bool {
 /// The kernel's pipeline, made once.
 fn pipeline(gpu: &Gpu) -> Option<Handle> {
     static PSO: OnceLock<Option<Handle>> = OnceLock::new();
-    *PSO.get_or_init(|| {
-        #[cfg(victory_present_kernel)]
-        {
-            gpu.wm
-                .compute_pipeline(gpu.device, swapchain::KERNEL, c"heap_translate")
-                .inspect_err(|e| eprintln!("victory-d3d12: heap_translate: {e}"))
-                .ok()
-        }
-        #[cfg(not(victory_present_kernel))]
-        {
-            let _ = gpu;
-            None
-        }
-    })
+    *PSO.get_or_init(|| kernels::pipeline(gpu, c"heap_translate"))
 }
 
 /// Translations run (their slots), for tests and reports.

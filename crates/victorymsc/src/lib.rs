@@ -163,7 +163,19 @@ pub unsafe extern "system" fn victory_msc_size_and_align(params: *mut c_void) ->
     call(7, params)
 }
 
-/// The pipeline archive (`VICTORY_D3D12_PIPELINE_ARCHIVE`), unix call 8:
+/// A Metal library compiled from its source: `params` is a `SourceParams`
+/// (`crates/victorymsc-unix`), whose `library` is the new library on
+/// success (0 returned).
+///
+/// # Safety
+/// `params` points to a `SourceParams` whose device is live and whose
+/// source is NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn victory_msc_library_from_source(params: *mut c_void) -> i32 {
+    call(8, params)
+}
+
+/// The pipeline archive (`VICTORY_D3D12_PIPELINE_ARCHIVE`), unix call 9:
 /// `params` is an `ArchiveParams` (`crates/victorymsc-unix`'s `archive`).
 /// 0 on success.
 ///
@@ -171,15 +183,15 @@ pub unsafe extern "system" fn victory_msc_size_and_align(params: *mut c_void) ->
 /// `params` points to an `ArchiveParams` whose device and folder are live.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn victory_msc_archive(params: *mut c_void) -> i32 {
-    call(8, params)
+    call(9, params)
 }
 
-/// Makes a pipeline with the archive, unix call 9: `params` is an
+/// Makes a pipeline with the archive, unix call 10: `params` is an
 /// `ArchivedParams` (`crates/victorymsc-unix`'s `archive`). 0 on success.
 ///
 /// # Safety
 /// `params` points to an `ArchivedParams` whose Metal objects are live.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn victory_msc_archived_pipeline(params: *mut c_void) -> i32 {
-    call(9, params)
+    call(10, params)
 }

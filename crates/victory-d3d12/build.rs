@@ -1,10 +1,10 @@
-//! Compiles presentation's Metal kernel, and the one that applies an
-//! `ExecuteIndirect` count on the GPU, where Apple's Metal compiler is (a
-//! Mac with Xcode or the Metal toolchain). Without it, swap chains whose
-//! buffers a `CAMetalLayer` cannot show as they are (RGBA8) are refused
-//! (`victory_present_kernel` unset); the others present by a copy. The
-//! source lives here, as a string, so that the repository holds only file
-//! types its asset policy allows.
+//! Writes our Metal kernels' source (presentation's, the one that applies an
+//! `ExecuteIndirect` count on the GPU, and the rest `src/kernels.rs` lists)
+//! to `OUT_DIR`, and compiles it where Apple's Metal compiler is (a Mac with
+//! Xcode or the Metal toolchain; `victory_present_kernel`). Without it, the
+//! source is compiled at run time by victorymsc, which needs no Xcode
+//! (#1016). The source lives here, as a string, so that the repository holds
+//! only file types its asset policy allows.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -530,7 +530,7 @@ fn main() {
         println!("cargo::rustc-cfg=victory_present_kernel");
     } else {
         println!(
-            "cargo::warning=no Metal compiler (xcrun metal): RGBA8 swap chains of victory-d3d12 are refused"
+            "cargo::warning=no Metal compiler (xcrun metal): victory-d3d12's kernels are compiled from their source at run time"
         );
     }
 }

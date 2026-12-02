@@ -316,17 +316,7 @@ fn pipeline(gpu: &Gpu, name: &'static std::ffi::CStr) -> Option<Handle> {
     if let Some(&(_, pso)) = made.iter().find(|(n, _)| *n == name) {
         return pso;
     }
-    #[cfg(victory_present_kernel)]
-    let pso = gpu
-        .wm
-        .compute_pipeline(gpu.device, swapchain::KERNEL, name)
-        .inspect_err(|e| eprintln!("victory-d3d12: {name:?}: {e}"))
-        .ok();
-    #[cfg(not(victory_present_kernel))]
-    let pso = {
-        let _ = gpu;
-        None
-    };
+    let pso = kernels::pipeline(gpu, name);
     made.push((name, pso));
     pso
 }

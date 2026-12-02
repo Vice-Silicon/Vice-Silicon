@@ -44,7 +44,7 @@ pub const FAIL_ON_MISS: u64 = 1 << 2;
 const MAX_SHARDS: usize = 512;
 
 /// A request about the archive, as both sides lay it out
-/// (`victory_metal::ArchiveParams`): unix call 8.
+/// (`victory_metal::ArchiveParams`): unix call 9.
 #[repr(C)]
 pub struct ArchiveParams {
     /// 0 opens the archive in `dir` (once a process; again, says what was
@@ -92,7 +92,7 @@ pub struct ArchiveParams {
 const _: () = assert!(size_of::<ArchiveParams>() == 912);
 
 /// A pipeline to make with the archive, as both sides lay it out
-/// (`victory_metal::ArchivedParams`): unix call 9.
+/// (`victory_metal::ArchivedParams`): unix call 10.
 #[repr(C)]
 pub struct ArchivedParams {
     /// In: 0 a compute pipeline of `function`, 1 the render pipeline
@@ -692,7 +692,7 @@ fn counts(p: &mut ArchiveParams, a: &Archive) {
     p.folder[n] = 0;
 }
 
-/// Unix call 8's work.
+/// Unix call 9's work.
 ///
 /// # Safety
 /// `p`'s device and folder are valid for the call.
@@ -769,7 +769,7 @@ pub unsafe fn request(p: &mut ArchiveParams) -> Result<(), String> {
     }
 }
 
-/// Unix call 8: `args` is an `ArchiveParams` the DLL owns for the call.
+/// Unix call 9: `args` is an `ArchiveParams` the DLL owns for the call.
 pub(crate) unsafe extern "C" fn call(args: *mut c_void) -> u32 {
     // SAFETY: the DLL passes an `ArchiveParams` it owns for the call.
     let p = unsafe { &mut *args.cast::<ArchiveParams>() };
@@ -845,7 +845,7 @@ unsafe fn compute(device: Id, function: Id) -> Result<(Id, bool), String> {
     }
 }
 
-/// Unix call 9: a pipeline made with the archive; `args` is an
+/// Unix call 10: a pipeline made with the archive; `args` is an
 /// `ArchivedParams` the DLL owns for the call.
 pub(crate) unsafe extern "C" fn pipeline(args: *mut c_void) -> u32 {
     // SAFETY: the DLL passes an `ArchivedParams` it owns for the call.

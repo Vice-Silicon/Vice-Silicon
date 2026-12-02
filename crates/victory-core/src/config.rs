@@ -107,10 +107,10 @@ impl Config {
         };
         let cache_dir = env_path("VICTORY_CACHE_DIR")
             .or(file.cache_dir)
-            .map_or_else(|| default_dir("cache"), Ok)?;
+            .map_or_else(|| default_dir(env_path, "cache"), Ok)?;
         let data_dir = env_path("VICTORY_DATA_DIR")
             .or(file.data_dir)
-            .map_or_else(|| default_dir("data"), Ok)?;
+            .map_or_else(|| default_dir(env_path, "data"), Ok)?;
         ensure_data_outside_cache(&data_dir, &cache_dir)?;
         Ok(Config {
             game_dir: env_path("VICTORY_GAME_DIR").or(file.game_dir),
@@ -185,11 +185,10 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
 }
 
 /// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache).
-fn default_dir(name: &str) -> Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+fn default_dir(env_path: impl Fn(&str) -> Option<PathBuf>, name: &str) -> Result<PathBuf> {
+    let base = env_path("LOCALAPPDATA")
+        .or_else(|| env_path("XDG_CACHE_HOME"))
+        .or_else(|| env_path("HOME").map(|home| home.join(".cache")))
         .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")?;
     Ok(base.join("victory").join(name))
 }
@@ -216,6 +215,43 @@ mod tests {
         let error = Config::load_from(&path, |_| None).unwrap_err().to_string();
         assert!(error.contains("victory.toml"), "{error}");
         assert!(error.contains("not a regular file"), "{error}");
+    }
+
+    #[test]
+    fn default_user_directories_skip_empty_environment_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let xdg = tmp.path().join("xdg");
+        for (xdg_env, expected_root) in [
+            (OsString::new(), home.join(".cache")),
+            (xdg.clone().into_os_string(), xdg),
+        ] {
+            let env = |key: &str| match key {
+                "LOCALAPPDATA" => Some(OsString::new()),
+                "XDG_CACHE_HOME" => Some(xdg_env.clone()),
+                "HOME" => Some(home.clone().into_os_string()),
+                _ => None,
+            };
+            let cfg = Config::load_from(&tmp.path().join("victory.toml"), env).unwrap();
+            assert_eq!(cfg.cache_dir, expected_root.join("victory").join("cache"));
+            assert_eq!(cfg.data_dir, expected_root.join("victory").join("data"));
+        }
+    }
+
+    #[test]
+    fn missing_default_user_directory_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = |key: &str| match key {
+            "HOME" | "LOCALAPPDATA" | "XDG_CACHE_HOME" => Some(OsString::new()),
+            _ => None,
+        };
+        let error = Config::load_from(&tmp.path().join("victory.toml"), env)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("cannot determine a user directory"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -289,9 +325,11 @@ mod tests {
 
     #[test]
     fn environment_overrides_file() {
+        let tmp = tempfile::tempdir().unwrap();
         let file = FilePaths {
             game_dir: Some("from-file".into()),
             cache_dir: Some("cache-from-file".into()),
+            data_dir: Some(tmp.path().join("data")),
             ..Default::default()
         };
         let env = |k: &str| (k == "VICTORY_GAME_DIR").then(|| OsString::from("from-env"));
@@ -302,31 +340,49 @@ mod tests {
 
     #[test]
     fn empty_env_values_are_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let defaults = isolated_paths(tmp.path());
         let file = FilePaths {
             game_dir: Some("from-file".into()),
             ..Default::default()
         };
-        let env = |k: &str| (k == "VICTORY_GAME_DIR").then(OsString::new);
+        let env = |k: &str| {
+            (k == "VICTORY_GAME_DIR")
+                .then(OsString::new)
+                .or_else(|| defaults(k))
+        };
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-file"));
     }
 
     #[test]
     fn empty_test_titles_env_is_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let defaults = isolated_paths(tmp.path());
         let file = FilePaths {
             test_titles: vec!["from-file".into()],
             ..Default::default()
         };
-        let env = |k: &str| (k == "VICTORY_TEST_TITLES").then(OsString::new);
+        let env = |k: &str| {
+            (k == "VICTORY_TEST_TITLES")
+                .then(OsString::new)
+                .or_else(|| defaults(k))
+        };
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.test_titles, vec![PathBuf::from("from-file")]);
     }
 
     #[test]
     fn test_titles_env_splits_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let defaults = isolated_paths(tmp.path());
         let value = std::env::join_paths(["first", "second"]).unwrap();
         let file = FilePaths::default();
-        let env = |k: &str| (k == "VICTORY_TEST_TITLES").then(|| value.clone());
+        let env = |k: &str| {
+            (k == "VICTORY_TEST_TITLES")
+                .then(|| value.clone())
+                .or_else(|| defaults(k))
+        };
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(
             cfg.test_titles,
