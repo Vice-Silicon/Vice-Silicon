@@ -119,11 +119,23 @@ fn format_support(
         | D3D12_FORMAT_SUPPORT1_BUFFER
         | D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER
         | D3D12_FORMAT_SUPPORT1_RENDER_TARGET
-        | D3D12_FORMAT_SUPPORT1_BLENDABLE
-        | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
+        | D3D12_FORMAT_SUPPORT1_BLENDABLE;
     if matches!(format, DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R32_UINT) {
         one |= D3D12_FORMAT_SUPPORT1_IA_INDEX_BUFFER;
     }
+    // Apple GPUs render to and blend the packed 16-bit formats, but a
+    // shader cannot write them (no `Write` in Metal's pixel format
+    // capabilities), so stores through a typed view of one are lost. Say
+    // so, as D3DMetal does: VIctory then makes such textures R8G8B8A8
+    // (`victory_gpu::resource::target_format`), which Grand Theft Auto VI's
+    // sun mask (B5G5R5A1, written by a compute pass) needs to be lit.
+    if matches!(
+        format,
+        DXGI_FORMAT_B5G6R5_UNORM | DXGI_FORMAT_B5G5R5A1_UNORM | DXGI_FORMAT_B4G4R4A4_UNORM
+    ) {
+        return (one, D3D12_FORMAT_SUPPORT2_NONE);
+    }
+    one |= D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
     let mut two = D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
     if matches!(format, DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_SINT) {
         two |= D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_ADD
@@ -167,5 +179,51 @@ mod tests {
         // A size that is not the structure's is refused.
         // SAFETY: the size check refuses before anything is written.
         assert!(unsafe { check(D3D12_FEATURE_ARCHITECTURE, (&raw mut a).cast(), 4) }.is_err());
+    }
+
+    #[test]
+    fn packed_16_bit_formats_are_targets_but_not_typed_uavs() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let support = |format| {
+            let mut d = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+                Format: format,
+                ..Default::default()
+            };
+            // SAFETY: a structure of the type the feature names, of its size.
+            unsafe {
+                check(
+                    D3D12_FEATURE_FORMAT_SUPPORT,
+                    (&raw mut d).cast(),
+                    size_of_val(&d) as u32,
+                )
+            }
+            .unwrap();
+            (d.Support1, d.Support2)
+        };
+        for format in [
+            DXGI_FORMAT_B5G6R5_UNORM,
+            DXGI_FORMAT_B5G5R5A1_UNORM,
+            DXGI_FORMAT_B4G4R4A4_UNORM,
+        ] {
+            let (one, two) = support(format);
+            assert_ne!(
+                one.0 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0,
+                0,
+                "{format:?}"
+            );
+            assert_eq!(
+                one.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0,
+                0,
+                "{format:?}"
+            );
+            assert_eq!(two, D3D12_FORMAT_SUPPORT2_NONE, "{format:?}");
+        }
+        // Formats a shader can write keep their typed views.
+        let (one, two) = support(DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_ne!(
+            one.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0,
+            0
+        );
+        assert_ne!(two.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0, 0);
     }
 }
