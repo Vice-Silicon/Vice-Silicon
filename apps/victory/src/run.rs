@@ -335,6 +335,10 @@ pub fn run(
         return Ok(0);
     }
     victory_loader::report_crashes();
+    // VICTORY_QUIT_FILE: once that file exists, the title's audio streams
+    // are closed and the process exits (run scripts end runs with it).
+    #[cfg(windows)]
+    victory_hle::modules::audio::quit::start();
     // Upstream also writes the pipeline book from a title thread's shutdown
     // (`set_before_thread_shutdown`), which this loader has no hook for. The
     // book is written on a clean exit and on a host GPU failure instead, so a
