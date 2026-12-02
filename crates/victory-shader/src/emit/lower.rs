@@ -2681,14 +2681,7 @@ impl<'a> Lower<'a> {
     /// The f32 of the f16 in the low bits of `h` (`dx.op.legacyF16ToF32`), in
     /// `block`.
     fn f16_to_f32(&mut self, block: usize, h: V) -> V {
-        self.s.op(
-            block,
-            "legacyF16ToF32",
-            Attr::ReadNone,
-            self.s.t.f32,
-            131,
-            &[h],
-        )
+        self.s.widen_half(block, h)
     }
 
     /// The f16 of the f32 `f`, rounded to nearest even, in the low bits
