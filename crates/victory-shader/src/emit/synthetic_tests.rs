@@ -1513,3 +1513,115 @@ fn a_translated_program_runs_on_metal_with_its_root_signature() {
         }
     }
 }
+
+#[test]
+fn branch_and_phi_compute_survives_local_cse_on_gpu() {
+    // A wave32 compute shader with duplicate integer arithmetic in the entry
+    // block, a divergent if/else diamond producing phis, and post-merge raw
+    // UAV output. Exercises bounded local CSE end-to-end through DXIL,
+    // reflection, Metal/D3DMetal, and WARP.
+    let words = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0502,
+        0xFA00_0020, // s_load_dwordx4 s[20:23], s[4:5], 0x20
+        0xF408_0A02,
+        0xFA00_0040, // s_load_dwordx4 s[40:43], s[4:5], 0x40
+        0x3420_0084, // v_lshlrev_b32 v16, 4, v0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE038_1000,
+        0x8005_0C10, // buffer_load_dwordx4 v[12:15], v16, s[20:23], 0 offen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0x4A02_1B0C, // v_add_nc_u32 v1, v12, v13
+        0x4A04_1B0C, // v_add_nc_u32 v2, v12, v13 (duplicate int add in entry)
+        0x3606_1F0E, // v_and_b32 v3, v14, v15
+        0x3808_1F0E, // v_or_b32 v4, v14, v15
+        0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+        0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+        0xBF88_0002, // s_cbranch_execz +2
+        0x4A02_1D01, // v_add_nc_u32 v1, v1, v14
+        0x3804_1F02, // v_or_b32 v2, v2, v15
+        0x897E_147E, // s_xor_b32 exec_lo, exec_lo, s20
+        0xBF88_0002, // s_cbranch_execz +2
+        0x4A02_1F01, // v_add_nc_u32 v1, v1, v15
+        0x3604_1D02, // v_and_b32 v2, v2, v14
+        0xBEFE_0314, // s_mov_b32 exec_lo, s20
+        0x4A06_0303, // v_add_nc_u32 v3, v3, v1
+        0x4A08_0504, // v_add_nc_u32 v4, v4, v2
+        0xE078_1000,
+        0x800A_0110, // buffer_store_dwordx4 v[1:4], v16, s[40:43], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let shader = build(&words).expect("translated");
+    assert!(shader.dxil.starts_with(b"DXBC"));
+    assert!(!shader.heap);
+    assert!(!shader.heap_writes);
+    assert_eq!(shader.user_data_dwords(), 4);
+    assert!(shader.root_srvs.is_empty());
+    assert!(shader.root_uavs.is_empty());
+
+    let mut input = Vec::with_capacity(32 * 4);
+    let mut want = Vec::with_capacity(32 * 4);
+    for lane in 0..32u32 {
+        let a = match lane {
+            0 => 0,
+            1 => u32::MAX,
+            2 => 0x8000_0000,
+            _ => lane.wrapping_mul(0x0101_0101) ^ 0x1357_9BDF,
+        };
+        let b = lane.wrapping_mul(0x0010_0007).wrapping_add(0xDEAD_0001);
+        let c = (lane << 24) | 0x00A5_5A00 | (lane ^ 0x1F);
+        let d = !c ^ (lane.wrapping_mul(17));
+        input.extend([a, b, c, d]);
+
+        let sum = a.wrapping_add(b);
+        let (v1, v2) = if lane < 16 {
+            (sum.wrapping_add(c), sum | d)
+        } else {
+            (sum.wrapping_add(d), sum & c)
+        };
+        let v3 = (c & d).wrapping_add(v1);
+        let v4 = (c | d).wrapping_add(v2);
+        want.extend([v1, v2, v3, v4]);
+    }
+    let views = [
+        View::Buffer {
+            data: &[0],
+            stride: Stride::Raw,
+        },
+        View::Buffer {
+            data: &input,
+            stride: Stride::Structured(16),
+        },
+        View::RawUav(32 * 4),
+    ];
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &views,
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        assert_eq!(out[0], want, "{label}: branch+phi output mismatch");
+        ran += 1;
+    }
+    assert!(ran > 0, "no device");
+}
