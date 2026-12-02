@@ -10271,10 +10271,11 @@ impl<'a> Lower<'a> {
             let o = vaddr(self, u8::from(*idxen))?;
             off = self.s.m.bin(c, Bin::Add, off, o);
         }
-        if !matches!(
+        let has_soffset = !matches!(
             soffset,
             Operand::Scalar { code: NULL, .. } | Operand::Const(128)
-        ) {
+        );
+        if has_soffset {
             let so = self.operand(inst, soffset)?;
             off = self.s.m.bin(c, Bin::Add, off, so);
         }
@@ -10301,6 +10302,7 @@ impl<'a> Lower<'a> {
             self.half_views.insert(place);
         }
         let (base, extra) = self.built_offset(src)?;
+        let has_offset = *offen || *offset != 0 || has_soffset || base != 0 || extra.is_some();
         if base != 0 {
             let b = self.s.m.i32(base);
             off = self.s.m.bin(c, Bin::Add, off, b);
@@ -10491,7 +10493,7 @@ impl<'a> Lower<'a> {
                 if count != 4 {
                     return Err("a typed buffer store of some channels or at an offset");
                 }
-                if *offen || *offset != 0 || matches!(off, V::Inst(_)) {
+                if has_offset || matches!(off, V::Inst(_)) {
                     return Err("a typed buffer store at an offset");
                 }
                 return self.typed_buffer_store_32(site, src, u, typed_h, index, &vals, guard);
@@ -10506,7 +10508,7 @@ impl<'a> Lower<'a> {
                 if count != 4 {
                     return Err("a typed buffer store of some channels or at an offset");
                 }
-                if *offen || *offset != 0 || matches!(off, V::Inst(_)) {
+                if has_offset || matches!(off, V::Inst(_)) {
                     return Err("a typed buffer store at an offset");
                 }
                 let h = typed_h.ok_or("a typed buffer store")?;
@@ -10620,7 +10622,7 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if typed && !d16 {
-            if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
+            if has_offset || matches!(off, V::Inst(_)) {
                 return Err("a typed buffer load at an offset");
             }
             if uav {
@@ -10637,7 +10639,7 @@ impl<'a> Lower<'a> {
         }
         let mut typed_h = None;
         let r = if typed {
-            if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
+            if has_offset || matches!(off, V::Inst(_)) {
                 return Err("a typed buffer load at an offset");
             }
             if uav {
