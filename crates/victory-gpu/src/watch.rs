@@ -1726,6 +1726,10 @@ fn changed(g: &mut Held, first: usize, last: usize, save: bool, why: Open) -> bo
 /// leaving their protection as it is. With `save`, before the write lands:
 /// trackers armed for a page they had taken keep its bytes.
 fn mark_changed(g: &mut Guards, first: usize, last: usize, save: bool) {
+    // `VICTORY_DESCRIPTOR_STORES`: the adopted view heap, watched by no
+    // tracker, has its slots there marked.
+    #[cfg(windows)]
+    crate::port_descriptors::pages_changed(first.saturating_mul(PAGE), last.saturating_mul(PAGE));
     for (&page, holders) in g.holders.range(first..last) {
         for c in holders {
             let first_write = {
@@ -1931,6 +1935,14 @@ pub(crate) fn notify_written(at: usize, len: usize) {
 pub(crate) fn notify_written_runs(runs: &[(usize, usize)]) {
     if runs.is_empty() {
         return;
+    }
+    // `VICTORY_DESCRIPTOR_STORES`: as in [`mark_changed`], also where no
+    // tracker holds the pages.
+    #[cfg(windows)]
+    if crate::port_descriptors::any() {
+        for &(at, len) in runs {
+            crate::port_descriptors::pages_changed(at, at.saturating_add(len));
+        }
     }
     let mut g = guards();
     if g.holders.is_empty() && g.alias_of.is_empty() {

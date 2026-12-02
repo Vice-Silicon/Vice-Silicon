@@ -19,6 +19,9 @@ pub(crate) mod host;
 // Also built for tests, which run where `host` cannot.
 #[cfg(any(windows, test))]
 mod paged;
+// The heap syncs' side of the descriptor store hooks (`VICTORY_DESCRIPTOR_STORES`).
+#[cfg(windows)]
+mod stores;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -74,6 +77,12 @@ pub(crate) struct Heap {
     /// `VICTORY_GPU_HEAPS=1` (`VictoryTranslateHeapAhead`).
     #[cfg(windows)]
     gpu_records: std::sync::OnceLock<Option<gpu::RecordsBacking>>,
+    /// `VICTORY_DESCRIPTOR_STORES`: the token of this heap's adoption
+    /// (`crate::port_descriptors`), whose slots the title's writers and our
+    /// calls mark for the syncs ([`stores`]); its pages are then not watched
+    /// (`written`).
+    #[cfg(windows)]
+    told: Option<u64>,
 }
 
 #[cfg(windows)]
@@ -255,6 +264,11 @@ fn mirror(handle: u64) {
     // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
     // the `SHADER_HEAPS` lock we hold here.
     let heap = unsafe { &*(at as *const Heap) };
+    // `VICTORY_DESCRIPTOR_STORES`: the written slot marked for the next sync,
+    // as a fault on its page would have marked the page.
+    if heap.told.is_some() {
+        crate::port_descriptors::mark(handle);
+    }
     let Some(index) = heap.index(handle) else {
         return;
     };
@@ -411,6 +425,8 @@ pub(crate) fn log_sync(frames: f64) {
     );
     #[cfg(windows)]
     gpu::log_stats(frames);
+    #[cfg(windows)]
+    crate::port_descriptors::log(frames);
 }
 
 /// `VICTORY_VIEW_PROBE=1` (off by default): counts views a heap sync
@@ -602,6 +618,8 @@ pub(crate) fn sync_heaps() {
     const SUB_PAGE: usize = 4 << 10;
     let page_size = crate::watch::PAGE;
     sync_stat(SyncStat::TakeUs, taking.elapsed().as_micros() as u64);
+    // `VICTORY_DESCRIPTOR_STORES`: the adopted heap's marked slots.
+    stores::sync_marked(batch_slots);
     let mut page_buf = SYNC_PAGE_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
     if page_buf.len() < page_size {
         page_buf.resize(page_size, 0);
@@ -925,6 +943,11 @@ impl Drop for Heap {
         // round, so it is taken here after the heaps' lock is let go.
         drop(heaps);
         crate::memory::release(at);
+        // `VICTORY_DESCRIPTOR_STORES`: nothing more is marked for it.
+        #[cfg(windows)]
+        if let Some(token) = self.told {
+            crate::port_descriptors::let_go(token);
+        }
     }
 }
 
@@ -2005,6 +2028,13 @@ pub(crate) extern "system" fn create_heap(
         }
     };
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    // `VICTORY_DESCRIPTOR_STORES`: the title's writers mark this heap's slots.
+    #[cfg(windows)]
+    let told = stores::adopt(
+        placed && visible && desc.kind == VIEWS_KIND,
+        start,
+        desc.count,
+    );
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
@@ -2015,11 +2045,13 @@ pub(crate) extern "system" fn create_heap(
         #[cfg(windows)]
         pending: Default::default(),
         #[cfg(windows)]
-        written: (placed && visible)
+        written: (placed && visible && told.is_none())
             .then(|| crate::watch::track(start as usize, size as usize, true))
             .flatten(),
         #[cfg(windows)]
         gpu_records: std::sync::OnceLock::new(),
+        #[cfg(windows)]
+        told,
     });
     #[cfg(windows)]
     let at = std::ptr::from_ref::<Heap>(&heap) as usize;
