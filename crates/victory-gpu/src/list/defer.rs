@@ -953,7 +953,11 @@ mod pool {
             for k in 0..n {
                 let _ = std::thread::Builder::new()
                     .name(format!("victory-translate-{k}"))
-                    .spawn(work);
+                    .spawn(|| {
+                        // `VICTORY_HOST_QOS`: raised with the submit worker.
+                        crate::cores::started(crate::cores::Role::Translate);
+                        work()
+                    });
             }
         });
         let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());

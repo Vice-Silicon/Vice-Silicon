@@ -1258,6 +1258,27 @@ fn current() -> MutexGuard<'static, Option<Current>> {
     CURRENT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `VICTORY_HOST_QOS` (victory-gpu's `cores`, which raises victory-submit
+/// and the threads it waits for): the calling thread at
+/// `THREAD_PRIORITY_HIGHEST` or above, so the GPU's completions reach the
+/// title's fences from the fastest cores.
+fn raise_with_host_qos() {
+    let on = std::env::var("VICTORY_HOST_QOS").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"));
+    if !on {
+        return;
+    }
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    };
+    // SAFETY: the calling thread's own priority.
+    unsafe {
+        let now = GetThreadPriority(GetCurrentThread());
+        if now < THREAD_PRIORITY_HIGHEST.0 {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        }
+    }
+}
+
 /// The thread that waits for committed command buffers, started once.
 fn waiter() {
     static STARTED: OnceLock<()> = OnceLock::new();
@@ -1266,6 +1287,7 @@ fn waiter() {
         std::thread::Builder::new()
             .name("victory-d3d12 completion".into())
             .spawn(|| {
+                raise_with_host_qos();
                 let Some(gpu) = gpu() else { return };
                 loop {
                     let item = {

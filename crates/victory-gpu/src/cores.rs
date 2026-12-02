@@ -32,6 +32,15 @@
 //!   as many as the Mac has cores of its fastest level ([`Plan`]). Here the
 //!   chain is `victory-submit`. The level is read from the kernel
 //!   (`hw.perflevel0.physicalcpu`), else from `VICTORY_HW_CORES_*`.
+//! - `VICTORY_HOST_QOS=1` (ignored with `VICTORY_CORES=auto`): every thread
+//!   of ours that a frame waits for at `THREAD_PRIORITY_HIGHEST`, the plan
+//!   or not: `victory-submit`, `victory-flight`, the translation pool
+//!   (`victory-translate-*`, `VICTORY_DEFER_RECORD`) and victory-d3d12's
+//!   completion thread. The pipeline workers stay below normal, and the
+//!   title's threads, its presenting thread too, as the title set them.
+//!   `VICTORY_HOST_QOS=critical`: `victory-submit` at
+//!   `THREAD_PRIORITY_TIME_CRITICAL` instead (a fixed Mach priority 63, as
+//!   the title's own presenting thread runs).
 #![allow(dead_code)]
 
 use std::cell::Cell;
@@ -43,12 +52,27 @@ use std::sync::{Mutex, OnceLock};
 pub enum Role {
     /// `victory-submit`: prepares the host submissions.
     Submit,
+    /// `victory-flight`: lands them once the GPU is done.
+    Flight,
+    /// `victory-translate-*`: translates the title's lists
+    /// (`VICTORY_DEFER_RECORD`).
+    Translate,
 }
 
 impl Role {
     fn name(self) -> &'static str {
         match self {
             Role::Submit => "victory-submit",
+            Role::Flight => "victory-flight",
+            Role::Translate => "victory-translate",
+        }
+    }
+
+    /// The Windows priority `VICTORY_HOST_QOS` gives the role.
+    fn raised_to(self, mode: Qos) -> i32 {
+        match (self, mode) {
+            (Role::Submit, Qos::Critical) => THREAD_PRIORITY_TIME_CRITICAL,
+            _ => THREAD_PRIORITY_HIGHEST,
         }
     }
 }
@@ -58,15 +82,64 @@ impl Role {
 pub const CHAIN: [(Role, u32); 1] = [(Role::Submit, 1)];
 
 const THREAD_PRIORITY_HIGHEST: i32 = 2;
+const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
 
-/// The calling thread does `role`: raised if `VICTORY_CORES`' plan says so.
-/// Called once, as the thread starts.
+/// The calling thread does `role`: raised if `VICTORY_CORES`' plan says so,
+/// else with `VICTORY_HOST_QOS`. Called once, as the thread starts.
 pub fn started(role: Role) {
-    if let Some(plan) = plan()
-        && plan.raises(role)
-    {
-        raise_this_thread(THREAD_PRIORITY_HIGHEST);
+    if let Some(plan) = plan() {
+        if plan.raises(role) {
+            raise_this_thread(THREAD_PRIORITY_HIGHEST);
+        }
+    } else if let Some(mode) = qos() {
+        raise_this_thread(role.raised_to(mode));
     }
+}
+
+/// `VICTORY_HOST_QOS`: how our threads a frame waits for are raised.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Qos {
+    /// `1` (anything but the values below): `THREAD_PRIORITY_HIGHEST`.
+    Highest,
+    /// `critical`: `victory-submit` at `THREAD_PRIORITY_TIME_CRITICAL`, the
+    /// rest at `THREAD_PRIORITY_HIGHEST`.
+    Critical,
+}
+
+fn parse_qos(value: Option<&str>) -> Option<Qos> {
+    match value?.trim() {
+        "" | "0" | "off" => None,
+        "critical" | "time-critical" | "15" => Some(Qos::Critical),
+        _ => Some(Qos::Highest),
+    }
+}
+
+/// What `VICTORY_HOST_QOS` asks for; `None` with `VICTORY_CORES=auto`,
+/// whose plan decides then.
+pub fn qos() -> Option<Qos> {
+    static Q: OnceLock<Option<Qos>> = OnceLock::new();
+    *Q.get_or_init(|| {
+        let q = parse_qos(std::env::var("VICTORY_HOST_QOS").ok().as_deref());
+        if q.is_some() && plan().is_some() {
+            tracing::info!(
+                "VICTORY_HOST_QOS is ignored: VICTORY_CORES decides which threads are raised"
+            );
+            return None;
+        }
+        if let Some(q) = q {
+            tracing::info!(
+                ?q,
+                "our threads a frame waits for (victory-submit, -flight, -translate, victory-d3d12 \
+                 completion) raised to THREAD_PRIORITY_HIGHEST{} (VICTORY_HOST_QOS)",
+                if q == Qos::Critical {
+                    ", victory-submit to TIME_CRITICAL"
+                } else {
+                    ""
+                }
+            );
+        }
+        q
+    })
 }
 
 /// The presenting thread is in PresentX: its kernel id is noted, so that
@@ -501,23 +574,26 @@ fn raise_this_thread(priority: i32) {
 
 /// What `VICTORY_CORES` raised, for the frame report.
 pub fn raised() -> String {
-    let Some(plan) = plan() else {
-        return "our threads as started (VICTORY_CORES not auto)".into();
-    };
     let r = RAISED.lock().unwrap_or_else(|e| e.into_inner());
     let each: Vec<String> = r
         .iter()
         .map(|&(f, t, n)| format!("{f}->{t} x{n}"))
         .collect();
-    format!(
-        "VICTORY_CORES: {}; Windows priorities raised so far (from->to): {}",
-        plan.text(),
-        if each.is_empty() {
-            "none".into()
-        } else {
-            each.join(", ")
-        }
-    )
+    let each = if each.is_empty() {
+        "none".into()
+    } else {
+        each.join(", ")
+    };
+    if let Some(plan) = plan() {
+        format!(
+            "VICTORY_CORES: {}; Windows priorities raised so far (from->to): {each}",
+            plan.text()
+        )
+    } else if let Some(q) = qos() {
+        format!("VICTORY_HOST_QOS={q:?}; Windows priorities raised so far (from->to): {each}")
+    } else {
+        "our threads as started (VICTORY_CORES not auto, VICTORY_HOST_QOS unset)".into()
+    }
 }
 
 #[cfg(test)]
@@ -534,6 +610,31 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn host_qos_raises_our_threads_a_frame_waits_for() {
+        for off in [None, Some(""), Some("0"), Some(" off ")] {
+            assert_eq!(parse_qos(off), None);
+        }
+        assert_eq!(parse_qos(Some("1")), Some(Qos::Highest));
+        assert_eq!(parse_qos(Some("critical")), Some(Qos::Critical));
+        assert_eq!(parse_qos(Some("15")), Some(Qos::Critical));
+        for role in [Role::Submit, Role::Flight, Role::Translate] {
+            assert_eq!(role.raised_to(Qos::Highest), THREAD_PRIORITY_HIGHEST);
+        }
+        assert_eq!(
+            Role::Submit.raised_to(Qos::Critical),
+            THREAD_PRIORITY_TIME_CRITICAL
+        );
+        assert_eq!(
+            Role::Flight.raised_to(Qos::Critical),
+            THREAD_PRIORITY_HIGHEST
+        );
+        assert_eq!(
+            Role::Translate.raised_to(Qos::Critical),
+            THREAD_PRIORITY_HIGHEST
+        );
     }
 
     #[test]
