@@ -19,6 +19,10 @@
 //! ```sh
 //! tools/macos/test-wine.sh -p victory-gpu --lib inplace_probe -- --ignored --nocapture --test-threads=1
 //! ```
+//!
+//! The reserved-buffer probe (`inplace_probe_6_remap_cpu_visible_tiles`)
+//! runs on our D3D12 too (`tools/macos/test-metal.sh victory-gpu --lib
+//! inplace_probe_6 -- --ignored`), with `VICTORY_D3D12_TILES=1`.
 
 use std::ffi::c_void;
 use std::time::Instant;
@@ -875,7 +879,9 @@ fn inplace_probe_6_remap_cpu_visible_tiles() {
     // shortcut: under D3DMetal this passes without the null mapping taking
     // effect: the tile keeps its heap tile, and the copy out of it reads
     // what the fetch's fresh buffer held anyway, zeros (`crate::tiled` maps
-    // unmapped pages to a tile of zeros instead).
+    // unmapped pages to a tile of zeros instead). Our D3D12
+    // (`VICTORY_D3D12_TILES=1`) maps a null tile to a tile of zeros of its
+    // own, as Metal's unmap is not reliable (`victory-d3d12`'s `tiles` test).
     let bytes = rig.fetch(&reserved, 0, K64).unwrap();
     assert!(bytes.iter().all(|&byte| byte == 0), "null tile reads as zeros");
     // SAFETY: null-mapping the GPU view leaves the CPU heap tile alive.
