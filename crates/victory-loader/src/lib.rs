@@ -38,6 +38,9 @@ pub mod resolution;
 pub mod resolve;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod step_lines;
 #[cfg(windows)]
 mod threads;
 #[cfg(windows)]
