@@ -9714,6 +9714,7 @@ impl Host {
                 }
             };
             let texture = &source;
+            let mut mark_fg_present = false;
             if crate::external::framegen_enabled() {
                 if p.framegen.is_none()
                     && let Some(mt) = crate::external::metal_texture(texture)
@@ -9787,9 +9788,13 @@ impl Host {
                             } else {
                                 self.execute(&[&p.copy]);
                             }
-                            let pace = fg.half_frame_pace_secs();
-                            crate::external::present_pace(&p.swap_chain, pace);
-                            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                            fg.note_frame_ready();
+                            // Show the interpolated picture on the next vsync
+                            // with no minimum-duration delay after the previous
+                            // real frame (interval 1 keeps displaySyncEnabled
+                            // steady without toggling layer props).
+                            crate::external::present_pace(&p.swap_chain, 0.0);
+                            let _ = p.swap_chain.Present(1, DXGI_PRESENT(0));
                             crate::external::note_framegen_presented(true);
 
                             // Pass 2: real frame on the next back buffer + update prev_pic.
@@ -9832,6 +9837,8 @@ impl Host {
                             if let Some((buffer, footprint)) = capture {
                                 crate::capture::save_read_back(frame, &buffer, &footprint);
                             }
+                            let pace = fg.half_frame_pace_secs();
+                            crate::external::present_pace(&p.swap_chain, pace);
                             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
                             fg.mark_real_presented();
                             crate::external::note_framegen_presented(false);
@@ -9852,7 +9859,8 @@ impl Host {
                     // present real frame and seed `prev_pic` for the next pair.
                     list.CopyResource(&prev_pic, texture);
                     crate::external::present_pace(&p.swap_chain, 0.0);
-                    fg.mark_real_presented();
+                    fg.reset_pacing();
+                    mark_fg_present = true;
                     crate::external::note_framegen_presented(false);
                 }
             }
@@ -9898,6 +9906,11 @@ impl Host {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            if mark_fg_present
+                && let Some(Ok(fg)) = &mut p.framegen
+            {
+                fg.mark_real_presented();
+            }
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));

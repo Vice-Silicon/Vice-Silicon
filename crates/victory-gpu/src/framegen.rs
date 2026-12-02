@@ -50,6 +50,89 @@ struct Pipeline {
     primed: bool,
 }
 
+/// Tracks real inter-frame render work time (excluding `Present()` waits) to
+/// compute the half-frame pacing delay for the real picture of a FrameGen pair.
+///
+/// Using a short sliding median of pure work time (measured from the end of
+/// the previous `Present` to just before the next pair's first `Present`)
+/// avoids two failure modes of wall-clock EMA pacing:
+/// - **Feedback ratchet**: `Present()` waits on `CAMetalLayer.nextDrawable()`
+///   never feed back into the interval estimate.
+/// - **Compile spikes**: a one- or two-frame pipeline compilation hitch does
+///   not inflate the median or stall subsequent fast frames.
+struct FramePacer {
+    recent_work: [f64; Self::WINDOW],
+    len: usize,
+    next: usize,
+    last_present_end: Option<Instant>,
+}
+
+impl FramePacer {
+    const WINDOW: usize = 5;
+    /// Fraction of the median render-work interval to hold the interpolated
+    /// frame on screen before showing the real frame. Slightly below `0.5` to
+    /// absorb display refresh quantization (`presentDrawable:afterMinimumDuration:`
+    /// rounds up to the next vsync) without exhausting the swap chain's drawables.
+    const HALF_FRAME_RATIO: f64 = 0.45;
+    const MIN_PACE_SECS: f64 = 0.004;
+    const MAX_PACE_SECS: f64 = 0.25;
+    const DEFAULT_WORK_SECS: f64 = 1.0 / 30.0;
+
+    fn new() -> Self {
+        Self {
+            recent_work: [0.0; Self::WINDOW],
+            len: 0,
+            next: 0,
+            last_present_end: None,
+        }
+    }
+
+    /// Clears collected work-time samples across resize, menu/world
+    /// transitions, or interpolation resets while keeping `last_present_end`.
+    fn reset_window(&mut self) {
+        self.len = 0;
+        self.next = 0;
+    }
+
+    /// Records the pure work time elapsed since the end of the previous
+    /// real-frame `Present()`, before the current pair's `Present()` calls.
+    fn note_frame_ready(&mut self, now: Instant) {
+        if let Some(prev_end) = self.last_present_end {
+            let dt = now.saturating_duration_since(prev_end).as_secs_f64();
+            self.push_work_sample(dt);
+        }
+    }
+
+    /// Records when the real frame's `Present()` returned so the next frame's
+    /// work time excludes all swap-chain / CoreAnimation wait time.
+    fn mark_present_finished(&mut self, now: Instant) {
+        self.last_present_end = Some(now);
+    }
+
+    fn push_work_sample(&mut self, dt: f64) {
+        if dt.is_finite() && (0.001..=2.0).contains(&dt) {
+            self.recent_work[self.next] = dt;
+            self.next = (self.next + 1) % Self::WINDOW;
+            self.len = (self.len + 1).min(Self::WINDOW);
+        }
+    }
+
+    fn median_work_secs(&self) -> f64 {
+        if self.len == 0 {
+            return Self::DEFAULT_WORK_SECS;
+        }
+        let mut sorted = [0.0; Self::WINDOW];
+        sorted[..self.len].copy_from_slice(&self.recent_work[..self.len]);
+        sorted[..self.len].sort_by(f64::total_cmp);
+        sorted[(self.len - 1) / 2]
+    }
+
+    fn half_frame_pace_secs(&self) -> f64 {
+        (self.median_work_secs() * Self::HALF_FRAME_RATIO)
+            .clamp(Self::MIN_PACE_SECS, Self::MAX_PACE_SECS)
+    }
+}
+
 /// Per-presenter MetalFX Frame Generation state held by `host::Presenter`.
 pub(crate) struct FrameGenPresenter {
     client: &'static Client,
@@ -62,8 +145,7 @@ pub(crate) struct FrameGenPresenter {
     interp_out: Option<(ID3D12Resource, u32, u32, DXGI_FORMAT)>,
     pipeline: Option<Pipeline>,
     has_prev_valid: bool,
-    last_real_present: Option<Instant>,
-    smooth_dt: f64,
+    pacer: FramePacer,
 }
 
 impl FrameGenPresenter {
@@ -87,8 +169,7 @@ impl FrameGenPresenter {
             interp_out: None,
             pipeline: None,
             has_prev_valid: false,
-            last_real_present: None,
-            smooth_dt: 1.0 / 30.0,
+            pacer: FramePacer::new(),
         })
     }
 
@@ -117,6 +198,7 @@ impl FrameGenPresenter {
             .ok()?;
             self.prev_picture = Some((tex, width, height, format));
             self.has_prev_valid = false;
+            self.pacer.reset_window();
             if let Some(p) = &mut self.pipeline {
                 p.primed = false;
             }
@@ -148,25 +230,29 @@ impl FrameGenPresenter {
         self.has_prev_valid
     }
 
-    /// Marks `prev_picture` as populated and updates the smoothed inter-frame
-    /// pacing interval, returning the half-frame pacing duration in seconds.
-    pub(crate) fn mark_real_presented(&mut self) -> f64 {
+    /// Records the pure render-work time before presenting an interpolated +
+    /// real frame pair, excluding swap-chain `Present()` waits.
+    pub(crate) fn note_frame_ready(&mut self) {
+        self.pacer.note_frame_ready(Instant::now());
+    }
+
+    /// Clears collected work-time samples when interpolation is skipped
+    /// (menus, resets, or surface recreation).
+    pub(crate) fn reset_pacing(&mut self) {
+        self.pacer.reset_window();
+    }
+
+    /// Marks `prev_picture` as populated and records when the real frame's
+    /// `Present()` returned.
+    pub(crate) fn mark_real_presented(&mut self) {
         self.has_prev_valid = true;
-        let now = Instant::now();
-        if let Some(prev) = self.last_real_present {
-            let dt = now.duration_since(prev).as_secs_f64();
-            if dt.is_finite() && (0.004..=2.0).contains(&dt) {
-                self.smooth_dt = self.smooth_dt * 0.7 + dt * 0.3;
-            }
-        }
-        self.last_real_present = Some(now);
-        (self.smooth_dt * 0.5).clamp(0.004, 0.25)
+        self.pacer.mark_present_finished(Instant::now());
     }
 
     /// Returns the half-frame pacing duration to use before presenting the
-    /// interpolated frame.
+    /// real frame after the interpolated frame.
     pub(crate) fn half_frame_pace_secs(&self) -> f64 {
-        (self.smooth_dt * 0.5).clamp(0.004, 0.25)
+        self.pacer.half_frame_pace_secs()
     }
 
     /// Records `encode_split` -> `MTLFXFrameInterpolator` -> `encode_ui_over`
@@ -262,7 +348,7 @@ impl FrameGenPresenter {
         let delta_time = if snap.frame_ms.is_finite() && snap.frame_ms > 0.1 {
             (snap.frame_ms / 1000.0).clamp(1.0 / 240.0, 0.5)
         } else {
-            self.smooth_dt.clamp(1.0 / 240.0, 0.5) as f32
+            self.pacer.median_work_secs().clamp(1.0 / 240.0, 0.5) as f32
         };
         let (near, far) = if snap.near.is_finite()
             && snap.far.is_finite()
@@ -442,4 +528,106 @@ fn create_texture(
         )?;
     }
     texture.ok_or_else(windows::core::Error::empty)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::FramePacer;
+
+    #[test]
+    fn pacer_excludes_present_waits_and_never_ratchets() {
+        let mut pacer = FramePacer::new();
+        let mut t = Instant::now();
+        pacer.mark_present_finished(t);
+
+        // Real render work is 300 ms, while swap-chain Present() stalls 200 ms.
+        for _ in 0..10 {
+            t += Duration::from_millis(300);
+            pacer.note_frame_ready(t);
+            let pace = pacer.half_frame_pace_secs();
+            assert!(
+                (pace - 0.135).abs() < 1e-6,
+                "expected 0.135s pace (0.45 * 300 ms), got {pace}"
+            );
+            t += Duration::from_millis(200);
+            pacer.mark_present_finished(t);
+        }
+    }
+
+    #[test]
+    fn pacer_ignores_shader_compile_spikes() {
+        let mut pacer = FramePacer::new();
+        let mut t = Instant::now();
+        pacer.mark_present_finished(t);
+
+        for work_ms in [300, 305, 1800, 295, 300, 1900, 302] {
+            t += Duration::from_millis(work_ms);
+            pacer.note_frame_ready(t);
+            t += Duration::from_millis(2);
+            pacer.mark_present_finished(t);
+        }
+        let pace = pacer.half_frame_pace_secs();
+        assert!(
+            (pace - 0.302 * 0.45).abs() < 0.003,
+            "two compile spikes should not inflate median pace, got {pace}"
+        );
+    }
+
+    #[test]
+    fn pacer_adapts_quickly_across_scene_and_reset() {
+        let mut pacer = FramePacer::new();
+        let mut t = Instant::now();
+        pacer.mark_present_finished(t);
+
+        // Heavy scene (~450 ms) then lighter scene (~240 ms).
+        for _ in 0..5 {
+            t += Duration::from_millis(450);
+            pacer.note_frame_ready(t);
+            pacer.mark_present_finished(t);
+        }
+        assert!((pacer.half_frame_pace_secs() - 0.450 * 0.45).abs() < 1e-6);
+
+        for _ in 0..3 {
+            t += Duration::from_millis(240);
+            pacer.note_frame_ready(t);
+            pacer.mark_present_finished(t);
+        }
+        assert!(
+            (pacer.half_frame_pace_secs() - 0.240 * 0.45).abs() < 1e-6,
+            "median should drop to lighter scene within 3 frames"
+        );
+
+        // Resetting clears old samples so the first world frame seeds immediately.
+        pacer.reset_window();
+        t += Duration::from_millis(320);
+        pacer.note_frame_ready(t);
+        assert!((pacer.half_frame_pace_secs() - 0.320 * 0.45).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pacer_clamps_bounds_and_ignores_huge_stalls() {
+        let mut pacer = FramePacer::new();
+        let mut t = Instant::now();
+        pacer.mark_present_finished(t);
+
+        // 10 s loading pause is ignored, leaving the conservative default.
+        t += Duration::from_secs(10);
+        pacer.note_frame_ready(t);
+        assert!((pacer.half_frame_pace_secs() - (1.0 / 30.0) * 0.45).abs() < 1e-6);
+
+        // Very fast frame clamps to MIN_PACE_SECS (4 ms).
+        pacer.mark_present_finished(t);
+        t += Duration::from_millis(4);
+        pacer.note_frame_ready(t);
+        assert!((pacer.half_frame_pace_secs() - 0.004).abs() < 1e-6);
+
+        // Very slow frame clamps to MAX_PACE_SECS (250 ms).
+        pacer.reset_window();
+        pacer.mark_present_finished(t);
+        t += Duration::from_millis(1200);
+        pacer.note_frame_ready(t);
+        assert!((pacer.half_frame_pace_secs() - 0.25).abs() < 1e-6);
+    }
 }
