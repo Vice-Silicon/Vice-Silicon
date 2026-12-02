@@ -800,6 +800,7 @@ pub(crate) fn copy_region(
                 let (sl, ss) = split(s, src.Anonymous.SubresourceIndex);
                 let w = ((s.desc.Width as u32) >> sl).max(1);
                 let h = (s.desc.Height >> sl).max(1);
+                let depth = subresource_depth(&s.desc, sl);
                 let (ox, oy, oz, w, h, dp) = match b {
                     Some(b) => (
                         b.left,
@@ -809,7 +810,7 @@ pub(crate) fn copy_region(
                         b.bottom - b.top,
                         b.back - b.front,
                     ),
-                    None => (0, 0, 0, w, h, 1),
+                    None => (0, 0, 0, w, h, depth),
                 };
                 let (via, src_block, dst_size) = blocks_copy(s, d, dl, [x, y], [w, h, dp]);
                 Some(Cmd::TextureToTexture {
@@ -1049,6 +1050,16 @@ pub(crate) fn forget_views(texture: Handle, buffer: Handle) {
     }
 }
 
+/// Depth of one mip level of `desc`: for 3-D textures, the halved depth
+/// (at least 1); for 1-D and 2-D textures/arrays, 1 per subresource slice.
+fn subresource_depth(desc: &D3D12_RESOURCE_DESC, level: u32) -> u32 {
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        (u32::from(desc.DepthOrArraySize) >> level).max(1)
+    } else {
+        1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1061,5 +1072,26 @@ mod tests {
         };
         assert_eq!(usage(&desc, 103) & texture_usage::SHADER_ATOMIC, 0);
         assert_ne!(usage(&desc, 53) & texture_usage::SHADER_ATOMIC, 0);
+    }
+
+    #[test]
+    fn subresource_depth_scales_3d_mips_and_keeps_2d_arrays_at_one() {
+        let vol = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            DepthOrArraySize: 64,
+            ..Default::default()
+        };
+        assert_eq!(subresource_depth(&vol, 0), 64);
+        assert_eq!(subresource_depth(&vol, 1), 32);
+        assert_eq!(subresource_depth(&vol, 6), 1);
+        assert_eq!(subresource_depth(&vol, 7), 1);
+
+        let array2d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            DepthOrArraySize: 6,
+            ..Default::default()
+        };
+        assert_eq!(subresource_depth(&array2d, 0), 1);
+        assert_eq!(subresource_depth(&array2d, 2), 1);
     }
 }
