@@ -1581,6 +1581,10 @@ impl Host {
             crate::fence::set(fence as This, value);
             crate::fence::let_go(fence as This);
         }
+        // What the flight wrote at the bottom of the pipe is in place too:
+        // patched fence waits sleeping for a write look again
+        // (`VICTORY_MWAITX_WAKE=1`).
+        crate::fence::moved();
         state.landing = false;
         drop(state);
         crate::back_split::landing_done(gpu_done);
