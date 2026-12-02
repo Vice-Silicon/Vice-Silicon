@@ -402,7 +402,7 @@ mod tests {
                 std::hint::black_box(0);
             }
             drop(r);
-            assert!(IN_REFRESH.with(Cell::get) == false, "the flag is restored");
+            assert!(!IN_REFRESH.with(Cell::get), "the flag is restored");
         });
     }
 }
