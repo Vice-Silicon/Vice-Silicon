@@ -9304,6 +9304,7 @@ impl Meter {
             crate::queue::log_drains(report_frames);
             crate::queue::log_title_gap();
             crate::title_split::log(report_frames);
+            crate::cores::log();
             let phases: Vec<String> = PHASE_NAMES
                 .iter()
                 .zip(take_phases())
