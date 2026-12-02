@@ -3899,13 +3899,20 @@ impl Host {
         // submission staged) age on each one (`uploads`), and so do the
         // idle spare lists. The last submission has run.
         crate::list::trim_idle();
-        if flight::before_texture_uploads(!heaps.is_empty(), &textures) {
+        let (landed_for_uploads, checked_uploads) =
+            flight::before_texture_uploads(&heaps, &textures);
+        if landed_for_uploads {
             clock.lap(Phase::LandingEarly);
         }
         let flight_slot = flight_slot % MAX_FLIGHTS_CAP;
         #[cfg(feature = "diagnostics")]
         let uploading = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::UploadsUs);
-        let uploads = crate::bindless::uploads_for_slot(flight_slot, &heaps, &textures);
+        let uploads = crate::bindless::uploads_for_slot_with_work(
+            flight_slot,
+            &heaps,
+            &textures,
+            checked_uploads,
+        );
         #[cfg(feature = "diagnostics")]
         drop(uploading);
         clock.lap(Phase::Uploads);
