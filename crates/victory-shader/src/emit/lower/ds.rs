@@ -91,47 +91,97 @@ impl<'a> Lower<'a> {
             // to one lane, the higher lane wins. Ported from
             // trustno1-coder/VIctory-NVIDIA 63e485876 (fuzeofficial).
             self.cross_lane(false)?;
-            let a = self.vgprs(inst, addr.as_ref().ok_or("a permute address")?, 1)?[0];
+            let addr_op = addr.as_ref().ok_or("a permute address")?;
             let x = self.vgprs(inst, data.first().ok_or("a permute source")?, 1)?[0];
             let me = self.lane_index();
             let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-            let (o, two, k31, z) = (k(self, offset), k(self, 2), k(self, 31), k(self, 0));
-            let at = self.s.m.bin(c, Bin::Add, a, o);
-            let to = self.s.m.bin(c, Bin::LShr, at, two);
-            let mut to = self.s.m.bin(c, Bin::And, to, k31);
-            // In halves the host wave is the half, and its lane index is
-            // already within it.
-            let host_wave64 = self.x.native.wave64 && !self.halves;
-            if host_wave64 {
-                let hi = k(self, !31);
-                let base = self.s.m.bin(c, Bin::And, me, hi);
-                to = self.s.m.bin(c, Bin::Or, base, to);
-            }
-            let on = guard.unwrap_or_else(|| self.s.m.bool(true));
-            let i32t = self.s.t.i32;
-            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
-            let ballot = self
-                .s
-                .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
-            let (lo, hi) = (
-                self.s.m.extract(c, ballot, 0),
-                self.s.m.extract(c, ballot, 1),
+            let z = k(self, 0);
+            let rotation = self.permute_rotation_delta(b, inst, addr_op, offset).and_then(
+                |delta| {
+                    // Use the mask's own ballot in native wave32 (exact even
+                    // if a backend if-converts a structurised branch, just as
+                    // `ds_bpermute_b32` does); in `halves` `permute_rotation_delta`
+                    // already requires `self.step[b]`, so a local ballot of the
+                    // guard is exact without crossing halves.
+                    let lo = if !self.halves {
+                        self.exec_ballot(inst).map(|(lo, _)| lo)?
+                    } else {
+                        let on = guard.unwrap_or_else(|| self.s.m.bool(true));
+                        let i32t = self.s.t.i32;
+                        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                        let ballot = self.s.op(
+                            c,
+                            "waveActiveBallot",
+                            Attr::NoUnwind,
+                            four,
+                            116,
+                            &[on],
+                        );
+                        self.s.m.extract(c, ballot, 0)
+                    };
+                    Some((delta, lo))
+                },
             );
-            let off = self.s.m.bool(false);
-            let mut r = z;
-            let lanes = if host_wave64 { 64 } else { 32 };
-            for src in 0..lanes {
-                let ks = k(self, src);
-                let word = if src < 32 { lo } else { hi };
-                let bit = k(self, 1u32 << (src & 31));
-                let m = self.s.m.bin(c, Bin::And, word, bit);
-                let running = self.s.m.cmp(c, pred::NE, m, z);
-                let t = self.read_lane(to, ks);
-                let v = self.read_lane(x, ks);
-                let eq = self.s.m.cmp(c, pred::EQ, t, me);
-                let hit = self.s.m.select(c, running, eq, off);
-                r = self.s.m.select(c, hit, v, r);
-            }
+            let r = if let Some((delta, lo)) = rotation {
+                // Proven bijection `to = (src + delta) & 31` on a full 32-lane
+                // half: gather directly from the unique sender
+                // `src = (me - delta) & 31` with a single `waveReadLaneAt`.
+                let src = if delta == 0 {
+                    me
+                } else {
+                    let shift = k(self, (32 - delta) & 31);
+                    let k31 = k(self, 31);
+                    let s = self.s.m.bin(c, Bin::Add, me, shift);
+                    self.s.m.bin(c, Bin::And, s, k31)
+                };
+                let one = k(self, 1);
+                let bit = self.s.m.bin(c, Bin::LShr, lo, src);
+                let bit = self.s.m.bin(c, Bin::And, bit, one);
+                let running = self.s.m.cmp(c, pred::NE, bit, z);
+                let safe_src = self.s.m.select(c, running, src, me);
+                let v = self.read_lane(x, safe_src);
+                self.s.m.select(c, running, v, z)
+            } else {
+                let a = self.vgprs(inst, addr_op, 1)?[0];
+                let (o, two, k31) = (k(self, offset), k(self, 2), k(self, 31));
+                let at = self.s.m.bin(c, Bin::Add, a, o);
+                let to = self.s.m.bin(c, Bin::LShr, at, two);
+                let mut to = self.s.m.bin(c, Bin::And, to, k31);
+                // In halves the host wave is the half, and its lane index is
+                // already within it.
+                let host_wave64 = self.x.native.wave64 && !self.halves;
+                if host_wave64 {
+                    let hi = k(self, !31);
+                    let base = self.s.m.bin(c, Bin::And, me, hi);
+                    to = self.s.m.bin(c, Bin::Or, base, to);
+                }
+                let on = guard.unwrap_or_else(|| self.s.m.bool(true));
+                let i32t = self.s.t.i32;
+                let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                let ballot = self
+                    .s
+                    .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+                let (lo, hi) = (
+                    self.s.m.extract(c, ballot, 0),
+                    self.s.m.extract(c, ballot, 1),
+                );
+                let off = self.s.m.bool(false);
+                let mut r = z;
+                let lanes = if host_wave64 { 64 } else { 32 };
+                for src in 0..lanes {
+                    let ks = k(self, src);
+                    let word = if src < 32 { lo } else { hi };
+                    let bit = k(self, 1u32 << (src & 31));
+                    let m = self.s.m.bin(c, Bin::And, word, bit);
+                    let running = self.s.m.cmp(c, pred::NE, m, z);
+                    let t = self.read_lane(to, ks);
+                    let v = self.read_lane(x, ks);
+                    let eq = self.s.m.cmp(c, pred::EQ, t, me);
+                    let hit = self.s.m.select(c, running, eq, off);
+                    r = self.s.m.select(c, hit, v, r);
+                }
+                r
+            };
             let reg = dst_reg.ok_or("a permute result")?;
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
@@ -408,5 +458,278 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, None);
         }
         Ok(())
+    }
+
+    /// If `ds_permute_b32` at `inst` is proven to send every active lane `l`
+    /// in its 32-lane half to `(l + delta) & 31` for a compile-time constant
+    /// `delta`, returns `Some(delta)`.
+    ///
+    /// Requires an effective 32-lane host wave, a 1D compute threadgroup whose
+    /// size fills both host and console waves without a partial-group dispatch
+    /// limit, and a phi-free, unmodified VALU chain proving
+    /// `addr ≡ 4 * tid.x + base_bytes (mod 128)` whose producers' `EXEC` masks
+    /// cover `inst`'s `EXEC`.
+    fn permute_rotation_delta(
+        &self,
+        b: usize,
+        inst: &Inst,
+        addr_op: &Operand,
+        offset: u32,
+    ) -> Option<u32> {
+        if self.s.wave_size != Some(32) || (self.x.native.wave64 && !self.halves) {
+            return None;
+        }
+        if self.s.mesh.is_some() || !self.console_lanes || self.x.st.limited {
+            return None;
+        }
+        if self.halves {
+            if !self.step.get(b).copied().unwrap_or(false) {
+                return None;
+            }
+        } else {
+            // `exec_ballot` emits `waveActiveBallot` in the block defining
+            // `EXEC`. Require that block to be convergent so backend
+            // if-conversion cannot hoist the ballot across an enclosing
+            // divergent branch (e.g. a `v_cmpx` guard nested inside a branch).
+            let exec_lo = inst.read(Reg::S(EXEC))?;
+            let exec_b = self.def_block.get(&exec_lo).copied().unwrap_or(0);
+            if !barriers::in_step(self.x.p, self.x.st)
+                .get(exec_b)
+                .copied()
+                .unwrap_or(false)
+            {
+                return None;
+            }
+        }
+        let [gx, 1, 1] = self.s.threads? else {
+            return None;
+        };
+        let console_wave = if self.x.native.wave64 { 64 } else { 32 };
+        if gx == 0 || !gx.is_multiple_of(console_wave) {
+            return None;
+        }
+        let Operand::Vector { reg, .. } = *addr_op else {
+            return None;
+        };
+        let addr_val = inst.read(Reg::V(reg))?;
+        let tid_x = self
+            .x
+            .io
+            .inputs
+            .iter()
+            .find(|&&(_, kind)| kind == crate::io::Input::ThreadIdInGroup(0))?
+            .0;
+        let cons_exec = self.exec_pair(inst)?;
+        let base_bytes = self.addr_is_four_times_tid_x(addr_val, tid_x, cons_exec, 4)?;
+        Some((base_bytes.wrapping_add(offset) >> 2) & 31)
+    }
+
+    fn exec_pair(&self, inst: &Inst) -> Option<(Value, Option<Value>)> {
+        let lo = inst.read(Reg::S(EXEC))?;
+        let hi = if self.x.native.wave64 {
+            Some(inst.read(Reg::S(EXEC + 1))?)
+        } else {
+            None
+        };
+        Some((lo, hi))
+    }
+
+    fn entry_exec_pair(&self) -> Option<(Value, Option<Value>)> {
+        let lo = self.x.p.inputs.iter().find(|&&(r, _)| r == Reg::S(EXEC))?.1;
+        let hi = if self.x.native.wave64 {
+            Some(
+                self.x
+                    .p
+                    .inputs
+                    .iter()
+                    .find(|&&(r, _)| r == Reg::S(EXEC + 1))?
+                    .1,
+            )
+        } else {
+            None
+        };
+        Some((lo, hi))
+    }
+
+    /// True when `prod` at `(prod_b, prod_i)` is guaranteed to have run in
+    /// every lane active under `cons_exec`.
+    fn exec_covers_consumer(
+        &self,
+        prod_b: usize,
+        prod_i: usize,
+        prod: &Inst,
+        cons_exec: (Value, Option<Value>),
+    ) -> bool {
+        let Some(pe) = self.exec_pair(prod) else {
+            return false;
+        };
+        if pe == cons_exec {
+            return true;
+        }
+        if prod_b == 0
+            && self.x.p.blocks[0].preds.is_empty()
+            && Some(pe) == self.entry_exec_pair()
+        {
+            return true;
+        }
+        let mut cur = cons_exec;
+        for _ in 0..4 {
+            let Some((sb, si, narrow)) = self.def_site(cur.0) else {
+                return false;
+            };
+            if sb != prod_b || si <= prod_i {
+                return false;
+            }
+            if let Some(hi) = cur.1 {
+                let Some((hb, hi_idx, _)) = self.def_site(hi) else {
+                    return false;
+                };
+                if (hb, hi_idx) != (sb, si) {
+                    return false;
+                }
+            }
+            let n = narrow.name();
+            if !(matches!(n, "s_and_saveexec_b32" | "s_and_saveexec_b64")
+                || n.starts_with("v_cmpx_"))
+            {
+                return false;
+            }
+            let Some(prev) = self.exec_pair(narrow) else {
+                return false;
+            };
+            if prev == pe {
+                return true;
+            }
+            cur = prev;
+        }
+        false
+    }
+
+    fn unmodified_valu(inst: &Inst) -> Option<&crate::gfx10::Valu> {
+        let Fields::Valu(v) = &inst.fields else {
+            return None;
+        };
+        (v.abs == 0
+            && v.neg == 0
+            && !v.clamp
+            && v.omod == 0
+            && v.sdwa.is_none()
+            && v.dpp.is_none())
+        .then_some(v)
+    }
+
+    fn valu_const(op: &Operand) -> Option<u32> {
+        match *op {
+            Operand::Const(c) => crate::resource::inline(c),
+            Operand::Literal(x) => Some(x),
+            _ => None,
+        }
+    }
+
+    fn vgpr_read(inst: &Inst, op: &Operand) -> Option<Value> {
+        let Operand::Vector { reg, .. } = *op else {
+            return None;
+        };
+        inst.read(Reg::V(reg))
+    }
+
+    fn vgpr_and_const(inst: &Inst, s0: &Operand, s1: &Operand) -> Option<(Value, u32)> {
+        if let Some(c) = Self::valu_const(s0) {
+            Some((Self::vgpr_read(inst, s1)?, c))
+        } else {
+            let c = Self::valu_const(s1)?;
+            Some((Self::vgpr_read(inst, s0)?, c))
+        }
+    }
+
+    /// Proves `v ≡ (tid.x + k) mod 32` for a compile-time constant `k`.
+    fn tid_x_plus_const(
+        &self,
+        v: Value,
+        tid_x: Value,
+        cons_exec: (Value, Option<Value>),
+        depth: u8,
+    ) -> Option<u32> {
+        if v == tid_x {
+            return Some(0);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let (pb, pi, prod) = self.def_site(v)?;
+        if !self.exec_covers_consumer(pb, pi, prod, cons_exec) {
+            return None;
+        }
+        let valu = Self::unmodified_valu(prod)?;
+        match prod.name() {
+            "v_mov_b32" => {
+                let s0 = Self::vgpr_read(prod, valu.src.first()?)?;
+                self.tid_x_plus_const(s0, tid_x, cons_exec, depth - 1)
+            }
+            "v_and_b32" => {
+                let (src, mask) =
+                    Self::vgpr_and_const(prod, valu.src.first()?, valu.src.get(1)?)?;
+                if mask & 31 != 31 {
+                    return None;
+                }
+                self.tid_x_plus_const(src, tid_x, cons_exec, depth - 1)
+            }
+            "v_add_nc_u32" => {
+                let (src, k) = Self::vgpr_and_const(prod, valu.src.first()?, valu.src.get(1)?)?;
+                let k0 = self.tid_x_plus_const(src, tid_x, cons_exec, depth - 1)?;
+                Some(k0.wrapping_add(k) & 31)
+            }
+            _ => None,
+        }
+    }
+
+    /// Proves `v ≡ (4 * tid.x + base_bytes) mod 128` for a compile-time
+    /// constant `base_bytes`.
+    fn addr_is_four_times_tid_x(
+        &self,
+        v: Value,
+        tid_x: Value,
+        cons_exec: (Value, Option<Value>),
+        depth: u8,
+    ) -> Option<u32> {
+        if depth == 0 {
+            return None;
+        }
+        let (pb, pi, prod) = self.def_site(v)?;
+        if !self.exec_covers_consumer(pb, pi, prod, cons_exec) {
+            return None;
+        }
+        let valu = Self::unmodified_valu(prod)?;
+        match prod.name() {
+            "v_mov_b32" => {
+                let s0 = Self::vgpr_read(prod, valu.src.first()?)?;
+                self.addr_is_four_times_tid_x(s0, tid_x, cons_exec, depth - 1)
+            }
+            "v_lshlrev_b32" => {
+                let sh = Self::valu_const(valu.src.first()?)?;
+                if sh != 2 {
+                    return None;
+                }
+                let src = Self::vgpr_read(prod, valu.src.get(1)?)?;
+                let k = self.tid_x_plus_const(src, tid_x, cons_exec, depth - 1)?;
+                Some(k << 2)
+            }
+            "v_lshl_add_u32" => {
+                let src = Self::vgpr_read(prod, valu.src.first()?)?;
+                let sh = Self::valu_const(valu.src.get(1)?)?;
+                let add = Self::valu_const(valu.src.get(2)?)?;
+                if sh != 2 {
+                    return None;
+                }
+                let k = self.tid_x_plus_const(src, tid_x, cons_exec, depth - 1)?;
+                Some((k << 2).wrapping_add(add))
+            }
+            "v_add_nc_u32" => {
+                let (src, add) = Self::vgpr_and_const(prod, valu.src.first()?, valu.src.get(1)?)?;
+                let base = self.addr_is_four_times_tid_x(src, tid_x, cons_exec, depth - 1)?;
+                Some(base.wrapping_add(add))
+            }
+            _ => None,
+        }
     }
 }

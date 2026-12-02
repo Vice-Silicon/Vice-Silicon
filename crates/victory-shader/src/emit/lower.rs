@@ -174,6 +174,9 @@ pub(crate) struct Lowered {
     /// the exchanges between 32-lane halves.
     #[cfg(test)]
     pub barriers: usize,
+    /// `dx.op.waveReadLaneAt.i32` calls written.
+    #[cfg(all(test, windows))]
+    pub wave_read_lanes: usize,
     /// The `WaveSize` the program declares.
     #[cfg(test)]
     pub wave_size: Option<u32>,
@@ -1830,6 +1833,8 @@ impl<'a> Lower<'a> {
             split_barriers: self.split_barriers.len(),
             #[cfg(test)]
             barriers: self.s.m.written_calls("dx.op.barrier"),
+            #[cfg(all(test, windows))]
+            wave_read_lanes: self.s.m.written_calls("dx.op.waveReadLaneAt.i32"),
             #[cfg(test)]
             wave_size: self.s.wave_size,
             #[cfg(test)]
