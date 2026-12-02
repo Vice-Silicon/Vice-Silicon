@@ -6794,11 +6794,10 @@ impl HostList {
     /// its uses (`crate::indirect`).
     pub(crate) fn arguments(&self, bytes: u64) -> Option<ID3D12Resource> {
         let mut arguments = self.arguments.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: a plain query on a live buffer.
-        if let Some((b, _)) = arguments
-            .as_ref()
-            .filter(|(b, _)| unsafe { b.GetDesc() }.Width >= bytes)
-        {
+        if let Some((b, _)) = arguments.as_ref().filter(|(b, _)| {
+            // SAFETY: a plain query on a live buffer.
+            unsafe { b.GetDesc() }.Width >= bytes
+        }) {
             return Some(b.clone());
         }
         let size = bytes.next_power_of_two().max(1 << 16);
