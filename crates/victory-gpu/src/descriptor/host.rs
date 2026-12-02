@@ -260,12 +260,18 @@ impl UploadQueue {
 
 /// Pre-populated null descriptor templates in [`StagingHeap`] (slot 0 for
 /// sampler heaps; slots `0..17` covering every null SRV/UAV kind for view
-/// heaps). Remaining slots hold per-batch templates for repeated views.
+/// heaps). Immediately after them sits a contiguous run of
+/// [`STAGING_NULL_RUN`] copies of slot 0 so consecutive null clears coalesce
+/// into one `CopyDescriptors` range; remaining slots hold per-batch templates
+/// for repeated views.
 const STAGING_NULL_SLOTS: u32 = 17;
+/// Contiguous copies of the canonical null descriptor (slot 0) kept in
+/// [`StagingHeap`] for coalesced range copies.
+const STAGING_NULL_RUN: u32 = 64;
 /// Room for the repeated views of a batch of a heap sync's pages together
-/// (`descriptor::sync_batch_slots`, 512 slots by default); past it a
-/// repeated view is created for each slot.
-const STAGING_TOTAL_SLOTS: u32 = 1_024;
+/// (`descriptor::sync_batch_slots`, 512 slots by default) plus the canonical
+/// null run; past it a repeated view is created for each slot.
+const STAGING_TOTAL_SLOTS: u32 = 1_024 + STAGING_NULL_RUN;
 
 fn fast_heap_sync_value(value: Option<&std::ffi::OsStr>) -> bool {
     value != Some(std::ffi::OsStr::new("0"))
@@ -363,13 +369,15 @@ fn defer_placed(view: &View, mode: PlacedAtOnce) -> bool {
 }
 
 /// CPU-only (`D3D12_DESCRIPTOR_HEAP_FLAG_NONE`) staging heap holding null
-/// templates (`0..STAGING_NULL_SLOTS`) and scratch template slots for
-/// `CopyDescriptorsSimple` during batched heap syncs.
+/// templates (`0..STAGING_NULL_SLOTS`), a contiguous canonical-null run of
+/// [`STAGING_NULL_RUN`] copies of slot 0, and scratch template slots for
+/// `CopyDescriptors` during batched heap syncs.
 struct StagingHeap {
     _heap: ID3D12DescriptorHeap,
     start: usize,
     step: u32,
     kind: DescriptorHeapKind,
+    null_run_start: u32,
     count: u32,
 }
 
@@ -386,11 +394,13 @@ impl StagingHeap {
             .ok()?;
         // SAFETY: live heap.
         let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        let null_run_start = if sampler { 1 } else { STAGING_NULL_SLOTS };
         let staging = Self {
             _heap: heap,
             start,
             step,
             kind,
+            null_run_start,
             count: STAGING_TOTAL_SLOTS,
         };
         if sampler {
@@ -453,6 +463,15 @@ impl StagingHeap {
                 );
             }
         }
+        // Populate `STAGING_NULL_RUN` contiguous copies of slot 0 by doubling.
+        let run = staging.cpu(null_run_start);
+        host.copy_descriptors_simple(kind, 1, run, staging.cpu(0));
+        let mut filled = 1u32;
+        while filled < STAGING_NULL_RUN {
+            let n = filled.min(STAGING_NULL_RUN - filled);
+            host.copy_descriptors_simple(kind, n, staging.cpu(null_run_start + filled), run);
+            filled += n;
+        }
         Some(staging)
     }
 
@@ -460,6 +479,14 @@ impl StagingHeap {
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.start + index as usize * self.step as usize,
         }
+    }
+
+    fn null_run(&self) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.cpu(self.null_run_start)
+    }
+
+    fn templates_start(&self) -> u32 {
+        self.null_run_start + STAGING_NULL_RUN
     }
 }
 
@@ -474,6 +501,9 @@ impl StagingHeap {
 /// most of the batch's time for ~39,000 slots. A run that cannot be read
 /// whole is read a slot at a time.
 fn live_records(stale: &[(u32, [u32; 3])], at: &impl Fn(u32) -> u64) -> Vec<Option<[u32; 3]>> {
+    thread_local! {
+        static LIVE_SPAN_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     let record = |raw: &[u8]| {
         [
             u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
@@ -482,38 +512,43 @@ fn live_records(stale: &[(u32, [u32; 3])], at: &impl Fn(u32) -> u64) -> Vec<Opti
         ]
     };
     let mut live = Vec::with_capacity(stale.len());
-    let mut span: Vec<u8> = Vec::new();
-    let mut k = 0;
-    while k < stale.len() {
-        // A run: the slots after the first that lie within the span from it.
-        let lo = at(stale[k].0);
-        let mut hi = lo + 12;
-        let mut end = k + 1;
-        while let Some(&(i, _)) = stale.get(end) {
-            let a = at(i);
-            if a < lo || a + 12 - lo > SPAN_READ_MAX {
-                break;
+    LIVE_SPAN_BUF.with(|buf| {
+        let mut span = buf.borrow_mut();
+        let mut k = 0;
+        while k < stale.len() {
+            // A run: the slots after the first that lie within the span from it.
+            let lo = at(stale[k].0);
+            let mut hi = lo + 12;
+            let mut end = k + 1;
+            while let Some(&(i, _)) = stale.get(end) {
+                let a = at(i);
+                if a < lo || a + 12 - lo > SPAN_READ_MAX {
+                    break;
+                }
+                hi = hi.max(a + 12);
+                end += 1;
             }
-            hi = hi.max(a + 12);
-            end += 1;
+            let need = (hi - lo) as usize;
+            if span.len() < need {
+                span.resize(need, 0);
+            }
+            let slice = &mut span[..need];
+            if crate::host::read_into(lo as *const u8, slice) {
+                for &(i, _) in &stale[k..end] {
+                    let off = (at(i) - lo) as usize;
+                    live.push(Some(record(&slice[off..off + 12])));
+                }
+            } else {
+                for &(i, _) in &stale[k..end] {
+                    let mut raw = [0u8; 12];
+                    live.push(
+                        crate::host::read_into(at(i) as *const u8, &mut raw).then(|| record(&raw)),
+                    );
+                }
+            }
+            k = end;
         }
-        span.clear();
-        span.resize((hi - lo) as usize, 0);
-        if crate::host::read_into(lo as *const u8, &mut span) {
-            for &(i, _) in &stale[k..end] {
-                let off = (at(i) - lo) as usize;
-                live.push(Some(record(&span[off..off + 12])));
-            }
-        } else {
-            for &(i, _) in &stale[k..end] {
-                let mut raw = [0u8; 12];
-                live.push(
-                    crate::host::read_into(at(i) as *const u8, &mut raw).then(|| record(&raw)),
-                );
-            }
-        }
-        k = end;
-    }
+    });
     live
 }
 
@@ -1244,6 +1279,22 @@ impl HostHeap {
         self.marks.as_ref().map(|(buffer, _)| buffer)
     }
 
+    /// Raw pointer tracked in `Holds::by` (`VICTORY_EVICT_INDEX`) for slot
+    /// `index`: [`HostHeap::evict`] only evicts title slots (`index < count`)
+    /// whose held entry has no buffer shadow/widened source (`src.is_none()`),
+    /// so skipping dynamic slots and buffer views avoids per-slot `SlotIndex`
+    /// hash-map and bitset churn on the 30k+ buffer-view transitions/frame.
+    #[inline]
+    fn evictable_raw(&self, index: u32, held: Option<&Held>) -> Option<usize> {
+        if index >= self.count {
+            return None;
+        }
+        held.and_then(|(r, src)| {
+            src.is_none()
+                .then(|| windows::core::Interface::as_raw(r) as usize)
+        })
+    }
+
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Kept) {
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
@@ -1262,7 +1313,8 @@ impl HostHeap {
             });
             let old = std::mem::replace(slot, resource);
             let new = slot.as_ref().map(|(r, _)| windows::core::Interface::as_raw(r) as usize);
-            kept.moved(index, old.as_ref().map(|(r, _)| windows::core::Interface::as_raw(r) as usize), new);
+            let new_evict = self.evictable_raw(index, slot.as_ref());
+            kept.moved(index, self.evictable_raw(index, old.as_ref()), new_evict);
             self.kept_raw.set(index as usize, new.unwrap_or(0));
             #[cfg(feature = "diagnostics")]
             let slot = kept.slot(index as usize, false).expect("the slot just written");
@@ -1327,6 +1379,9 @@ impl HostHeap {
                     if let (Some(cur), Some((_, new_src))) = (slot.as_mut(), resource) {
                         let same_slice = matches!(
                             (&cur.1, &new_src),
+                            (Some(HeldSource::Buffer), Some(HeldSource::Buffer)) | (None, None)
+                        ) || matches!(
+                            (&cur.1, &new_src),
                             (Some(HeldSource::Shadow(a)), Some(HeldSource::Shadow(b)))
                                 if std::sync::Arc::ptr_eq(a, b)
                         );
@@ -1342,7 +1397,8 @@ impl HostHeap {
                 }
                 let old = std::mem::replace(slot, resource);
                 let new = slot.as_ref().map(|(r, _)| windows::core::Interface::as_raw(r) as usize);
-                kept.moved(index, old.as_ref().map(|(r, _)| windows::core::Interface::as_raw(r) as usize), new);
+                let new_evict = self.evictable_raw(index, slot.as_ref());
+                kept.moved(index, self.evictable_raw(index, old.as_ref()), new_evict);
                 self.kept_raw.set(index as usize, new.unwrap_or(0));
                 #[cfg(feature = "diagnostics")]
                 if let Some((old, _)) = &old
@@ -1849,7 +1905,11 @@ impl HostHeap {
 
         let left = stale_left();
         if fast {
-            let mut stale: Vec<(u32, [u32; 3])> = Vec::new();
+            let mut local_stale: Vec<(u32, [u32; 3])> = Vec::new();
+            let stale: &mut Vec<(u32, [u32; 3])> = match gather {
+                Some(gathered) => gathered,
+                None => &mut local_stale,
+            };
             let all_in_buf =
                 at(first) >= buf_start && at(last - 1).saturating_add(12) <= buf_end;
             let step_usize = step as usize;
@@ -1956,14 +2016,11 @@ impl HostHeap {
                     }
                 }
             }
-            if let Some(gathered) = gather {
-                // Made with the sync's other pages (`make_gathered`).
-                gathered.append(&mut stale);
-            } else if !stale.is_empty() {
+            if !local_stale.is_empty() {
                 if quick_views && !self.sampler {
-                    self.mirror_synced_batch::<true>(&stale, at);
+                    self.mirror_synced_batch::<true>(&local_stale, at);
                 } else {
-                    self.mirror_synced_batch::<false>(&stale, at);
+                    self.mirror_synced_batch::<false>(&local_stale, at);
                 }
             }
         } else {
@@ -2106,7 +2163,10 @@ impl HostHeap {
         let (unique_keys, key_counts, slot_key_idx) = if QUICK {
             key_index(
                 stale,
-                HashMap::with_capacity_and_hasher(stale.len(), crate::census_maps::Hashing::Fold),
+                HashMap::with_capacity_and_hasher(
+                    stale.len() / 2,
+                    crate::census_maps::Hashing::Fold,
+                ),
             )
         } else {
             key_index(stale, HashMap::new())
@@ -2166,16 +2226,68 @@ impl HostHeap {
         let host = host();
 
         let mut again: Vec<u32> = Vec::new();
-        let mut retired = Vec::new();
+        let mut retired = Vec::with_capacity(stale.len());
 
         {
+            struct CopyQueue {
+                dsts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+                srcs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+                counts: Vec<u32>,
+                last_null_end: Option<u32>,
+                has_run: bool,
+            }
+            impl CopyQueue {
+                fn with_capacity(cap: usize) -> Self {
+                    Self {
+                        dsts: Vec::with_capacity(cap),
+                        srcs: Vec::with_capacity(cap),
+                        counts: Vec::with_capacity(cap),
+                        last_null_end: None,
+                        has_run: false,
+                    }
+                }
+                #[inline]
+                fn push_null(
+                    &mut self,
+                    index: u32,
+                    dst: D3D12_CPU_DESCRIPTOR_HANDLE,
+                    null_run_src: D3D12_CPU_DESCRIPTOR_HANDLE,
+                ) {
+                    if self.last_null_end == Some(index)
+                        && let Some(last_count) = self.counts.last_mut()
+                        && *last_count < STAGING_NULL_RUN
+                    {
+                        *last_count += 1;
+                        self.last_null_end = Some(index + 1);
+                        self.has_run = true;
+                    } else {
+                        self.dsts.push(dst);
+                        self.srcs.push(null_run_src);
+                        self.counts.push(1);
+                        self.last_null_end = Some(index + 1);
+                    }
+                }
+                #[inline]
+                fn push_one(
+                    &mut self,
+                    dst: D3D12_CPU_DESCRIPTOR_HANDLE,
+                    src: D3D12_CPU_DESCRIPTOR_HANDLE,
+                ) {
+                    self.last_null_end = None;
+                    self.dsts.push(dst);
+                    self.srcs.push(src);
+                    self.counts.push(1);
+                }
+            }
             let _slots = self.made.all();
             let mut templates: Vec<Option<CachedTemplate>> =
                 (0..unique_keys.len()).map(|_| None).collect();
-            let mut next_template = if self.sampler { 1 } else { STAGING_NULL_SLOTS };
+            let mut next_template = staging.map_or(
+                if self.sampler { 1 } else { STAGING_NULL_SLOTS } + STAGING_NULL_RUN,
+                StagingHeap::templates_start,
+            );
             let mut kept_updates: Vec<(u32, Kept)> = Vec::with_capacity(stale.len());
-            let mut copy_dsts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = Vec::with_capacity(stale.len());
-            let mut copy_srcs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = Vec::with_capacity(stale.len());
+            let mut copies = CopyQueue::with_capacity(stale.len());
             let mut viewed_updates: Vec<(u32, crate::bindless::BatchUpdate<'_>)> = if self.sampler
             {
                 Vec::new()
@@ -2192,17 +2304,22 @@ impl HostHeap {
             // (`VICTORY_VIEW_PROBE=1`).
             let (mut nulled_zeros, mut nulled_records, mut as_before) = (0u64, 0u64, 0u64);
             let probe = crate::descriptor::view_probe();
+            let mut created_count = 0u64;
             let mut created: Vec<u64> = Vec::new();
             let mut create_us = 0u64;
             let make_marked = |view: &View,
                                at: D3D12_CPU_DESCRIPTOR_HANDLE,
                                key: u64,
                                create_us: &mut u64,
+                               created_count: &mut u64,
                                created: &mut Vec<u64>| {
                 let started = std::time::Instant::now();
                 let made = make_marked(view, at);
                 *create_us += started.elapsed().as_micros() as u64;
-                created.push(key);
+                *created_count += 1;
+                if probe {
+                    created.push(key);
+                }
                 made
             };
             let create_resolved = |h: &crate::host::Host,
@@ -2210,6 +2327,7 @@ impl HostHeap {
                                    at: D3D12_CPU_DESCRIPTOR_HANDLE,
                                    key: u64,
                                    create_us: &mut u64,
+                                   created_count: &mut u64,
                                    created: &mut Vec<u64>| {
                 let started = std::time::Instant::now();
                 // SAFETY: live buffer held by `resolved_buf` and slot of our heap.
@@ -2221,7 +2339,10 @@ impl HostHeap {
                     );
                 }
                 *create_us += started.elapsed().as_micros() as u64;
-                created.push(key);
+                *created_count += 1;
+                if probe {
+                    created.push(key);
+                }
             };
             let addr_data = self
                 .addresses
@@ -2274,8 +2395,7 @@ impl HostHeap {
                         self.synced[index as usize].store(0, Ordering::Relaxed);
                         self.made.set(index, 0);
                         if let (Some(_), Some(st)) = (host, staging) {
-                            copy_dsts.push(self.cpu(index));
-                            copy_srcs.push(st.cpu(0));
+                            copies.push_null(index, self.cpu(index), st.null_run());
                         } else if self.sampler {
                             self.null_sampler(index);
                         } else {
@@ -2343,8 +2463,7 @@ impl HostHeap {
                     if !self.sampler && !keep_old {
                         if let (Some(_), Some(st)) = (host, staging) {
                             let null_slot = null_slot_index(false, Some(view));
-                            copy_dsts.push(self.cpu(index));
-                            copy_srcs.push(st.cpu(null_slot));
+                            copies.push_one(self.cpu(index), st.cpu(null_slot));
                         } else {
                             null_for(view, self.cpu(index));
                         }
@@ -2356,8 +2475,7 @@ impl HostHeap {
                     {
                         if let Some(tpl) = &templates[kidx] {
                             from_template += 1;
-                            copy_dsts.push(self.cpu(index));
-                            copy_srcs.push(tpl.src);
+                            copies.push_one(self.cpu(index), tpl.src);
                             (tpl.kept.clone(), None)
                         } else if next_template < st.count {
                             let t = next_template;
@@ -2368,12 +2486,12 @@ impl HostHeap {
                                 st.cpu(t),
                                 key,
                                 &mut create_us,
+                                &mut created_count,
                                 &mut created,
                             );
                             let k = Some(Some((resolved_buf.buffer.clone(), resolved_buf.held())));
                             let src = st.cpu(t);
-                            copy_dsts.push(self.cpu(index));
-                            copy_srcs.push(src);
+                            copies.push_one(self.cpu(index), src);
                             templates[kidx] = Some(CachedTemplate {
                                 src,
                                 kept: k.clone(),
@@ -2388,6 +2506,7 @@ impl HostHeap {
                                 self.cpu(index),
                                 key,
                                 &mut create_us,
+                                &mut created_count,
                                 &mut created,
                             );
                             (
@@ -2402,6 +2521,7 @@ impl HostHeap {
                             self.cpu(index),
                             key,
                             &mut create_us,
+                            &mut created_count,
                             &mut created,
                         );
                         (
@@ -2416,21 +2536,25 @@ impl HostHeap {
                 {
                     if let Some(tpl) = &templates[kidx] {
                         from_template += 1;
-                        copy_dsts.push(self.cpu(index));
-                        copy_srcs.push(tpl.src);
+                        copies.push_one(self.cpu(index), tpl.src);
                         (tpl.kept.clone(), tpl.mark)
                     } else if next_template < st.count {
                         let t = next_template;
                         next_template += 1;
-                        let (k, m) =
-                            make_marked(view, st.cpu(t), key, &mut create_us, &mut created);
+                        let (k, m) = make_marked(
+                            view,
+                            st.cpu(t),
+                            key,
+                            &mut create_us,
+                            &mut created_count,
+                            &mut created,
+                        );
                         let src = if k.is_none() && !self.sampler {
                             st.cpu(null_slot_index(false, Some(view)))
                         } else {
                             st.cpu(t)
                         };
-                        copy_dsts.push(self.cpu(index));
-                        copy_srcs.push(src);
+                        copies.push_one(self.cpu(index), src);
                         templates[kidx] = Some(CachedTemplate {
                             src,
                             kept: k.clone(),
@@ -2439,23 +2563,33 @@ impl HostHeap {
                         });
                         (k, m)
                     } else {
-                        let (k, m) =
-                            make_marked(view, self.cpu(index), key, &mut create_us, &mut created);
+                        let (k, m) = make_marked(
+                            view,
+                            self.cpu(index),
+                            key,
+                            &mut create_us,
+                            &mut created_count,
+                            &mut created,
+                        );
                         if k.is_none() && !self.sampler {
                             let null_slot = null_slot_index(false, Some(view));
-                            copy_dsts.push(self.cpu(index));
-                            copy_srcs.push(st.cpu(null_slot));
+                            copies.push_one(self.cpu(index), st.cpu(null_slot));
                         }
                         (k, m)
                     }
                 } else {
-                    let (k, m) =
-                        make_marked(view, self.cpu(index), key, &mut create_us, &mut created);
+                    let (k, m) = make_marked(
+                        view,
+                        self.cpu(index),
+                        key,
+                        &mut create_us,
+                        &mut created_count,
+                        &mut created,
+                    );
                     if k.is_none() && !self.sampler {
                         if let (Some(_), Some(st)) = (host, staging) {
                             let null_slot = null_slot_index(false, Some(view));
-                            copy_dsts.push(self.cpu(index));
-                            copy_srcs.push(st.cpu(null_slot));
+                            copies.push_one(self.cpu(index), st.cpu(null_slot));
                         } else {
                             null_for(view, self.cpu(index));
                         }
@@ -2497,7 +2631,7 @@ impl HostHeap {
             lap(S::LoopUs, &mut clock);
             {
                 sync_stat(S::Unchanged, unchanged);
-                sync_stat(S::Created, created.len() as u64);
+                sync_stat(S::Created, created_count);
                 sync_stat(S::CreateUs, create_us);
                 sync_stat(S::FromTemplate, from_template);
                 sync_stat(S::Deferred, deferred);
@@ -2505,15 +2639,19 @@ impl HostHeap {
                 sync_stat(S::NulledZeros, nulled_zeros);
                 sync_stat(S::NulledRecords, nulled_records);
                 sync_stat(S::AsBefore, as_before);
-                if crate::descriptor::view_probe() {
+                if probe {
                     sync_stat(S::SeenBefore, crate::descriptor::seen_before(&created));
                 }
             }
             let copying = std::time::Instant::now();
-            if !copy_dsts.is_empty()
+            if !copies.dsts.is_empty()
                 && let (Some(h), Some(st)) = (host, staging)
             {
-                h.copy_descriptors(st.kind, &copy_dsts, &copy_srcs);
+                if copies.has_run {
+                    h.copy_descriptor_ranges(st.kind, &copies.dsts, &copies.srcs, &copies.counts);
+                } else {
+                    h.copy_descriptors(st.kind, &copies.dsts, &copies.srcs);
+                }
             }
 
             sync_stat(S::CopyUs, copying.elapsed().as_micros() as u64);
@@ -3807,6 +3945,8 @@ enum HeldSource {
         std::sync::Arc<crate::shadow::Widened>,
         std::sync::Arc<crate::shadow::Shadow>,
     ),
+    /// A shared host buffer view (never evicted as a texture by `HostHeap::evict`).
+    Buffer,
 }
 
 /// What a slot made by [`make`] holds, if anything.
@@ -4206,7 +4346,11 @@ fn buffer_srv(
     host.create_srv(Some(&shadow.buffer), Some(&backend_desc), at);
     Some(Some((
         shadow.buffer.clone(),
-        own.then(|| HeldSource::Shadow(shadow)),
+        Some(if own {
+            HeldSource::Shadow(shadow)
+        } else {
+            HeldSource::Buffer
+        }),
     )))
 }
 
@@ -4307,7 +4451,11 @@ fn buffer_uav(
     MARK.with(|m| m.set(shadow.mark_entry(start)));
     Some(Some((
         shadow.buffer.clone(),
-        own.then(|| HeldSource::Shadow(shadow)),
+        Some(if own {
+            HeldSource::Shadow(shadow)
+        } else {
+            HeldSource::Buffer
+        }),
     )))
 }
 
@@ -5655,6 +5803,132 @@ mod tests {
             "a's slots nulled, b's kept"
         );
         assert_eq!(held[1], held[0], "the same with the index");
+    }
+
+    #[test]
+    fn evict_index_skips_buffer_and_dynamic_slots_while_evicting_textures() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let make_buf = || {
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: plain committed buffer for test handle identity.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: 256,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut buffer,
+                    )
+                    .unwrap();
+            }
+            buffer.unwrap()
+        };
+        let (tex_like, buf_like) = (make_buf(), make_buf());
+        let raw = |r: &ID3D12Resource| windows::core::Interface::as_raw(r) as usize;
+        TEST_EVICT_INDEX.with(|i| i.set(Some(true)));
+        let heap = HostHeap::new(false, 16);
+        TEST_EVICT_INDEX.with(|i| i.set(None));
+        let Some(heap) = heap else {
+            return;
+        };
+        let mut retired = Vec::new();
+        heap.keep_batch(
+            vec![
+                (1, Some((tex_like.clone(), None))),
+                (2, Some((buf_like.clone(), Some(HeldSource::Buffer)))),
+                (heap.count, Some((tex_like.clone(), None))),
+            ],
+            &mut retired,
+        );
+        {
+            let kept = heap.kept.lock().unwrap();
+            let by = kept.by.as_ref().expect("evict index enabled");
+            assert_eq!(by.slots(raw(&tex_like)), [1]);
+            assert!(
+                by.slots(raw(&buf_like)).is_empty(),
+                "shared buffer views must not populate SlotIndex"
+            );
+        }
+        heap.evict(&std::collections::HashSet::from([raw(&tex_like), raw(&buf_like)]));
+        let kept = heap.kept.lock().unwrap();
+        assert!(kept.get(1).is_none(), "evictable title slot is nulled");
+        assert!(
+            kept.get(2).is_some(),
+            "buffer view slot is never evicted as a texture"
+        );
+        assert!(
+            kept.get(heap.count as usize).is_some(),
+            "dynamic slot is not evicted"
+        );
+    }
+
+    #[test]
+    fn mirror_synced_batch_coalesces_long_null_runs_across_staging_chunk_boundary() {
+        const COUNT: u32 = STAGING_NULL_RUN * 2 + 22;
+        let Some(heap) = HostHeap::new(false, COUNT + 16) else {
+            return;
+        };
+        let ring = private_memory(65_536);
+        let ring_at = ring.as_ptr() as u64;
+        let _ = crate::shadow::find(ring_at, 65_536);
+        let mut rec = [0u32; 8];
+        let desc = [ring_at as u32, (ring_at >> 32) as u32, 256, 0];
+        crate::descriptor::create_cbv(std::ptr::null(), &desc, rec.as_mut_ptr() as u64);
+        let valid = [rec[0], rec[1], rec[2]];
+
+        let mem = private_memory((COUNT as usize + 16) * 32);
+        let start = mem.as_ptr() as u64;
+        let write_rec = |mem: &mut [u8], i: u32, r: [u32; 3]| {
+            for (k, w) in r.iter().enumerate() {
+                mem[i as usize * 32 + 4 * k..i as usize * 32 + 4 * k + 4]
+                    .copy_from_slice(&w.to_le_bytes());
+            }
+        };
+        for i in 0..COUNT + 2 {
+            write_rec(mem, i, valid);
+        }
+        let mut gathered = Vec::new();
+        heap.sync_slots_bytes_gathered(0, COUNT + 2, start, 32, start, mem, &mut gathered);
+        heap.make_gathered(&mut gathered, start, 32);
+        for i in 0..COUNT + 2 {
+            assert!(heap.made(i), "slot {i} should be populated");
+        }
+
+        // Overwrite a contiguous run spanning > 2 * STAGING_NULL_RUN slots with
+        // foreign bytes while keeping bookend slots valid.
+        for i in 1..=COUNT {
+            write_rec(mem, i, [0xDEAD_BEEF, i, 1]);
+        }
+        heap.sync_slots_bytes_gathered(0, COUNT + 2, start, 32, start, mem, &mut gathered);
+        assert_eq!(gathered.len(), COUNT as usize);
+        heap.make_gathered(&mut gathered, start, 32);
+
+        assert!(heap.made(0), "leading bookend stays valid");
+        assert!(heap.made(COUNT + 1), "trailing bookend stays valid");
+        for i in 1..=COUNT {
+            assert!(!heap.made(i), "slot {i} must be cleared");
+            assert!(!heap.kept(i), "slot {i} must release its held resource");
+            assert_eq!(heap.viewed.range_at(i), None, "slot {i} must clear bindless");
+        }
     }
 
     #[test]

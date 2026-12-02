@@ -171,13 +171,22 @@ pub(crate) fn uav(
 /// 4.5 ms of a world frame's heap syncs). Runs whose sources lie in a heap
 /// that runs write are copied one at a time, in order, as before.
 pub(crate) fn copy_all(runs: &[(usize, usize, usize)]) {
-    let runs: Vec<(usize, usize, usize)> = runs
+    let filtered: std::borrow::Cow<'_, [(usize, usize, usize)]> = if runs
         .iter()
-        .copied()
-        .filter(|&(dst, src, n)| dst != 0 && src != 0 && n != 0)
-        .collect();
+        .all(|&(dst, src, n)| dst != 0 && src != 0 && n != 0)
+    {
+        std::borrow::Cow::Borrowed(runs)
+    } else {
+        std::borrow::Cow::Owned(
+            runs.iter()
+                .copied()
+                .filter(|&(dst, src, n)| dst != 0 && src != 0 && n != 0)
+                .collect(),
+        )
+    };
+    let runs: &[(usize, usize, usize)] = &filtered;
     if runs.len() < 2 {
-        for &(dst, src, n) in &runs {
+        for &(dst, src, n) in runs {
             copy(dst, src, n);
         }
         return;
@@ -217,7 +226,7 @@ pub(crate) fn copy_all(runs: &[(usize, usize, usize)]) {
         .iter()
         .any(|(from, _)| from.is_some_and(|(f, _)| written.iter().any(|w| std::ptr::eq(*w, f))))
     {
-        for &(dst, src, n) in &runs {
+        for &(dst, src, n) in runs {
             copy(dst, src, n);
         }
         return;
@@ -239,8 +248,9 @@ pub(crate) fn copy_all(runs: &[(usize, usize, usize)]) {
             drop(dirty.take());
             dirty = t.patched.as_ref().map(|p| (t, p.lock()));
         }
-        // SAFETY: handles of our heaps with room for `n` entries each.
-        unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, n * ENTRY) };
+        // SAFETY: handles of our heaps with room for `n` entries each, and
+        // the check above guarantees source and destination heaps are disjoint.
+        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, n * ENTRY) };
         if let (Some((_, j)), Some((_, d))) = (patched, dirty.as_mut()) {
             d.mark(j, n);
         }

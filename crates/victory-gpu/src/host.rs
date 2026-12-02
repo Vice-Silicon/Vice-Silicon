@@ -10472,13 +10472,16 @@ fn advance_retired(done_submission: u64) {
 }
 
 /// Batched [`retire_any`] under one hold of the retired-resources lock.
+/// Boxes the whole vector once rather than boxing each element individually.
 pub(crate) fn retire_all<T: Send + 'static>(resources: Vec<T>) {
     if resources.is_empty() {
         return;
     }
     let at = submissions_done();
-    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-    retired.extend(resources.into_iter().map(|r| (at, Retired(Box::new(r)))));
+    RETIRED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back((at, Retired(Box::new(resources))));
 }
 
 /// Immediately releases all retired objects (tests).

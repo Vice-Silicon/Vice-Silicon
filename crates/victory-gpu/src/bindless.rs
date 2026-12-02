@@ -232,6 +232,9 @@ struct Extreme {
     /// Addresses counted, as heap keys ([`Extreme::key`]): some no longer
     /// counted, some more than once (counted again after they went).
     heap: std::collections::BinaryHeap<u64>,
+    /// Current least/greatest counted address, cached so non-boundary updates
+    /// report no change in O(1) without probing `heap` and `counts`.
+    cached: Option<u64>,
     most: bool,
 }
 
@@ -240,6 +243,7 @@ impl Extreme {
         Self {
             counts: HashMap::with_hasher(Hashing::Fold),
             heap: std::collections::BinaryHeap::new(),
+            cached: None,
             most,
         }
     }
@@ -249,8 +253,17 @@ impl Extreme {
         if self.most { at } else { u64::MAX - at }
     }
 
-    /// One more (`add`) or one fewer of `at`.
-    fn tally(&mut self, at: u64, add: bool) {
+    fn beats(&self, candidate: u64, current: u64) -> bool {
+        if self.most {
+            candidate > current
+        } else {
+            candidate < current
+        }
+    }
+
+    /// One more (`add`) or one fewer of `at`. Returns whether the extreme
+    /// address changed.
+    fn tally(&mut self, at: u64, add: bool) -> bool {
         if add {
             let n = self.counts.entry(at).or_insert(0);
             *n += 1;
@@ -262,25 +275,48 @@ impl Extreme {
                     let keys: Vec<u64> = self.counts.keys().map(|&a| self.key(a)).collect();
                     self.heap = keys.into();
                 }
+                if self.cached.is_none_or(|cur| self.beats(at, cur)) {
+                    self.cached = Some(at);
+                    return true;
+                }
             }
+            false
         } else if let Some(n) = self.counts.get_mut(&at) {
             *n = n.saturating_sub(1);
             if *n == 0 {
                 self.counts.remove(&at);
+                if self.cached == Some(at) {
+                    self.cached = None;
+                    self.recompute_first();
+                    return true;
+                }
             }
+            false
+        } else {
+            false
         }
     }
 
-    /// The least (greatest) address counted.
-    fn first(&mut self) -> Option<u64> {
+    fn recompute_first(&mut self) -> Option<u64> {
         while let Some(&key) = self.heap.peek() {
             let at = self.key(key);
             if self.counts.contains_key(&at) {
+                self.cached = Some(at);
                 return Some(at);
             }
             self.heap.pop();
         }
+        self.cached = None;
         None
+    }
+
+    /// The least (greatest) address counted.
+    fn first(&mut self) -> Option<u64> {
+        if self.cached.is_some() {
+            self.cached
+        } else {
+            self.recompute_first()
+        }
     }
 }
 
@@ -390,12 +426,8 @@ impl CopySpans {
             }
             return was_empty;
         }
-        let prev_lo = self.starts.first();
-        let prev_hi = self.ends.first();
         self.active_ranges += 1;
-        self.starts.tally(from, true);
-        self.ends.tally(to, true);
-        let outer_changed = self.starts.first() != prev_lo || self.ends.first() != prev_hi;
+        let outer_changed = self.starts.tally(from, true) | self.ends.tally(to, true);
         if from >= to {
             if was_empty {
                 self.dirty = true;
@@ -470,11 +502,7 @@ impl CopySpans {
             }
             return (empty, empty);
         }
-        let prev_lo = self.starts.first();
-        let prev_hi = self.ends.first();
-        self.starts.tally(from, false);
-        self.ends.tally(to, false);
-        let outer_changed = self.starts.first() != prev_lo || self.ends.first() != prev_hi;
+        let outer_changed = self.starts.tally(from, false) | self.ends.tally(to, false);
         let mut bucket_changed = false;
         if from < to {
             let p0 = from >> CHUNK_SHIFT;
@@ -822,6 +850,29 @@ impl Inner {
     }
 }
 
+/// Single-entry cache of `(copy_ptr, uav) -> hull_idx` kept on the stack for
+/// the duration of one `Viewed::set_batch_resolved` or `clear_batch` call
+/// under `Inner`'s lock. Invalidated whenever `hulls.swap_remove` runs.
+#[derive(Default)]
+struct HullCache(Option<((usize, bool), u32)>);
+
+impl HullCache {
+    #[inline]
+    fn get(&self, key: (usize, bool)) -> Option<u32> {
+        self.0.and_then(|(k, idx)| (k == key).then_some(idx))
+    }
+
+    #[inline]
+    fn set(&mut self, key: (usize, bool), idx: u32) {
+        self.0 = Some((key, idx));
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
 impl Inner {
     /// Slot `index` changed, by `who` ([`Inner::slot_writes`]).
     fn wrote(&mut self, index: u32, who: usize) {
@@ -847,6 +898,17 @@ impl Inner {
         entry: Option<Cow<'_, Seen>>,
         who: Option<usize>,
     ) -> (bool, bool) {
+        let mut cache = HullCache::default();
+        self.apply_slot_cached(index, entry, who, &mut cache)
+    }
+
+    fn apply_slot_cached(
+        &mut self,
+        index: u32,
+        entry: Option<Cow<'_, Seen>>,
+        who: Option<usize>,
+        hull_cache: &mut HullCache,
+    ) -> (bool, bool) {
         let Some(entry) = entry else {
             let Some(old) = self.slots.remove(&index) else {
                 return (false, false);
@@ -854,7 +916,7 @@ impl Inner {
             if let Some(who) = who {
                 self.wrote(index, who);
             }
-            return self.count(Some(index), &old, false);
+            return self.count_cached(Some(index), &old, false, hull_cache);
         };
         let disjoint = self.disjoint_spans;
         enum FastPath {
@@ -867,9 +929,19 @@ impl Inner {
                 new_from: u64,
                 new_to: u64,
             },
-            Replace,
+            Replaced {
+                old: Option<Seen>,
+            },
+            ReplaceOwned {
+                old: Option<Seen>,
+                new_entry: Seen,
+            },
         }
-        let fast = match (self.slots.get_mut(&index), entry.as_ref()) {
+        let borrowed = match &entry {
+            Cow::Borrowed(seen) => Some(*seen),
+            Cow::Owned(_) => None,
+        };
+        let fast = self.slots.update(index, |slot| match (slot.as_mut(), entry.as_ref()) {
             (
                 Some(Seen::Buffer(old_s, old_a, old_l, old_u)),
                 Seen::Buffer(new_s, new_a, new_l, new_u),
@@ -889,7 +961,15 @@ impl Inner {
                         new_to: *new_a + *new_l,
                     }
                 } else {
-                    FastPath::Replace
+                    match entry {
+                        Cow::Borrowed(new_ref) => FastPath::Replaced {
+                            old: slot.replace(new_ref.clone()),
+                        },
+                        Cow::Owned(new_entry) => FastPath::ReplaceOwned {
+                            old: slot.take(),
+                            new_entry,
+                        },
+                    }
                 }
             }
             (Some(Seen::Texture(old_r)), Seen::Texture(new_r)) if old_r == new_r => {
@@ -898,8 +978,16 @@ impl Inner {
             (Some(Seen::Left(old_k)), Seen::Left(new_k)) if old_k == new_k => {
                 FastPath::SameNonBuffer
             }
-            _ => FastPath::Replace,
-        };
+            _ => match entry {
+                Cow::Borrowed(new_ref) => FastPath::Replaced {
+                    old: slot.replace(new_ref.clone()),
+                },
+                Cow::Owned(new_entry) => FastPath::ReplaceOwned {
+                    old: slot.take(),
+                    new_entry,
+                },
+            },
+        });
         match fast {
             FastPath::Unchanged => (false, false),
             FastPath::SameNonBuffer => {
@@ -919,7 +1007,13 @@ impl Inner {
                     self.wrote(index, who);
                 }
                 let mut hulls_changed = false;
-                if let Some(&hull_idx) = self.hull_pos.get(&(copy_ptr, false)) {
+                let hull_key = (copy_ptr, false);
+                let hull_idx = hull_cache.get(hull_key).or_else(|| {
+                    let &idx = self.hull_pos.get(&hull_key)?;
+                    hull_cache.set(hull_key, idx);
+                    Some(idx)
+                });
+                if let Some(hull_idx) = hull_idx {
                     let hull = &mut self.hulls[hull_idx as usize];
                     if hull.track_spans {
                         hulls_changed |= hull.remove_range(prev_from, prev_to, disjoint).1;
@@ -928,20 +1022,36 @@ impl Inner {
                 }
                 (false, hulls_changed)
             }
-            FastPath::Replace => {
+            FastPath::Replaced { old } => {
                 if let Some(who) = who {
                     self.wrote(index, who);
                 }
                 let (mut unordered_changed, mut hulls_changed) = (false, false);
-                if let Some(old) = self.slots.remove(&index) {
-                    let (u, h) = self.count(Some(index), &old, false);
+                if let Some(old) = old {
+                    let (u, h) = self.count_cached(Some(index), &old, false, hull_cache);
                     unordered_changed |= u;
                     hulls_changed |= h;
                 }
-                let (u, h) = self.count(Some(index), &entry, true);
+                let new_ref = borrowed.expect("Replaced only returned for borrowed entries");
+                let (u, h) = self.count_cached(Some(index), new_ref, true, hull_cache);
                 unordered_changed |= u;
                 hulls_changed |= h;
-                self.slots.insert(index, entry.into_owned());
+                (unordered_changed, hulls_changed)
+            }
+            FastPath::ReplaceOwned { old, new_entry } => {
+                if let Some(who) = who {
+                    self.wrote(index, who);
+                }
+                let (mut unordered_changed, mut hulls_changed) = (false, false);
+                if let Some(old) = old {
+                    let (u, h) = self.count_cached(Some(index), &old, false, hull_cache);
+                    unordered_changed |= u;
+                    hulls_changed |= h;
+                }
+                let (u, h) = self.count_cached(Some(index), &new_entry, true, hull_cache);
+                unordered_changed |= u;
+                hulls_changed |= h;
+                self.slots.insert(index, new_entry);
                 (unordered_changed, hulls_changed)
             }
         }
@@ -1014,6 +1124,17 @@ impl Inner {
     /// Updates range, hull, texture, and (when enabled) UAV-index counts for
     /// one slot transition. Returns `(unordered_changed, hulls_changed)`.
     fn count(&mut self, slot: Option<u32>, seen: &Seen, add: bool) -> (bool, bool) {
+        let mut cache = HullCache::default();
+        self.count_cached(slot, seen, add, &mut cache)
+    }
+
+    fn count_cached(
+        &mut self,
+        slot: Option<u32>,
+        seen: &Seen,
+        add: bool,
+        hull_cache: &mut HullCache,
+    ) -> (bool, bool) {
         let step = |n: &mut u32| if add { *n += 1 } else { *n = n.saturating_sub(1) };
         let mut unordered_changed = false;
         let mut hulls_changed = false;
@@ -1053,17 +1174,24 @@ impl Inner {
                 let hull_key = (key.0, key.3);
                 let disjoint = self.disjoint_spans;
                 if add {
-                    let idx = match self.hull_pos.get(&hull_key) {
-                        Some(&idx) => idx,
+                    let idx = match hull_cache.get(hull_key) {
+                        Some(idx) => idx,
                         None => {
-                            let track_spans =
-                                !(slot.is_some() && shadow.is_aliased() && !key.3);
-                            let entry = CopySpans::new(shadow.clone(), key.3, track_spans);
-                            let bit = entry.bit;
-                            let idx = self.hulls.len() as u32;
-                            self.hulls.push(entry);
-                            self.hull_pos.insert(hull_key, idx);
-                            self.insert_hull_index(idx, bit);
+                            let idx = match self.hull_pos.get(&hull_key) {
+                                Some(&idx) => idx,
+                                None => {
+                                    let track_spans =
+                                        !(slot.is_some() && shadow.is_aliased() && !key.3);
+                                    let entry = CopySpans::new(shadow.clone(), key.3, track_spans);
+                                    let bit = entry.bit;
+                                    let idx = self.hulls.len() as u32;
+                                    self.hulls.push(entry);
+                                    self.hull_pos.insert(hull_key, idx);
+                                    self.insert_hull_index(idx, bit);
+                                    idx
+                                }
+                            };
+                            hull_cache.set(hull_key, idx);
                             idx
                         }
                     };
@@ -1074,30 +1202,39 @@ impl Inner {
                     if was == 0 && now > 0 {
                         hulls_changed |= entry.add_range(key.1, key.2, disjoint);
                     }
-                } else if let Some(&idx) = self.hull_pos.get(&hull_key) {
-                    let mut remove_copy = false;
-                    {
-                        let entry = &mut self.hulls[idx as usize];
-                        if let Some(index) = slot {
-                            entry.slots.remove(index);
+                } else {
+                    let idx = match hull_cache.get(hull_key) {
+                        Some(idx) => Some(idx),
+                        None => self.hull_pos.get(&hull_key).copied().inspect(|&idx| {
+                            hull_cache.set(hull_key, idx);
+                        }),
+                    };
+                    if let Some(idx) = idx {
+                        let mut remove_copy = false;
+                        {
+                            let entry = &mut self.hulls[idx as usize];
+                            if let Some(index) = slot {
+                                entry.slots.remove(index);
+                            }
+                            if was > 0 && now == 0 {
+                                let (empty, changed) = entry.remove_range(key.1, key.2, disjoint);
+                                remove_copy = empty;
+                                hulls_changed |= changed;
+                            }
                         }
-                        if was > 0 && now == 0 {
-                            let (empty, changed) = entry.remove_range(key.1, key.2, disjoint);
-                            remove_copy = empty;
-                            hulls_changed |= changed;
-                        }
-                    }
-                    if remove_copy {
-                        self.hull_pos.remove(&hull_key);
-                        let last_idx = (self.hulls.len() - 1) as u32;
-                        let removed = self.hulls.swap_remove(idx as usize);
-                        self.remove_hull_index(idx, removed.bit);
-                        if idx != last_idx {
-                            let moved = &self.hulls[idx as usize];
-                            let moved_key = (Arc::as_ptr(&moved.shadow) as usize, moved.uav);
-                            let moved_bit = moved.bit;
-                            self.hull_pos.insert(moved_key, idx);
-                            self.move_hull_index(moved_bit, last_idx, idx);
+                        if remove_copy {
+                            hull_cache.clear();
+                            self.hull_pos.remove(&hull_key);
+                            let last_idx = (self.hulls.len() - 1) as u32;
+                            let removed = self.hulls.swap_remove(idx as usize);
+                            self.remove_hull_index(idx, removed.bit);
+                            if idx != last_idx {
+                                let moved = &self.hulls[idx as usize];
+                                let moved_key = (Arc::as_ptr(&moved.shadow) as usize, moved.uav);
+                                let moved_bit = moved.bit;
+                                self.hull_pos.insert(moved_key, idx);
+                                self.move_hull_index(moved_bit, last_idx, idx);
+                            }
                         }
                     }
                 }
@@ -1231,13 +1368,21 @@ impl Viewed {
             return;
         }
 
-        let mut views = if self.quick_maps {
-            resolve_views(updates, Hashing::Fold)
+        let resolved = if updates
+            .iter()
+            .any(|(_, update)| matches!(update, BatchUpdate::View(..)))
+        {
+            if self.quick_maps {
+                resolve_views(updates, Hashing::Fold)
+            } else {
+                resolve_views(updates, std::hash::RandomState::new())
+            }
         } else {
-            resolve_views(updates, std::hash::RandomState::new())
-        }
-        .into_iter();
+            Vec::new()
+        };
+        let mut views = resolved.iter();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut hull_cache = HullCache::default();
         let (mut unordered_changed, mut hulls_changed) = (false, false);
         for (index, update) in updates {
             let index = *index;
@@ -1255,11 +1400,11 @@ impl Viewed {
                 BatchUpdate::Quick(entry, _) => entry.as_ref().map(Cow::Borrowed),
                 #[cfg(test)]
                 BatchUpdate::TestResolved(entry) => entry.as_ref().map(Cow::Borrowed),
-                BatchUpdate::View(..) => views.next().expect("resolved view").map(Cow::Owned),
+                BatchUpdate::View(..) => views.next().expect("resolved view").as_ref().map(Cow::Borrowed),
             };
             // `VICTORY_SLOT_GROUP=check`: a heap sync's change counts as the
             // host's, like `set_by_host` (`Inner::slot_writes`).
-            let (u, h) = inner.apply_slot(index, entry, Some(1));
+            let (u, h) = inner.apply_slot_cached(index, entry, Some(1), &mut hull_cache);
             unordered_changed |= u;
             hulls_changed |= h;
         }
@@ -1285,11 +1430,12 @@ impl Viewed {
         if inner.slots.is_empty() {
             return;
         }
+        let mut hull_cache = HullCache::default();
         let (mut unordered_changed, mut hulls_changed) = (false, false);
         for &index in slots {
             if let Some(old) = inner.slots.remove(&index) {
                 inner.wrote(index, 1);
-                let (u, h) = inner.count(Some(index), &old, false);
+                let (u, h) = inner.count_cached(Some(index), &old, false, &mut hull_cache);
                 unordered_changed |= u;
                 hulls_changed |= h;
             }
@@ -2356,10 +2502,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         for most in [false, true] {
             let mut extreme = Extreme::new(most);
             let mut reference: BTreeMap<u64, u32> = BTreeMap::new();
+            let mut prev_want = None;
             for _ in 0..20_000 {
                 let at = next() % 512 * 64;
                 let add = next() % 5 < 3;
-                extreme.tally(at, add);
+                let changed = extreme.tally(at, add);
                 let n = reference.entry(at).or_insert(0);
                 *n = if add { *n + 1 } else { n.saturating_sub(1) };
                 if *n == 0 {
@@ -2370,7 +2517,9 @@ void main(uint3 id : SV_DispatchThreadID) {
                 } else {
                     reference.first_key_value().map(|(&k, _)| k)
                 };
+                assert_eq!(changed, want != prev_want, "most {most} changed flag");
                 assert_eq!(extreme.first(), want, "most {most}");
+                prev_want = want;
             }
             // All gone, then others entered: the stale keys are taken out.
             for (&at, &n) in &reference {
@@ -3993,5 +4142,64 @@ void main(uint3 id : SV_DispatchThreadID) {
             let slot = i * 513 + 7;
             assert!(!inner.slots.contains_key(&slot));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn set_batch_resolved_handles_clear_quick_and_hull_eviction_with_cache() {
+        use crate::backend::HostMemory;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let (buf_a, data_a) = host.shared_buffer(0x10000).unwrap();
+        let (buf_b, data_b) = host.shared_buffer(0x10000).unwrap();
+        // SAFETY: live D3D12 buffers owned by `buf_a` and `buf_b`.
+        let (gpu_a, gpu_b) = unsafe {
+            (
+                buf_a.GetGPUVirtualAddress(),
+                buf_b.GetGPUVirtualAddress(),
+            )
+        };
+        let a = Shadow::new_aliased(buf_a, data_a, gpu_a, 0x1000_0000, 0x10000, 0);
+        let b = Shadow::new_aliased(buf_b, data_b, gpu_b, 0x2000_0000, 0x10000, 0);
+        let viewed = Viewed::with_options(true, true, true);
+        let seen_a = Some(Seen::Buffer(a.clone(), 0x1000_0000, 0x1000, false));
+        let seen_b1 = Some(Seen::Buffer(b.clone(), 0x2000_0000, 0x1000, false));
+        let seen_b2 = Some(Seen::Buffer(b.clone(), 0x2000_2000, 0x1000, false));
+        let epoch = crate::shadow::lookup_epoch();
+
+        let mut retry = Vec::new();
+        viewed.set_batch_resolved::<true>(
+            &[
+                (0, BatchUpdate::Quick(&seen_a, epoch)),
+                (1, BatchUpdate::Quick(&seen_b1, epoch)),
+                (2, BatchUpdate::Quick(&seen_b1, epoch)),
+            ],
+            &mut retry,
+        );
+        assert!(retry.is_empty());
+
+        // Clear slot 0 (removes hull 0 via swap_remove, moving `b` to index 0),
+        // then mutate slot 1 in place on `b`, clear slot 2 on `b`, and replace
+        // slot 1 with `a` — all inside one batch sharing `HullCache`.
+        viewed.set_batch_resolved::<true>(
+            &[
+                (0, BatchUpdate::Clear),
+                (1, BatchUpdate::Quick(&seen_b2, epoch)),
+                (2, BatchUpdate::Clear),
+                (1, BatchUpdate::Quick(&seen_a, epoch)),
+            ],
+            &mut retry,
+        );
+        assert!(retry.is_empty());
+        assert_eq!(viewed.range_at(0), None);
+        assert_eq!(
+            viewed.range_at(1),
+            Some((Arc::as_ptr(&a) as usize, 0x1000_0000, 0x1000, false))
+        );
+        assert_eq!(viewed.range_at(2), None);
+        let inner = viewed.inner.lock().unwrap();
+        assert_eq!(inner.hulls.len(), 1);
+        assert!(Arc::ptr_eq(&inner.hulls[0].shadow, &a));
     }
 }

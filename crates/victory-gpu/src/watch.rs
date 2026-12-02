@@ -1078,7 +1078,7 @@ impl Tracked {
     /// failing kernel reads, 7-30 ms a frame in run perf4).
     pub(crate) fn take_split(&self, from: usize, to: usize) -> (Runs, Runs) {
         let (from, to) = (from.max(self.start), to.min(self.end));
-        if from >= to {
+        if from >= to || self.clean() {
             return (Vec::new(), Vec::new());
         }
         let pages: Vec<usize> = {
