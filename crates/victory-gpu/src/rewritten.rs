@@ -147,11 +147,22 @@ pub(crate) struct Reached {
 }
 
 impl Reads {
+    /// Clears all tracked reads and shader-write ranges while retaining buffer capacity.
+    pub(crate) fn clear(&mut self) {
+        self.reads.clear();
+        self.earlier.clear();
+        self.own.clear();
+    }
+
     /// The steps of the submission's next list run from here on.
     pub(crate) fn next_list(&mut self) {
-        for (from, to) in std::mem::take(&mut self.own).iter() {
+        if self.own.as_slice().is_empty() {
+            return;
+        }
+        for &(from, to) in self.own.as_slice() {
             self.earlier.insert(from, to, 0);
         }
+        self.own.clear();
     }
 
     /// Shaders of the list write `[at, at + len)` from here on (what a list

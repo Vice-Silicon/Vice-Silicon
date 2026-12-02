@@ -101,6 +101,10 @@ impl Ranges {
         &self.0
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
     /// Whether the set holds any byte of `[from, to)`.
     pub(crate) fn overlaps(&self, from: usize, to: usize) -> bool {
         let first = self.0.partition_point(|&(_, end)| end <= from);

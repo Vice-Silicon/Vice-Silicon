@@ -71,7 +71,11 @@ pub(crate) enum Kind {
     Slot,
     Table,
     Host,
+    /// Unmarked GPU write (flushes pending refreshes before taking its snapshot).
     GpuWrite,
+    /// Marked GPU write (or aliased write under prep-ranges overlap): does not
+    /// flush the batch or modify heap slots, so grouped slot lookups can cross it.
+    GpuWriteMarked,
     Texture,
     Heap,
     Memory,
@@ -100,6 +104,22 @@ impl<K: PartialEq> Default for Groups<K> {
 }
 
 impl<K: PartialEq> Groups<K> {
+    /// Starts with recycled index buffers carried across lists of a submission.
+    pub(crate) fn with_spare(spare: Vec<Vec<u32>>) -> Self {
+        Self {
+            heaps: Vec::new(),
+            spare,
+        }
+    }
+
+    /// Returns recycled index buffers (any remaining groups are cleared first).
+    pub(crate) fn into_spare(mut self) -> Vec<Vec<u32>> {
+        for (_, mut indices) in self.heaps.drain(..) {
+            indices.clear();
+            self.spare.push(indices);
+        }
+        self.spare
+    }
     pub(crate) fn push(&mut self, heap: K, index: u32) {
         if let Some((k, indices)) = self.heaps.last_mut()
             && *k == heap
@@ -251,6 +271,7 @@ mod tests {
             Kind::Constant,
             Kind::Fill,
             Kind::Snapshot,
+            Kind::GpuWriteMarked,
             Kind::Texture,
             Kind::Heap,
             Kind::Memory,
@@ -317,5 +338,14 @@ mod tests {
         groups.drain_with(|k, idxs| seen.push((k, idxs.to_vec())));
         assert_eq!(seen.last(), Some(&('c', vec![9])));
         assert_eq!(groups.spare.len(), 2);
+
+        let spare = groups.into_spare();
+        assert_eq!(spare.len(), 2);
+        let mut reused = Groups::with_spare(spare);
+        reused.push('d', 42);
+        let mut out = Vec::new();
+        reused.drain_with(|k, idxs| out.push((k, idxs.to_vec())));
+        assert_eq!(out, vec![('d', vec![42])]);
+        assert_eq!(reused.into_spare().len(), 2);
     }
 }
