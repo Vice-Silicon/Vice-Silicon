@@ -118,6 +118,10 @@ case "${VICTORY_HOST:-}" in
         # victory-gpu's `a_frame_of_prelude_clamps_timed`, 1.2 and 0.8 in
         # group passes).
         export VICTORY_CLAMP_GROUPS="${VICTORY_CLAMP_GROUPS:-1}"
+        # Metal keeps the page permissions it saw when wrapping title memory.
+        # Use a writable mapping of the same pages so shaders can write while
+        # fault tracking still protects the title's mapping.
+        export VICTORY_D3D12_WRITABLE_ALIAS="${VICTORY_D3D12_WRITABLE_ALIAS:-1}"
         # Dispatches keep D3D12's barriers only, in concurrent encoders (a
         # barrier after every dispatch, in serial encoders, drained the GPU
         # between GTA's ~4,300 dispatches a world frame); GPU work is not
@@ -129,7 +133,7 @@ case "${VICTORY_HOST:-}" in
         export VICTORY_D3D12_GPU_DEBUG="${VICTORY_D3D12_GPU_DEBUG:-0}"
         export VICTORY_D3D12_INDIRECT_ENCODERS="${VICTORY_D3D12_INDIRECT_ENCODERS:-0}"
         export VICTORY_D3D12_LEAN="${VICTORY_D3D12_LEAN:-2}"
-        echo "VICTORY_HOST=metal: D3D12 and DXGI are VIctory's own, on Metal (VICTORY_CLAMP_GROUPS=$VICTORY_CLAMP_GROUPS VICTORY_D3D12_DISPATCH_BARRIERS=$VICTORY_D3D12_DISPATCH_BARRIERS VICTORY_D3D12_GPU_DEBUG=$VICTORY_D3D12_GPU_DEBUG VICTORY_D3D12_INDIRECT_ENCODERS=$VICTORY_D3D12_INDIRECT_ENCODERS VICTORY_D3D12_LEAN=$VICTORY_D3D12_LEAN)" >&2
+        echo "VICTORY_HOST=metal: D3D12 and DXGI are VIctory's own, on Metal (VICTORY_CLAMP_GROUPS=$VICTORY_CLAMP_GROUPS VICTORY_D3D12_WRITABLE_ALIAS=$VICTORY_D3D12_WRITABLE_ALIAS VICTORY_D3D12_DISPATCH_BARRIERS=$VICTORY_D3D12_DISPATCH_BARRIERS VICTORY_D3D12_GPU_DEBUG=$VICTORY_D3D12_GPU_DEBUG VICTORY_D3D12_INDIRECT_ENCODERS=$VICTORY_D3D12_INDIRECT_ENCODERS VICTORY_D3D12_LEAN=$VICTORY_D3D12_LEAN)" >&2
         ;;
     *) echo "VICTORY_HOST is metal or d3d12 (the default), not $VICTORY_HOST" >&2; exit 1 ;;
 esac
