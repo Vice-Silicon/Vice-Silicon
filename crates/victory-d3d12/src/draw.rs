@@ -15,7 +15,6 @@ use std::collections::HashMap;
 
 use super::*;
 use cmds::{Cmds, Out};
-use exec::Root;
 use submit::{Batch, Open};
 use victory_metal::render::{
     self as rm, Chain, ColorAttachment, DepthAttachment, RenderPassInfo, StencilAttachment, cmd,
@@ -36,13 +35,49 @@ pub(crate) struct Gfx {
     pub topology: D3D_PRIMITIVE_TOPOLOGY,
     pub viewports: Vec<D3D12_VIEWPORT>,
     pub scissors: Vec<RECT>,
-    pub vbs: BTreeMap<u32, D3D12_VERTEX_BUFFER_VIEW>,
+    vbs: [Option<D3D12_VERTEX_BUFFER_VIEW>; 32],
+    vbs_mask: u32,
     pub ib: Option<D3D12_INDEX_BUFFER_VIEW>,
     pub blend: [f32; 4],
     pub stencil_ref: u32,
-    pub roots: BTreeMap<u32, Root>,
-    /// The roots' generation (`exec::next_generation`).
+    pub roots: exec::Roots,
+    /// The roots' generation (`Batch::next_generation`).
     pub roots_generation: u64,
+}
+
+impl Gfx {
+    #[inline]
+    pub(crate) fn set_vb(&mut self, slot: u32, view: D3D12_VERTEX_BUFFER_VIEW) {
+        if let Some(entry) = self.vbs.get_mut(slot as usize) {
+            *entry = Some(view);
+            self.vbs_mask |= 1u32 << slot;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn vb(&self, slot: u32) -> Option<&D3D12_VERTEX_BUFFER_VIEW> {
+        self.vbs.get(slot as usize).and_then(Option::as_ref)
+    }
+
+    pub(crate) fn reset(&mut self, roots_generation: u64) {
+        self.colors.clear();
+        self.depth = None;
+        self.topology = D3D_PRIMITIVE_TOPOLOGY(0);
+        self.viewports.clear();
+        self.scissors.clear();
+        let mut mask = self.vbs_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            self.vbs[slot] = None;
+        }
+        self.vbs_mask = 0;
+        self.ib = None;
+        self.blend = [1.0; 4];
+        self.stencil_ref = 0;
+        self.roots.clear();
+        self.roots_generation = roots_generation;
+    }
 }
 
 /// What a render encoder was given by the draws so far, where
@@ -88,6 +123,21 @@ impl Bound {
             buffers: [[None; BUFFER_SLOTS]; 4],
             variant: None,
         }
+    }
+
+    fn reset(&mut self) {
+        self.reset_with(submit::lean() && residency::active());
+    }
+
+    fn reset_with(&mut self, on: bool) {
+        self.on = on;
+        self.pso = None;
+        self.dsso = None;
+        self.raster = None;
+        self.blend = None;
+        self.viewports = None;
+        self.buffers = [[None; BUFFER_SLOTS]; 4];
+        self.variant = None;
     }
 
     /// Whether `value` must be given (not known to be there), which it
@@ -434,6 +484,13 @@ fn open(
         m.label(encoder, &label);
         label
     });
+    let bound = match batch.bound_pool.take() {
+        Some(mut b) => {
+            b.reset();
+            b
+        }
+        None => Box::new(Bound::new()),
+    };
     batch.open = Open::Render(Pass {
         encoder,
         colors: colors.to_vec(),
@@ -444,7 +501,7 @@ fn open(
         draws: 0,
         notes: Vec::new(),
         first: None,
-        bound: Box::new(Bound::new()),
+        bound,
     });
     true
 }
@@ -689,12 +746,11 @@ pub(crate) fn draw(
         return;
     }
     let variant_t = prof::time(prof::P::Variant);
-    let started = std::time::Instant::now();
     let mut strides = [0u32; 32];
     let mut n = 0;
     for slot in g.slots() {
         if n < strides.len() {
-            strides[n] = gfx.vbs.get(&slot).map_or(0, |v| v.StrideInBytes);
+            strides[n] = gfx.vb(slot).map_or(0, |v| v.StrideInBytes);
         }
         n += 1;
     }
@@ -709,9 +765,11 @@ pub(crate) fn draw(
             .map(|v| v.3),
         _ => None,
     };
+    let mut compile_started = None;
     let variant = match known {
         Some(pso) => Ok((pso, false)),
         None => {
+            compile_started = Some(std::time::Instant::now());
             submit::phase(submit::Phase::PipelineVariant);
             let variant = g.variant_made(gpu, strides);
             submit::phase(submit::Phase::Encoding);
@@ -735,10 +793,12 @@ pub(crate) fn draw(
     };
     if made {
         submit::add(submit::S::DrawCompiles, 1);
-        submit::add(
-            submit::S::DrawCompileUs,
-            started.elapsed().as_micros() as u64,
-        );
+        if let Some(started) = compile_started {
+            submit::add(
+                submit::S::DrawCompileUs,
+                started.elapsed().as_micros() as u64,
+            );
+        }
     }
     batch.drew();
     let Batch {
@@ -753,15 +813,15 @@ pub(crate) fn draw(
     else {
         return;
     };
+    let pass_lean = pass.bound.on;
     // A geometry pipeline's draw sets buffers of its own: nothing is left
-    // out of it, and nothing is known after it (below).
+    // out of it (`pass.bound.on = false`), and nothing is known after it
+    // (below), while its Metal commands still batch into `render_pending`
+    // when `pass_lean` instead of flushing mid-pass through a boxed `Chain`.
     if g.geometry.is_some() {
-        *pass.bound = Bound {
-            on: false,
-            ..Bound::new()
-        };
+        pass.bound.reset_with(false);
     }
-    let lean = pass.bound.on;
+    let on = pass.bound.on;
 
     // The top-level argument buffer: where lean, the last one again for the
     // same pipeline and roots.
@@ -769,15 +829,18 @@ pub(crate) fn draw(
     let key = (pipeline_key, gfx.roots_generation);
     let mut used: Vec<(Handle, u32)> = Vec::new();
     let (top, top_offset) = match last_args[0] {
-        Some((pipeline, generation, top, offset)) if lean && (pipeline, generation) == key => {
+        Some((pipeline, generation, top, offset)) if pass_lean && (pipeline, generation) == key => {
             (top, offset)
         }
         _ => {
             let Some((top, top_offset, cpu)) = arena.take(gpu, p.args_len) else {
+                if g.geometry.is_some() {
+                    pass.bound.reset();
+                }
                 return;
             };
-            exec::write_roots(cpu, p, &gfx.roots, (!lean).then_some(&mut used));
-            if lean {
+            exec::write_roots(cpu, p, &gfx.roots, (!pass_lean).then_some(&mut used));
+            if pass_lean {
                 last_args[0] = Some((key.0, key.1, top, top_offset));
             }
             (top, top_offset)
@@ -787,11 +850,13 @@ pub(crate) fn draw(
     let building = prof::time(prof::P::DrawState);
 
     // What the bound state notes from here on holds only once the
-    // commands are encoded: a draw given up below forgets it all. Where
-    // lean, they go into the pass's buffers (kept for the next draws where
-    // batched), else a chain of their own.
-    let batching = submit::batched() && debug::msc(gpu).is_none() && lean;
-    let mut chain = if !lean {
+    // commands are encoded: a draw given up below rewinds `pending` and
+    // forgets `pass.bound`. Where `pass_lean`, commands go into the pass's
+    // buffers (kept for the next draws where batched), else a chain of
+    // their own.
+    let batching = submit::batched() && debug::msc(gpu).is_none() && pass_lean;
+    let mark = batching.then(|| pending.mark());
+    let mut chain = if !pass_lean {
         Out::Chain(Chain::default())
     } else if batching {
         Out::Cmds(pending)
@@ -799,7 +864,12 @@ pub(crate) fn draw(
         scratch.clear();
         Out::Cmds(scratch)
     };
-    let on = pass.bound.on;
+    let abort = |chain: &mut Out, bound: &mut Bound| {
+        if let (Some(m), Out::Cmds(cmds)) = (mark, chain) {
+            cmds.rewind(m);
+        }
+        bound.reset();
+    };
     if Bound::wants(on, &mut pass.bound.pso, pso) {
         chain.push(rm::SetPso {
             base: CmdBase::new(cmd::SET_PSO),
@@ -964,16 +1034,18 @@ pub(crate) fn draw(
     }
     // Through the residency set everything is resident already.
     let resident = residency::active();
-    let mut seen = HashSet::new();
-    for &(_, buffer, slots) in heaps {
-        if buffer == 0 || resident {
-            continue;
-        }
-        // Tables are read through their address, not the binding.
-        used.push((buffer, USAGE_READ));
-        for r in slots.resources.all() {
-            if r != 0 && seen.insert(r) {
-                used.push((r, USAGE_READ | USAGE_WRITE | USAGE_SAMPLE));
+    if !resident {
+        let mut seen = HashSet::new();
+        for &(_, buffer, slots) in heaps {
+            if buffer == 0 {
+                continue;
+            }
+            // Tables are read through their address, not the binding.
+            used.push((buffer, USAGE_READ));
+            for r in slots.resources.all() {
+                if r != 0 && seen.insert(r) {
+                    used.push((r, USAGE_READ | USAGE_WRITE | USAGE_SAMPLE));
+                }
             }
         }
     }
@@ -993,7 +1065,7 @@ pub(crate) fn draw(
             &mut used,
         );
         if mesh_groups.is_none() {
-            *pass.bound = Bound::new();
+            abort(&mut chain, &mut pass.bound);
             return;
         }
     }
@@ -1002,7 +1074,7 @@ pub(crate) fn draw(
     let mut index_buffer = None;
     if !g.mesh && g.geometry.is_none() {
         for slot in g.slots() {
-            let Some(v) = gfx.vbs.get(&slot).filter(|v| v.BufferLocation != 0) else {
+            let Some(v) = gfx.vb(slot).filter(|v| v.BufferLocation != 0) else {
                 continue;
             };
             if let Some((b, offset)) = buffer_span(v.BufferLocation) {
@@ -1027,17 +1099,17 @@ pub(crate) fn draw(
             }
             _ => 0,
         };
-        let shared = (lean && indirect.is_some())
+        let shared = (on && indirect.is_some())
             .then(|| indirect_params[usize::from(index_type)])
             .flatten();
         let fresh = match shared {
             Some((params, offset)) => Err((params, offset)),
             None => {
                 let Some(taken) = arena.take(gpu, 512) else {
-                    *pass.bound = Bound::new();
+                    abort(&mut chain, &mut pass.bound);
                     return;
                 };
-                if lean && indirect.is_some() {
+                if on && indirect.is_some() {
                     indirect_params[usize::from(index_type)] = Some((taken.0, taken.1));
                 }
                 Ok(taken)
@@ -1131,7 +1203,7 @@ pub(crate) fn draw(
             let (buffer, offset) = indirect.expect("checked");
             let Some(primitive_type) = primitive(gfx.topology) else {
                 stub("a draw of a topology Metal has not");
-                *pass.bound = Bound::new();
+                abort(&mut chain, &mut pass.bound);
                 return;
             };
             if matches!(kind, Kind::Draw { .. }) {
@@ -1144,7 +1216,7 @@ pub(crate) fn draw(
             } else {
                 let Some((b, ib_offset, format)) = index_buffer else {
                     stub("an indexed draw without an index buffer");
-                    *pass.bound = Bound::new();
+                    abort(&mut chain, &mut pass.bound);
                     return;
                 };
                 let wide = format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
@@ -1182,7 +1254,7 @@ pub(crate) fn draw(
         } => {
             let Some(primitive_type) = primitive(gfx.topology) else {
                 stub("a draw of a topology Metal has not");
-                *pass.bound = Bound::new();
+                abort(&mut chain, &mut pass.bound);
                 return;
             };
             chain.push(rm::Draw {
@@ -1203,12 +1275,12 @@ pub(crate) fn draw(
         } => {
             let Some(primitive_type) = primitive(gfx.topology) else {
                 stub("a draw of a topology Metal has not");
-                *pass.bound = Bound::new();
+                abort(&mut chain, &mut pass.bound);
                 return;
             };
             let Some((b, offset, format)) = index_buffer else {
                 stub("an indexed draw without an index buffer");
-                *pass.bound = Bound::new();
+                abort(&mut chain, &mut pass.bound);
                 return;
             };
             let wide = format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
@@ -1282,11 +1354,147 @@ pub(crate) fn draw(
         }
     }
     if g.geometry.is_some() {
-        *pass.bound = Bound::new();
+        pass.bound.reset();
     }
     if let Some(m) = msc {
         m.pop_group(pass.encoder);
     }
+}
+
+/// Fast path for records `1..n` of a multi-record GPU `ExecuteIndirect` after
+/// record `0` has already opened the pass and bound all invariant pipeline,
+/// root, viewport, vertex-buffer, and draw-uniform state on `batch`. Returns
+/// `true` when all remaining records were encoded (or skipped via `debug::skip`),
+/// or `false` to fall back to per-record [`draw`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_indirect_rest(
+    gpu: &Gpu,
+    batch: &mut Batch,
+    pipeline: Option<&ID3D12PipelineState>,
+    gfx: &Gfx,
+    op: indirect::Op,
+    buffer: Handle,
+    at: u64,
+    stride: u64,
+    n: u64,
+) -> bool {
+    if n <= 1 || !batch.batching_encoders() {
+        return false;
+    }
+    let what = match op {
+        indirect::Op::Draw => "draw",
+        indirect::Op::DrawIndexed => "indexed",
+        indirect::Op::DispatchMesh => "mesh",
+        indirect::Op::Dispatch => return false,
+    };
+    if debug::skip(what) {
+        return true;
+    }
+    let Some(p) = pipeline.and_then(|p| p.cast_object_ref::<Pipeline>().ok()) else {
+        return false;
+    };
+    let Some(g) = p.graphics.as_deref() else {
+        return false;
+    };
+    if g.geometry.is_some() || g.mesh != (op == indirect::Op::DispatchMesh) {
+        return false;
+    }
+    let primitive_type = if op != indirect::Op::DispatchMesh {
+        let Some(pt) = primitive(gfx.topology) else {
+            return false;
+        };
+        pt
+    } else {
+        0
+    };
+    let index_buffer = if op == indirect::Op::DrawIndexed {
+        let Some(ib) = gfx.ib.filter(|ib| ib.BufferLocation != 0) else {
+            return false;
+        };
+        let Some((b, ib_offset)) = buffer_span(ib.BufferLocation) else {
+            return false;
+        };
+        let wide = ib.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+        Some((b, ib_offset, u8::from(wide)))
+    } else {
+        None
+    };
+    let is_lean = matches!(
+        &batch.open,
+        Open::Render(pass) if pass.bound.on && pass.bound.pso.is_some()
+    );
+    if !is_lean {
+        return false;
+    }
+    batch.drew_many(n - 1);
+    let Batch {
+        open: Open::Render(pass),
+        render_pending: pending,
+        ..
+    } = batch
+    else {
+        return false;
+    };
+    let size = |t: [u64; 3]| Size {
+        width: t[0],
+        height: t[1],
+        depth: t[2],
+    };
+    for i in 1..n {
+        let offset = at + i * stride;
+        let mut chain = Out::Cmds(pending);
+        match op {
+            indirect::Op::Draw => {
+                pass.bound.set_buffer(
+                    &mut chain,
+                    cmd::SET_VERTEX_BUFFER,
+                    buffer,
+                    offset,
+                    DRAW_ARGUMENTS,
+                );
+                chain.push(rm::DrawIndirect {
+                    base: CmdBase::new(cmd::DRAW_INDIRECT),
+                    primitive_type,
+                    buffer,
+                    offset,
+                });
+            }
+            indirect::Op::DrawIndexed => {
+                let (b, ib_offset, index_type) = index_buffer.expect("checked");
+                pass.bound.set_buffer(
+                    &mut chain,
+                    cmd::SET_VERTEX_BUFFER,
+                    buffer,
+                    offset,
+                    DRAW_ARGUMENTS,
+                );
+                chain.push(rm::DrawIndexedIndirect {
+                    base: CmdBase::new(cmd::DRAW_INDEXED_INDIRECT),
+                    primitive_type,
+                    index_type,
+                    index_buffer: b,
+                    index_buffer_offset: ib_offset,
+                    buffer,
+                    offset,
+                });
+            }
+            indirect::Op::DispatchMesh => {
+                chain.push(rm::DrawMeshIndirect {
+                    base: CmdBase::new(cmd::DRAW_MESH_THREADGROUPS_INDIRECT),
+                    buffer,
+                    offset,
+                    object_threadgroup_size: size(g.object_threads),
+                    mesh_threadgroup_size: size(g.mesh_threads),
+                });
+            }
+            indirect::Op::Dispatch => unreachable!(),
+        }
+        if pending.len() >= submit::BATCHED {
+            flush(gpu, pass.encoder, pending);
+        }
+    }
+    pass.draws += (n - 1) as u32;
+    true
 }
 
 /// A draw as its debug group names it: its number in the pass, pipeline,
@@ -1326,7 +1534,7 @@ fn describe(n: u32, p: &Pipeline, gfx: &Gfx, kind: &Kind) -> String {
         && !gr.mesh
     {
         for slot in gr.slots() {
-            if let Some(v) = gfx.vbs.get(&slot) {
+            if let Some(v) = gfx.vb(slot) {
                 s += &format!(
                     " vb{slot}={} len {:#x} stride {}",
                     debug::place(v.BufferLocation),
@@ -1442,7 +1650,7 @@ fn geometry_draw(
     // `IRRuntimeVertexBuffer`: address, length, stride, for each slot.
     let (table, table_offset, at) = arena.take(gpu, 31 * 16)?;
     for slot in g.slots().filter(|&s| s < 31) {
-        let Some(v) = gfx.vbs.get(&slot).filter(|v| v.BufferLocation != 0) else {
+        let Some(v) = gfx.vb(slot).filter(|v| v.BufferLocation != 0) else {
             continue;
         };
         // SAFETY: inside the table just taken.

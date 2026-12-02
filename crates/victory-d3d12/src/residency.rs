@@ -6,7 +6,19 @@
 //! macOS), `active` stays false and draws and dispatches declare what they
 //! use, as before.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
+
+/// Lock-free mirror of `STATE.set != 0 && !STATE.failed`, queried on every draw
+/// and dispatch without locking `STATE`.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Minimum number of ready in-set retired allocations before `flush` triggers a
+/// pure-removal `MTLResidencySet` commit between frames when no additions are
+/// pending (smaller batches piggyback on the next addition or on `drain` at
+/// `Present`).
+const DEFER_REMOVALS: usize = 64;
 
 #[derive(Default)]
 struct State {
@@ -40,8 +52,7 @@ pub(crate) fn active() -> bool {
     if *OFF.get_or_init(|| std::env::var_os("VICTORY_D3D12_NO_RESIDENCY").is_some()) {
         return false;
     }
-    let s = state();
-    s.set != 0 && !s.failed
+    ACTIVE.load(Ordering::Acquire)
 }
 
 /// `h` joins the set at the next submission.
@@ -95,28 +106,85 @@ pub(crate) fn release_alias(at: usize, len: usize) {
 }
 
 /// Adds what is pending, and lets go of what no work still uses, before
-/// a submission.
+/// a submission. Pure-removal `MTLResidencySet` commits (when no new
+/// allocations are pending) are deferred until at least [`DEFER_REMOVALS`]
+/// ready allocations accumulate or [`drain`] runs at `Present`, avoiding
+/// per-submission residency-set commits on the hot submit path.
 pub(crate) fn flush(gpu: &Gpu) {
+    flush_inner(gpu, false);
+}
+
+/// Drains all retired allocations and aliases whose GPU work has completed,
+/// called once per frame after `Present`.
+pub(crate) fn drain(gpu: &Gpu) {
+    flush_inner(gpu, true);
+}
+
+fn flush_inner(gpu: &Gpu, force_remove: bool) {
+    let done = submit::done_ticket();
     let mut s = state();
-    let (ready, later): (Vec<_>, Vec<_>) = std::mem::take(&mut s.retired)
-        .into_iter()
-        .partition(|&(_, _, t)| submit::reached(t));
-    s.retired = later;
-    let remove: Vec<Handle> = ready.iter().filter(|r| r.1).map(|r| r.0).collect();
-    if !s.failed && (s.set == 0 || !s.pending.is_empty() || !remove.is_empty()) {
+    let needs_add = !s.failed && (s.set == 0 || !s.pending.is_empty());
+    let mut ready_in_set = 0usize;
+    let mut ready_other = 0usize;
+    for &(_, in_set, t) in &s.retired {
+        if t <= done {
+            if in_set {
+                ready_in_set += 1;
+            } else {
+                ready_other += 1;
+            }
+        }
+    }
+    let do_remove = ready_in_set > 0
+        && (needs_add || force_remove || s.failed || ready_in_set >= DEFER_REMOVALS);
+    let any_ready_aliases =
+        !do_remove && ready_in_set == 0 && s.aliases.iter().any(|&(_, _, t)| t <= done);
+    if !needs_add && !do_remove && ready_other == 0 && !any_ready_aliases {
+        return;
+    }
+
+    let mut ready_release = Vec::new();
+    let mut remove = Vec::new();
+    if do_remove || ready_other > 0 {
+        let mut keep = Vec::with_capacity(s.retired.len());
+        for item in s.retired.drain(..) {
+            if item.2 <= done && (do_remove || !item.1) {
+                if item.1 {
+                    remove.push(item.0);
+                }
+                ready_release.push(item.0);
+            } else {
+                keep.push(item);
+            }
+        }
+        s.retired = keep;
+    }
+
+    if !s.failed && (needs_add || !remove.is_empty()) {
         apply(gpu, &mut s, &remove);
     }
-    let (aliases, later): (Vec<_>, Vec<_>) = std::mem::take(&mut s.aliases)
-        .into_iter()
-        .partition(|&(_, _, t)| submit::reached(t));
-    s.aliases = later;
+
+    // Aliases must only be freed after the buffers over them have been
+    // released: skip freeing aliases when ready in-set buffers were deferred.
+    let mut ready_aliases = Vec::new();
+    if (do_remove || ready_in_set == 0) && !s.aliases.is_empty() {
+        let mut keep = Vec::with_capacity(s.aliases.len());
+        for item in s.aliases.drain(..) {
+            if item.2 <= done {
+                ready_aliases.push((item.0, item.1));
+            } else {
+                keep.push(item);
+            }
+        }
+        s.aliases = keep;
+    }
     drop(s);
-    for (h, _, _) in ready {
+    for h in ready_release {
         // SAFETY: our object, released once, out of the set and of any work.
         unsafe { (gpu.wm.NSObject_release)(h) };
     }
     // After the buffers over them.
-    for (at, len, _) in aliases {
+    for (at, len) in ready_aliases {
         alias::free(at, len);
     }
 }
@@ -124,6 +192,7 @@ pub(crate) fn flush(gpu: &Gpu) {
 fn apply(gpu: &Gpu, s: &mut State, remove: &[Handle]) {
     let Some(msc) = gpu.msc else {
         s.failed = true;
+        ACTIVE.store(false, Ordering::Release);
         return;
     };
     let add = std::mem::take(&mut s.pending);
@@ -139,4 +208,5 @@ fn apply(gpu: &Gpu, s: &mut State, remove: &[Handle]) {
         eprintln!("victory-d3d12: no residency set ({why}); draws declare what they use");
         s.failed = true;
     }
+    ACTIVE.store(s.set != 0 && !s.failed, Ordering::Release);
 }

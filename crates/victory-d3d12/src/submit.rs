@@ -168,7 +168,7 @@ pub(crate) fn batched() -> bool {
 }
 
 /// Commands an encoder's chain takes before they go to Metal ([`batched`]).
-pub(crate) const BATCHED: usize = 256;
+pub(crate) const BATCHED: usize = 1024;
 
 fn lean_level() -> u32 {
     static LEVEL: OnceLock<u32> = OnceLock::new();
@@ -287,7 +287,7 @@ pub(crate) struct Batch {
     pub helper_wrote: bool,
     /// Where [`lean`]: the top-level argument buffer last written for a
     /// draw (`[0]`) and a dispatch (`[1]`), by its pipeline and root
-    /// arguments' generation (`exec::next_generation`), for the next of the
+    /// arguments' generation (`Batch::next_generation`), for the next of the
     /// same to take again: (pipeline, generation, buffer, offset).
     pub args: [Option<(usize, u64, Handle, u64)>; 2],
     /// Where [`lean`]: the converter's draw parameters of an indirect draw
@@ -305,6 +305,15 @@ pub(crate) struct Batch {
     /// The same of draws, for the open render encoder.
     pub render_pending: cmds::Cmds,
     pub render_scratch: cmds::Cmds,
+    /// Where [`batched`]: blit commands (including wait/update fences) kept
+    /// for the open blit encoder ([`Batch::flush_blit`]).
+    pub blit_pending: cmds::Cmds,
+    /// Reusable buffer of fence handles to wait on when opening an encoder.
+    waits_scratch: Vec<Handle>,
+    /// Cached `draw::Bound` allocation reused across render passes.
+    pub bound_pool: Option<Box<draw::Bound>>,
+    /// Per-batch monotonic generation for root-argument deduplication.
+    generation: u64,
     /// The fence the open encoder updates at its end (`order`).
     update: Handle,
     /// The command buffer holds recorded Metal work of this label, timed
@@ -354,6 +363,10 @@ impl Batch {
             compute_scratch: cmds::Cmds::default(),
             render_pending: cmds::Cmds::default(),
             render_scratch: cmds::Cmds::default(),
+            blit_pending: cmds::Cmds::default(),
+            waits_scratch: Vec::new(),
+            bound_pool: None,
+            generation: 1,
             update: 0,
             timed: None,
             detail: false,
@@ -389,17 +402,47 @@ impl Batch {
         self.cmdbuf
     }
 
-    /// The open compute encoder, opened after what is open is ended, for
-    /// work of ours that encodes into it itself: what dispatches kept for
-    /// it go first, and what they bound is not known after it
-    /// ([`Batch::compute_for_dispatch`]).
-    pub(crate) fn compute(&mut self) -> Handle {
-        if let Open::Compute { encoder, .. } = self.open {
+    /// Monotonic per-batch generation for root arguments (no atomic traffic;
+    /// `Batch::args` lives only for this submission).
+    #[inline]
+    pub(crate) fn next_generation(&mut self) -> u64 {
+        let g = self.generation;
+        self.generation += 1;
+        g
+    }
+
+    /// Whether encoder commands (fences, blits, draws, dispatches) are
+    /// batched into per-encoder [`cmds::Cmds`] buffers.
+    #[inline]
+    pub(crate) fn batching_encoders(&self) -> bool {
+        batched() && debug::msc(self.gpu).is_none()
+    }
+
+    /// Encodes a helper compute dispatch (heap translation, view patch,
+    /// indirect count / geometry groups) into the open compute encoder. When
+    /// [`Batch::batching_encoders`], commands append directly to
+    /// [`Batch::compute_pending`] so `WAIT_FOR_FENCE`, helper dispatches, and
+    /// `UPDATE_FENCE` share a single Wine-to-Metal `encodeCommands` call.
+    pub(crate) fn encode_compute_helper(&mut self, encode: impl FnOnce(&mut cmds::Cmds, u32)) {
+        let encoder = self.compute_for_dispatch();
+        let before = self.dispatch_in_encoder();
+        self.compute_bound = [None; 3];
+        if self.batching_encoders() {
+            encode(&mut self.compute_pending, before);
+            if self.compute_pending.len() >= BATCHED {
+                self.flush_compute(encoder);
+            }
+        } else {
             self.flush_compute(encoder);
-            self.compute_bound = [None; 3];
-            return encoder;
+            self.compute_scratch.clear();
+            encode(&mut self.compute_scratch, before);
+            if let Some(head) = self.compute_scratch.link() {
+                // SAFETY: a winemetal call on our open compute encoder; the
+                // commands live until it returns.
+                unsafe { (self.gpu.wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head) };
+            }
+            self.compute_scratch.clear();
         }
-        self.compute_for_dispatch()
     }
 
     /// The open compute encoder, opened after what is open is ended, for a
@@ -474,32 +517,45 @@ impl Batch {
         Some(encoder)
     }
 
-    /// Notes a draw.
-    pub(crate) fn drew(&mut self) {
-        self.work += 1;
-        add(S::Draws, 1);
+    /// Notes `n` draws.
+    pub(crate) fn drew_many(&mut self, n: u64) {
+        self.work += n as u32;
+        add(S::Draws, n);
     }
 
-    /// Runs the blit command `c` (which must end the chain), which reads
-    /// `reads` and writes `writes`, in the open blit encoder, or in a new one
-    /// where none is open, a resource barrier came since, or it reads what a
-    /// copy in it wrote or writes what one read or wrote
-    /// (`VICTORY_D3D12_COPY_ENCODERS=each` gives every copy its own).
-    pub(crate) fn copy(
+    /// Notes a draw.
+    pub(crate) fn drew(&mut self) {
+        self.drew_many(1);
+    }
+
+    /// Runs the blit command `c`, which reads `reads` and writes `writes`, in
+    /// the open blit encoder, or in a new one where none is open, a resource
+    /// barrier came since, or it reads what a copy in it wrote or writes what
+    /// one read or wrote (`VICTORY_D3D12_COPY_ENCODERS=each` gives every copy
+    /// its own). When [`Batch::batching_encoders`], consecutive copies in the
+    /// same blit encoder are buffered in [`Batch::blit_pending`] and sent to
+    /// Metal in one `encodeCommands` call.
+    pub(crate) fn copy<C: victory_metal::render::Command + 'static>(
         &mut self,
-        c: &mut CmdBase,
+        c: C,
         label: impl Fn() -> String,
         reads: order::Span,
         writes: order::Span,
     ) {
         let wm = self.gpu.wm;
-        // Behind copies since the last barrier that it depends on, which
-        // may run beside the work after them (`order`).
-        let conflicts = order::order().copy_conflicts(&reads, &writes);
-        let joins = !conflicts
+        let each = copy_encoder_each() || sync() || profile();
+        let can_join = !each
             && matches!(&self.open, Open::Blit { reads: r, writes: w, .. }
             if !order::depends(&reads, &writes, r, w));
-        if !joins || copy_encoder_each() || sync() || profile() {
+        // Behind copies since the last barrier that it depends on, which
+        // may run beside the work after them (`order`).
+        let (conflicts, noted) = if can_join {
+            let conflicts = order::order().try_join_copy(reads, writes);
+            (conflicts, !conflicts)
+        } else {
+            (order::order().copy_conflicts(&reads, &writes), false)
+        };
+        if !can_join || conflicts {
             add(
                 match self.open {
                     Open::Blit { .. } => S::BlitAfterBlit,
@@ -542,22 +598,30 @@ impl Batch {
         r.push(reads);
         w.push(writes);
         let encoder = *encoder;
-        order::order().note_copy(reads, writes);
+        if !noted {
+            order::order().note_copy(reads, writes);
+        }
         if let Some(m) = debug::msc(self.gpu) {
             m.push_group(encoder, &label());
         }
         if profile() {
             self.what = Some(format!("copy {}", label()));
         }
-        // SAFETY: a winemetal call on the open encoder; the command lives
-        // until it returns.
-        unsafe { (wm.MTLBlitCommandEncoder_encodeCommands)(encoder, std::ptr::from_ref(c)) };
+        if self.batching_encoders() && !each {
+            self.blit_pending.push(c);
+            if self.blit_pending.len() >= BATCHED {
+                self.flush_blit(encoder);
+            }
+        } else {
+            self.blit_pending.push(c);
+            self.flush_blit(encoder);
+        }
         if let Some(m) = debug::msc(self.gpu) {
             m.pop_group(encoder);
         }
         add(S::Copies, 1);
         self.work += 1;
-        if copy_encoder_each() || sync() || profile() {
+        if each {
             self.end();
         }
     }
@@ -625,14 +689,14 @@ impl Batch {
     /// A barrier in the order of encoders; an open blit encoder stays open
     /// where `blit_stays` and nothing runs beside it.
     fn order_barrier(&mut self, blit_stays: bool) {
-        let ends = order::order().barrier_ends_open();
         let blit = matches!(self.open, Open::Blit { .. });
-        if ends || (blit && !blit_stays) {
+        let can_keep = !blit || blit_stays;
+        if order::order().barrier_if_kept(can_keep) {
             self.end();
+            order::order().barrier();
         } else if blit {
             add(S::BlitsKept, 1);
         }
-        order::order().barrier();
     }
 
     /// Ends the open encoder; what is encoded after it waits for everything
@@ -732,50 +796,95 @@ impl Batch {
         self.compute_pending.clear();
     }
 
+    /// Gives the open blit encoder `encoder` the blit commands kept for it
+    /// ([`batched`]).
+    fn flush_blit(&mut self, encoder: Handle) {
+        if let Some(head) = self.blit_pending.link() {
+            // SAFETY: a winemetal call on the open encoder; the commands live
+            // until it returns.
+            unsafe { (self.gpu.wm.MTLBlitCommandEncoder_encodeCommands)(encoder, head) };
+        }
+        self.blit_pending.clear();
+    }
+
     /// Encodes the fence waits a new `encoder` of `kind` starts with (with
     /// `all`, behind everything before it), and notes the fence it updates
-    /// at its end (`order`).
+    /// at its end (`order`). When [`Batch::batching_encoders`], the wait
+    /// commands are buffered at the head of the encoder's pending command
+    /// buffer so they ride in the first batched `encodeCommands` call rather
+    /// than paying a dedicated Wine-to-Metal call per encoder.
     fn begin(&mut self, encoder: Handle, kind: Kind, all: bool) {
         let chain = fence(self.gpu);
         if encoder == 0 {
             return;
         }
-        let (waits, update) = order::order().open(self.gpu, chain, all);
+        let update = order::order().open_into(self.gpu, chain, all, &mut self.waits_scratch);
         self.update = update;
-        let waits: Vec<Handle> = waits.into_iter().filter(|&f| f != 0).collect();
-        if waits.is_empty() {
+        if self.waits_scratch.is_empty() {
             return;
         }
-        add(S::FenceWaits, waits.len() as u64);
+        add(S::FenceWaits, self.waits_scratch.len() as u64);
+        if self.batching_encoders() {
+            let dst = match kind {
+                Kind::Render => &mut self.render_pending,
+                Kind::Compute => &mut self.compute_pending,
+                Kind::Blit => &mut self.blit_pending,
+            };
+            for &fence in &self.waits_scratch {
+                match kind {
+                    Kind::Render => dst.push(rm::FenceOp {
+                        base: CmdBase::new(rm::cmd::WAIT_FOR_FENCE),
+                        fence,
+                        stages: rm::stage::ALL,
+                    }),
+                    Kind::Compute => dst.push(CmdFence {
+                        base: CmdBase::new(compute::WAIT_FOR_FENCE),
+                        fence,
+                    }),
+                    Kind::Blit => dst.push(CmdFence {
+                        base: CmdBase::new(blit::WAIT_FOR_FENCE),
+                        fence,
+                    }),
+                }
+            }
+            return;
+        }
         let wm = self.gpu.wm;
-        let mut c = Chain::default();
-        for fence in waits {
+        let scratch = match kind {
+            Kind::Render => &mut self.render_scratch,
+            Kind::Compute => &mut self.compute_scratch,
+            Kind::Blit => &mut self.blit_pending,
+        };
+        scratch.clear();
+        for &fence in &self.waits_scratch {
             match kind {
-                Kind::Render => c.push(rm::FenceOp {
+                Kind::Render => scratch.push(rm::FenceOp {
                     base: CmdBase::new(rm::cmd::WAIT_FOR_FENCE),
                     fence,
                     stages: rm::stage::ALL,
                 }),
-                Kind::Compute => c.push(CmdFence {
+                Kind::Compute => scratch.push(CmdFence {
                     base: CmdBase::new(compute::WAIT_FOR_FENCE),
                     fence,
                 }),
-                Kind::Blit => c.push(CmdFence {
+                Kind::Blit => scratch.push(CmdFence {
                     base: CmdBase::new(blit::WAIT_FOR_FENCE),
                     fence,
                 }),
             }
         }
-        let Some(head) = c.link() else { return };
-        // SAFETY: a winemetal call on the new encoder of that kind; the
-        // chain lives until it returns.
-        unsafe {
-            match kind {
-                Kind::Render => (wm.MTLRenderCommandEncoder_encodeCommands)(encoder, head),
-                Kind::Compute => (wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head),
-                Kind::Blit => (wm.MTLBlitCommandEncoder_encodeCommands)(encoder, head),
+        if let Some(head) = scratch.link() {
+            // SAFETY: a winemetal call on the new encoder of that kind; the
+            // commands live until it returns.
+            unsafe {
+                match kind {
+                    Kind::Render => (wm.MTLRenderCommandEncoder_encodeCommands)(encoder, head),
+                    Kind::Compute => (wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head),
+                    Kind::Blit => (wm.MTLBlitCommandEncoder_encodeCommands)(encoder, head),
+                }
             }
         }
+        scratch.clear();
     }
 
     /// Ends the open encoder, if any (and commits, waiting where
@@ -797,56 +906,41 @@ impl Batch {
         // The fence orders what comes after the encoder (`order`).
         let f = std::mem::take(&mut self.update);
         self.helper_wrote = false;
-        if let Open::Compute { encoder, .. } = self.open {
-            self.flush_compute(encoder);
-        }
         match std::mem::replace(&mut self.open, Open::None) {
             Open::None => return false,
             Open::Compute { encoder, .. } => {
-                let mut update = CmdFence {
-                    base: CmdBase::new(compute::UPDATE_FENCE),
-                    fence: f,
-                };
-                // SAFETY: winemetal calls on our open encoder; the command
-                // lives until it returns.
-                unsafe {
-                    if f != 0 {
-                        (wm.MTLComputeCommandEncoder_encodeCommands)(encoder, &raw mut update.base);
-                    }
-                    (wm.MTLCommandEncoder_endEncoding)(encoder);
+                if f != 0 {
+                    self.compute_pending.push(CmdFence {
+                        base: CmdBase::new(compute::UPDATE_FENCE),
+                        fence: f,
+                    });
                 }
+                self.flush_compute(encoder);
+                // SAFETY: winemetal call on our open encoder.
+                unsafe { (wm.MTLCommandEncoder_endEncoding)(encoder) };
             }
             Open::Blit { encoder, .. } => {
-                let mut update = CmdFence {
-                    base: CmdBase::new(blit::UPDATE_FENCE),
-                    fence: f,
-                };
-                // SAFETY: winemetal calls on our open encoder; the command
-                // lives until it returns.
-                unsafe {
-                    if f != 0 {
-                        (wm.MTLBlitCommandEncoder_encodeCommands)(encoder, &raw mut update.base);
-                    }
-                    (wm.MTLCommandEncoder_endEncoding)(encoder);
+                if f != 0 {
+                    self.blit_pending.push(CmdFence {
+                        base: CmdBase::new(blit::UPDATE_FENCE),
+                        fence: f,
+                    });
                 }
+                self.flush_blit(encoder);
+                // SAFETY: winemetal call on our open encoder.
+                unsafe { (wm.MTLCommandEncoder_endEncoding)(encoder) };
             }
             Open::Render(pass) => {
-                draw::flush(self.gpu, pass.encoder, &mut self.render_pending);
-                let mut update = rm::FenceOp {
-                    base: CmdBase::new(rm::cmd::UPDATE_FENCE),
-                    fence: f,
-                    stages: rm::stage::ALL,
-                };
-                // SAFETY: as above.
-                unsafe {
-                    if f != 0 {
-                        (wm.MTLRenderCommandEncoder_encodeCommands)(
-                            pass.encoder,
-                            &raw mut update.base,
-                        );
-                    }
-                    (wm.MTLCommandEncoder_endEncoding)(pass.encoder);
+                if f != 0 {
+                    self.render_pending.push(rm::FenceOp {
+                        base: CmdBase::new(rm::cmd::UPDATE_FENCE),
+                        fence: f,
+                        stages: rm::stage::ALL,
+                    });
                 }
+                draw::flush(self.gpu, pass.encoder, &mut self.render_pending);
+                // SAFETY: winemetal call on our open encoder.
+                unsafe { (wm.MTLCommandEncoder_endEncoding)(pass.encoder) };
                 if profile() && self.what.is_none() {
                     self.what = Some(format!(
                         "pass {}, first {}",
@@ -861,6 +955,7 @@ impl Batch {
                         format!("{label}, {} draws: {}", pass.draws, pass.notes.join("; "))
                     });
                 }
+                self.bound_pool = Some(pass.bound);
             }
         }
         order::order().close();
@@ -1079,16 +1174,21 @@ static PENDING: Mutex<Pending> = Mutex::new(Pending {
     done: 0,
 });
 
+/// Lock-free mirror of `PENDING.done` for fast retired-object polling in
+/// `residency::flush`.
+static DONE_TICKET: AtomicU64 = AtomicU64::new(0);
+
 /// What has been sent and is not done yet, if anything: work an object let
-/// go now may still be used by ([`reached`]).
+/// go now may still be used by ([`done_ticket`]).
 pub(crate) fn ticket() -> Option<u64> {
     let p = pending();
     (p.done < p.sent).then_some(p.sent)
 }
 
-/// Whether everything sent when `ticket` was taken is done.
-pub(crate) fn reached(ticket: u64) -> bool {
-    pending().done >= ticket
+/// The latest completed submission ticket (lock-free).
+#[inline]
+pub(crate) fn done_ticket() -> u64 {
+    DONE_TICKET.load(Ordering::Acquire)
 }
 static ARRIVED: Condvar = Condvar::new();
 static FINISHED: Condvar = Condvar::new();
@@ -1192,6 +1292,7 @@ fn waiter() {
                                 let mut p = pending();
                                 p.in_flight -= 1;
                                 p.done += 1;
+                                DONE_TICKET.store(p.done, Ordering::Release);
                             }
                             FINISHED.notify_all();
                         }

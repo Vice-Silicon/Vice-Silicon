@@ -118,7 +118,7 @@ impl ID3D12Device_Impl for Device_Impl {
         let list = List {
             device: self.device2(),
             kind: r#type,
-            cmds: Mutex::new(std::sync::Arc::new(Vec::new())),
+            cmds: Mutex::new(std::sync::Arc::new(Recorded::default())),
         };
         if let Some(p) = pinitialstate.as_ref() {
             list.push(Cmd::Pipeline(p.clone()));
@@ -826,24 +826,25 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
         // the last submission, in GPU order.
         gpu_views::apply_writes(&mut batch);
         patches::apply(&mut batch);
+        let mut exec_state = exec::State::default();
         for list in lists.iter().flatten() {
             if let Ok(list) = list.cast_object_ref::<List>() {
                 // A closed list may be executed again, so it keeps its
                 // commands: shared with this encoding where lean, else
                 // copied.
                 let copying = prof::time(prof::P::Clone);
-                let cmds = {
-                    let cmds = list.cmds.lock().unwrap_or_else(|e| e.into_inner());
+                let recorded = {
+                    let rec = list.cmds.lock().unwrap_or_else(|e| e.into_inner());
                     if submit::lean() {
-                        std::sync::Arc::clone(&cmds)
+                        std::sync::Arc::clone(&rec)
                     } else {
-                        std::sync::Arc::new(cmds.as_ref().clone())
+                        std::sync::Arc::new(rec.as_ref().clone())
                     }
                 };
                 drop(copying);
-                repeat::executed(&cmds);
+                repeat::executed(&recorded.cmds);
                 let _t = prof::time(prof::P::Run);
-                exec::run(&cmds, &mut batch);
+                exec::run(&recorded, &mut exec_state, &mut batch);
                 submit::add(submit::S::Lists, 1);
             }
         }
@@ -977,14 +978,21 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
         pallocator: windows_core::Ref<ID3D12CommandAllocator>,
         pinitialstate: windows_core::Ref<ID3D12PipelineState>,
     ) -> windows_core::Result<()> {
-        let mut cmds = self.cmds.lock().unwrap_or_else(|e| e.into_inner());
-        match std::sync::Arc::get_mut(&mut cmds) {
-            Some(cmds) => cmds.clear(),
+        let mut rec = self.cmds.lock().unwrap_or_else(|e| e.into_inner());
+        match std::sync::Arc::get_mut(&mut rec) {
+            Some(rec) => {
+                rec.cmds.clear();
+                rec.has_geometry = false;
+            }
             // Still being encoded: a list of its own from here on.
-            None => *cmds = std::sync::Arc::new(Vec::new()),
+            None => *rec = std::sync::Arc::new(Recorded::default()),
         }
         if let Some(p) = pinitialstate.as_ref() {
-            std::sync::Arc::make_mut(&mut cmds).push(Cmd::Pipeline(p.clone()));
+            let rec = std::sync::Arc::make_mut(&mut rec);
+            if draw::geometry_of(Some(p)).is_some() {
+                rec.has_geometry = true;
+            }
+            rec.cmds.push(Cmd::Pipeline(p.clone()));
         }
         Ok(())
     }

@@ -13,7 +13,6 @@
 
 use super::*;
 use submit::Batch;
-use victory_metal::render::Chain;
 use victory_metal::{
     CmdBase, CmdDispatch, CmdMemoryBarrier, CmdSetBuffer, CmdSetPso, CmdUseResource, Size, compute,
     scope,
@@ -426,29 +425,11 @@ pub(crate) fn encode<'a>(
         // Earlier work that bound the heap reads slots this rewrites.
         batch.heap_write_begin(t.heap.0);
     }
-    let encoder = batch.compute();
-    let earlier = batch.dispatch_in_encoder();
-    let mut chain = Chain::default();
     let apart = !since.is_empty() && !since.iter().any(|b| overlaps(b, t));
     if !apart {
         since.clear();
     }
     since.push(t);
-    if earlier > 0 && !apart {
-        chain.push(CmdMemoryBarrier {
-            base: CmdBase::new(compute::MEMORY_BARRIER),
-            scope: scope::BUFFERS | scope::TEXTURES,
-        });
-    }
-    chain.push(CmdSetPso {
-        base: CmdBase::new(compute::SET_PSO),
-        pso,
-        threadgroup_size: Size {
-            width: 64,
-            height: 1,
-            depth: 1,
-        },
-    });
     let bound = [
         t.records,
         or_args(t.rows),
@@ -458,39 +439,52 @@ pub(crate) fn encode<'a>(
         or_args(t.misses),
         or_args(t.runs),
     ];
-    for (index, (buffer, offset)) in bound.into_iter().enumerate() {
-        chain.push(CmdSetBuffer {
-            base: CmdBase::new(compute::SET_BUFFER),
-            buffer,
-            offset,
-            index: index as u8,
-        });
-    }
-    if !residency::active() {
-        let mut used: Vec<Handle> = bound.iter().map(|b| b.0).filter(|&h| h != 0).collect();
-        used.sort_unstable();
-        used.dedup();
-        for resource in used {
-            chain.push(CmdUseResource {
-                base: CmdBase::new(compute::USE_RESOURCE),
-                resource,
-                usage: victory_metal::USAGE_READ | victory_metal::USAGE_WRITE,
+    let resident = residency::active();
+    batch.encode_compute_helper(|chain, earlier| {
+        if earlier > 0 && !apart {
+            chain.push(CmdMemoryBarrier {
+                base: CmdBase::new(compute::MEMORY_BARRIER),
+                scope: scope::BUFFERS | scope::TEXTURES,
             });
         }
-    }
-    chain.push(CmdDispatch {
-        base: CmdBase::new(compute::DISPATCH),
-        size: Size {
-            width: u64::from(t.width).div_ceil(64),
-            height: u64::from(t.args[8].max(1)),
-            depth: 1,
-        },
+        chain.push(CmdSetPso {
+            base: CmdBase::new(compute::SET_PSO),
+            pso,
+            threadgroup_size: Size {
+                width: 64,
+                height: 1,
+                depth: 1,
+            },
+        });
+        for (index, (buffer, offset)) in bound.into_iter().enumerate() {
+            chain.push(CmdSetBuffer {
+                base: CmdBase::new(compute::SET_BUFFER),
+                buffer,
+                offset,
+                index: index as u8,
+            });
+        }
+        if !resident {
+            let mut used: Vec<Handle> = bound.iter().map(|b| b.0).filter(|&h| h != 0).collect();
+            used.sort_unstable();
+            used.dedup();
+            for resource in used {
+                chain.push(CmdUseResource {
+                    base: CmdBase::new(compute::USE_RESOURCE),
+                    resource,
+                    usage: victory_metal::USAGE_READ | victory_metal::USAGE_WRITE,
+                });
+            }
+        }
+        chain.push(CmdDispatch {
+            base: CmdBase::new(compute::DISPATCH),
+            size: Size {
+                width: u64::from(t.width).div_ceil(64),
+                height: u64::from(t.args[8].max(1)),
+                depth: 1,
+            },
+        });
     });
-    if let Some(head) = chain.link() {
-        // SAFETY: a winemetal call on the batch's open encoder; the chain
-        // lives until it returns.
-        unsafe { (gpu.wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head) };
-    }
     if submit::profile() {
         batch.what = Some(format!("heap translation of {} slots", t.args[1]));
     }

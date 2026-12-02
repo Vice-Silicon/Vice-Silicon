@@ -150,24 +150,39 @@ pub(crate) fn buffers_changed() {
     BUFFERS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
+#[derive(Clone, Copy, Default)]
+struct BufferCache {
+    generation: u64,
+    slots: [(u64, u64, Handle); 4],
+    next: usize,
+}
+
 thread_local! {
-    /// The buffer [`buffer_span`] found last on this thread: [`BUFFERS_GEN`]
-    /// then, its start, length and Metal buffer.
-    static LAST_BUFFER: std::cell::Cell<Option<(u64, u64, u64, Handle)>> = const { std::cell::Cell::new(None) };
+    /// Four-entry thread-local cache of recently resolved buffers for
+    /// [`buffer_span`], avoiding [`BUFFERS`]'s lock and B-tree walk across
+    /// indirect argument, vertex, and index buffers of the same draw.
+    static LAST_BUFFERS: std::cell::Cell<BufferCache> = const {
+        std::cell::Cell::new(BufferCache {
+            generation: u64::MAX,
+            slots: [(0, 0, 0); 4],
+            next: 0,
+        })
+    };
 }
 
 /// The Metal buffer that holds GPU address `va` and `va`'s offset in it. A
-/// thread making many views of one buffer (a heap sync's constant buffer
-/// views of the title's ring) finds it again without [`BUFFERS`]'s lock
-/// while no buffer was added or removed since.
+/// thread looking up views or indirect/vertex/index buffers finds recent
+/// buffers again without [`BUFFERS`]'s lock while no buffer was added or
+/// removed since.
 pub(crate) fn buffer_span(va: u64) -> Option<(Handle, u64)> {
     let generation = BUFFERS_GEN.load(std::sync::atomic::Ordering::Acquire);
-    if let Some((g, start, len, handle)) = LAST_BUFFER.with(std::cell::Cell::get)
-        && g == generation
-        && va >= start
-        && va < start + len.max(1)
-    {
-        return Some((handle, va - start));
+    let mut cache = LAST_BUFFERS.with(std::cell::Cell::get);
+    if cache.generation == generation {
+        for &(start, len, handle) in &cache.slots {
+            if handle != 0 && va >= start && va < start + len.max(1) {
+                return Some((handle, va - start));
+            }
+        }
     }
     let buffers = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
     let (&start, &(len, handle)) = buffers.range(..=va).next_back()?;
@@ -175,7 +190,17 @@ pub(crate) fn buffer_span(va: u64) -> Option<(Handle, u64)> {
     if found.is_some() {
         // The generation read before the lock: a change made meanwhile
         // leaves this entry stale at the next look.
-        LAST_BUFFER.with(|l| l.set(Some((generation, start, len, handle))));
+        if cache.generation != generation {
+            cache = BufferCache {
+                generation,
+                slots: [(0, 0, 0); 4],
+                next: 0,
+            };
+        }
+        let slot = cache.next & 3;
+        cache.slots[slot] = (start, len, handle);
+        cache.next = cache.next.wrapping_add(1);
+        LAST_BUFFERS.with(|l| l.set(cache));
     }
     found
 }
@@ -456,6 +481,15 @@ pub(crate) enum Cmd {
     Metal(std::sync::Arc<external::Recorded>),
 }
 
+/// A command list's recorded commands plus metadata captured during recording.
+#[derive(Clone, Default)]
+pub(crate) struct Recorded {
+    pub cmds: Vec<Cmd>,
+    /// Whether any `Cmd::Pipeline` in `cmds` binds a geometry pipeline, letting
+    /// `exec::run` skip `geometry_groups` lookahead scans for non-geometry lists.
+    pub has_geometry: bool,
+}
+
 #[implement(ID3D12GraphicsCommandList6)]
 pub struct List {
     pub(crate) device: ID3D12Device2,
@@ -463,7 +497,7 @@ pub struct List {
     /// Shared with the `ExecuteCommandLists` encoding them, where
     /// `submit::lean` (copied for it otherwise); recording again after
     /// that copies them only if that is still going on.
-    pub(crate) cmds: Mutex<std::sync::Arc<Vec<Cmd>>>,
+    pub(crate) cmds: Mutex<std::sync::Arc<Recorded>>,
 }
 
 impl Drop for List {

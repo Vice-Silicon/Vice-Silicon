@@ -194,30 +194,45 @@ pub(crate) fn order() -> std::sync::MutexGuard<'static, Order> {
 }
 
 impl Order {
-    /// The fences an encoder opened now waits for, and the one it updates
-    /// at its end (0: none); with `all`, it waits for every encoder before
-    /// it. `chain` is the one fence of [`Mode::Chain`].
-    pub(crate) fn open(&mut self, gpu: &Gpu, chain: Handle, all: bool) -> (Vec<Handle>, Handle) {
+    /// Fills `waits` with the fences an encoder opened now waits for, and
+    /// returns the fence it updates at its end (0: none); with `all`, it waits
+    /// for every encoder before it. `chain` is the one fence of [`Mode::Chain`].
+    pub(crate) fn open_into(
+        &mut self,
+        gpu: &Gpu,
+        chain: Handle,
+        all: bool,
+        waits: &mut Vec<Handle>,
+    ) -> Handle {
+        waits.clear();
         match mode() {
-            Mode::None => (Vec::new(), 0),
-            Mode::Chain => (vec![chain], chain),
+            Mode::None => 0,
+            Mode::Chain => {
+                if chain != 0 {
+                    waits.push(chain);
+                }
+                chain
+            }
             Mode::D3d12 => {
-                let mut waits = self.before.clone();
+                waits.extend(self.before.iter().copied().filter(|&f| f != 0));
                 if all || self.since.len() >= SIBLINGS {
-                    waits.append(&mut self.since);
+                    waits.extend(self.since.drain(..).filter(|&f| f != 0));
                 }
                 let f = self.fresh(gpu, chain);
                 if f == 0 {
                     // No pool: behind everything, and a chain from now on.
-                    waits.append(&mut self.since);
-                    waits.push(chain);
+                    waits.extend(self.since.drain(..).filter(|&f| f != 0));
+                    if chain != 0 {
+                        waits.push(chain);
+                    }
                     waits.dedup();
-                    self.before = vec![chain];
+                    self.before.clear();
+                    self.before.push(chain);
                     self.open = None;
-                    return (waits, chain);
+                    return chain;
                 }
                 self.open = Some(f);
-                (waits, f)
+                f
             }
         }
     }
@@ -235,6 +250,18 @@ impl Order {
         mode() == Mode::D3d12 && self.open.is_some() && !self.since.is_empty()
     }
 
+    /// Combines [`barrier_ends_open`] and [`barrier`] in one lock when the
+    /// caller can keep the open encoder (`can_keep_open`). Returns `true` if
+    /// the caller must end the open encoder and then call [`barrier`];
+    /// returns `false` when the barrier has already been applied.
+    pub(crate) fn barrier_if_kept(&mut self, can_keep_open: bool) -> bool {
+        if !can_keep_open || self.barrier_ends_open() {
+            return true;
+        }
+        self.barrier();
+        false
+    }
+
     /// A barrier: what is opened after it waits for all before it.
     pub(crate) fn barrier(&mut self) {
         if mode() != Mode::D3d12 {
@@ -243,9 +270,11 @@ impl Order {
         if let Some(f) = self.open {
             // It waited for everything before it (see `barrier_ends_open`).
             debug_assert!(self.since.is_empty());
-            self.before = vec![f];
+            self.before.clear();
+            self.before.push(f);
         } else if !self.since.is_empty() {
-            self.before = std::mem::take(&mut self.since);
+            std::mem::swap(&mut self.before, &mut self.since);
+            self.since.clear();
         }
         self.copy_reads.clear();
         self.copy_writes.clear();
@@ -256,6 +285,17 @@ impl Order {
     /// or writes what one read).
     pub(crate) fn copy_conflicts(&mut self, reads: &Span, writes: &Span) -> bool {
         mode() == Mode::D3d12 && depends(reads, writes, &self.copy_reads, &self.copy_writes)
+    }
+
+    /// When joining an open blit encoder, checks [`copy_conflicts`] and, if
+    /// clear, records the copy via [`note_copy`] under the same lock. Returns
+    /// `true` if the copy conflicts and cannot join.
+    pub(crate) fn try_join_copy(&mut self, reads: Span, writes: Span) -> bool {
+        if self.copy_conflicts(&reads, &writes) {
+            return true;
+        }
+        self.note_copy(reads, writes);
+        false
     }
 
     /// Notes a copy since the last barrier.
@@ -282,7 +322,7 @@ impl Order {
         let mut waits = std::mem::take(&mut self.before);
         waits.append(&mut self.since);
         waits.dedup();
-        self.before = vec![chain];
+        self.before.push(chain);
         self.copy_reads.clear();
         self.copy_writes.clear();
         if waits.is_empty() || waits == [chain] {

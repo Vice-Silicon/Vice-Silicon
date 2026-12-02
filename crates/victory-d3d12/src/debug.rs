@@ -70,15 +70,14 @@ pub(crate) fn place(va: u64) -> String {
 }
 
 /// The root views in `roots`, with where their addresses fall.
-pub(crate) fn roots(roots: &BTreeMap<u32, exec::Root>) -> String {
-    roots
-        .iter()
-        .filter_map(|(param, r)| match r {
-            exec::Root::Va(va) => Some(format!("r{param}={}", place(*va))),
-            exec::Root::Constants(_) => None,
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+pub(crate) fn roots(roots: &exec::Roots) -> String {
+    let mut out = Vec::new();
+    roots.for_each(|param, r| {
+        if let exec::RootRef::Va(va) = r {
+            out.push(format!("r{param}={}", place(va)));
+        }
+    });
+    out.join(" ")
 }
 
 /// Whether a failure report is GPU recovery discarding innocent work.
@@ -87,15 +86,14 @@ pub(crate) fn victim(report: &str) -> bool {
 }
 
 /// The root constants in `roots`, by parameter.
-pub(crate) fn constants(roots: &BTreeMap<u32, exec::Root>) -> String {
-    roots
-        .iter()
-        .filter_map(|(param, r)| match r {
-            exec::Root::Constants(v) => Some(format!("c{param}={v:x?}")),
-            exec::Root::Va(_) => None,
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+pub(crate) fn constants(roots: &exec::Roots) -> String {
+    let mut out = Vec::new();
+    roots.for_each(|param, r| {
+        if let exec::RootRef::Constants(v) = r {
+            out.push(format!("c{param}={v:x?}"));
+        }
+    });
+    out.join(" ")
 }
 
 /// The buffer entries (raw, structured and typed) of the descriptor heap
@@ -177,7 +175,7 @@ pub(crate) fn skip(kind: &'static str) -> bool {
 /// at slot `constant / 32` (VIctory's user data holds a table's heap
 /// address, 32 bytes a slot), so for each non-zero root constant, the four
 /// entries from there, each with where its address falls.
-pub(crate) fn entries_near(slots: &Slots, roots: &BTreeMap<u32, exec::Root>) -> String {
+pub(crate) fn entries_near(slots: &Slots, roots: &exec::Roots) -> String {
     // SAFETY: as in `stray_entries`.
     let entries = unsafe {
         std::slice::from_raw_parts(
@@ -186,9 +184,9 @@ pub(crate) fn entries_near(slots: &Slots, roots: &BTreeMap<u32, exec::Root>) -> 
         )
     };
     let mut out = Vec::new();
-    for r in roots.values() {
-        let exec::Root::Constants(words) = r else {
-            continue;
+    roots.for_each(|_, r| {
+        let exec::RootRef::Constants(words) = r else {
+            return;
         };
         for &w in words.iter().filter(|&&w| w != 0) {
             let base = (w / 32) as usize;
@@ -212,6 +210,6 @@ pub(crate) fn entries_near(slots: &Slots, roots: &BTreeMap<u32, exec::Root>) -> 
                 .collect();
             out.push(format!("slots {base}..: [{}]", shown.join(", ")));
         }
-    }
+    });
     out.join("; ")
 }
