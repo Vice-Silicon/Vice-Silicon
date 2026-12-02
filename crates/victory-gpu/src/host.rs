@@ -10640,49 +10640,33 @@ fn census_sized(what: &(dyn std::any::Any + Send)) -> crate::mem_census::Size {
     if crate::mem_census::on() {
         census_size(what)
     } else {
-        (0, 0, 0)
+        (0, 0)
     }
 }
 
 /// What `what` counts in the census's queues, for the types the host
-/// retires and releases: (objects, bytes of those of a known type, objects
-/// of an unknown type). A retired submission batch counts as one object of
-/// an unknown type: what it holds is shared with live objects.
+/// retires and releases: (objects, of them those of a type the census does
+/// not know). A retired submission batch counts as one object of an
+/// unknown type: what it holds is shared with live objects. No bytes: a
+/// description's size is not what an object holds (`crate::mem_census::Size`).
 fn census_size(what: &(dyn std::any::Any + Send)) -> crate::mem_census::Size {
-    fn resource(r: &ID3D12Resource) -> u64 {
-        // SAFETY: a plain query on a live resource.
-        let desc = unsafe { r.GetDesc() };
-        if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-            return desc.Width;
-        }
-        // SAFETY: a plain query on a valid description.
-        host().map_or(0, |h| {
-            unsafe { h.device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes
-        })
-    }
-    // SAFETY: a plain query on a live heap.
-    let heap = |h: &ID3D12Heap| unsafe { h.GetDesc() }.SizeInBytes;
-    let many = |bytes: &mut dyn Iterator<Item = u64>| {
-        bytes.fold((0, 0, 0), |(n, b, u), x| (n + 1, b + x, u))
-    };
-    if let Some(r) = what.downcast_ref::<ID3D12Resource>() {
-        (1, resource(r), 0)
-    } else if let Some(h) = what.downcast_ref::<ID3D12Heap>() {
-        (1, heap(h), 0)
+    let known = |n: usize| (n as u64, 0);
+    if what.is::<ID3D12Resource>() || what.is::<ID3D12Heap>() {
+        known(1)
     } else if let Some(v) = what.downcast_ref::<Vec<ID3D12Resource>>() {
-        many(&mut v.iter().map(resource))
+        known(v.len())
     } else if let Some(v) = what.downcast_ref::<Vec<ID3D12Heap>>() {
-        many(&mut v.iter().map(heap))
+        known(v.len())
     } else if let Some(v) = what.downcast_ref::<Vec<ArgumentChunk>>() {
-        many(&mut v.iter().map(|c| c.capacity))
+        known(v.len())
     } else if let Some(v) = what.downcast_ref::<Vec<GroupChunk>>() {
-        many(&mut v.iter().map(|c| resource(&c.buffer)))
+        known(v.len())
     } else if let Some(v) = what.downcast_ref::<Vec<ScratchChunk>>() {
-        many(&mut v.iter().map(|c| c.capacity))
+        known(v.len())
     } else if let Some(v) = what.downcast_ref::<Vec<(u64, Retired)>>() {
         retired_size(v)
     } else {
-        (1, 0, 1)
+        (1, 1)
     }
 }
 
@@ -10690,7 +10674,7 @@ fn census_size(what: &(dyn std::any::Any + Send)) -> crate::mem_census::Size {
 fn retired_size(entries: &[(u64, Retired)]) -> crate::mem_census::Size {
     entries
         .iter()
-        .fold((0, 0, 0), |(n, b, u), (_, r)| (n + r.1.0, b + r.1.1, u + r.1.2))
+        .fold((0, 0), |(n, u), (_, r)| (n + r.1.0, u + r.1.1))
 }
 
 /// An object on its way to the release thread, as the census counts it:
@@ -12336,13 +12320,14 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
     #[test]
     fn census_sizes_retired_entries_from_what_they_counted() {
         let entries = vec![
-            (0, super::Retired(Box::new(1u32), (1, 64, 0))),
-            (1, super::Retired(Box::new(2u32), (1, 0, 1))),
-            (2, super::Retired(Box::new(3u32), (3, 192, 0))),
+            (0, super::Retired(Box::new(1u32), (1, 0))),
+            (1, super::Retired(Box::new(2u32), (1, 1))),
+            (2, super::Retired(Box::new(3u32), (3, 0))),
         ];
-        assert_eq!(super::retired_size(&entries), (5, 256, 1));
-        assert_eq!(super::census_size(&entries), (5, 256, 1), "a released batch of them");
-        assert_eq!(super::census_size(&7u64), (1, 0, 1), "an unknown type counts unsized");
+        assert_eq!(super::retired_size(&entries), (5, 1));
+        assert_eq!(super::census_size(&entries), (5, 1), "a released batch of them");
+        assert_eq!(super::census_size(&7u64), (1, 1), "an unknown type counts as such");
+        assert_eq!(super::census_size(&Vec::<super::ArgumentChunk>::new()), (0, 0));
     }
 
     #[test]

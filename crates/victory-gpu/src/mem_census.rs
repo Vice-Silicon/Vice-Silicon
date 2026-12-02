@@ -92,44 +92,33 @@ pub(crate) enum Queue {
     Release = 1,
 }
 
-/// What an object counts in a queue: (objects, bytes of those of a known
-/// type, objects of an unknown type).
-pub(crate) type Size = (u64, u64, u64);
+/// What an object counts in a queue: (objects, of them those of a type the
+/// census does not know). No bytes: sized by their descriptions, retired
+/// objects summed to ~1.3 million MB against 7.3 GB of video memory (mc2-count,
+/// 2 Dec), so a byte figure here would be wrong.
+pub(crate) type Size = (u64, u64);
 
 static WAIT_OBJECTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-static WAIT_BYTES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static WAIT_UNKNOWN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-static WAIT_PEAK: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// `size` entered `queue`.
 pub(crate) fn waiting(queue: Queue, size: Size) {
     let q = queue as usize;
     WAIT_OBJECTS[q].fetch_add(size.0, Relaxed);
-    WAIT_UNKNOWN[q].fetch_add(size.2, Relaxed);
-    let now = WAIT_BYTES[q].fetch_add(size.1, Relaxed) + size.1;
-    WAIT_PEAK[q].fetch_max(now, Relaxed);
+    WAIT_UNKNOWN[q].fetch_add(size.1, Relaxed);
 }
 
 /// `size` left `queue`.
 pub(crate) fn left(queue: Queue, size: Size) {
     let q = queue as usize;
     WAIT_OBJECTS[q].fetch_sub(size.0, Relaxed);
-    WAIT_BYTES[q].fetch_sub(size.1, Relaxed);
-    WAIT_UNKNOWN[q].fetch_sub(size.2, Relaxed);
+    WAIT_UNKNOWN[q].fetch_sub(size.1, Relaxed);
 }
 
-/// A queue now: (objects, bytes, objects of unknown size, peak bytes since
-/// the last call), the peak starting again from now.
-fn queue_now(queue: Queue) -> (u64, u64, u64, u64) {
+/// A queue now: (objects, of them those of an unknown type).
+fn queue_now(queue: Queue) -> Size {
     let q = queue as usize;
-    let bytes = WAIT_BYTES[q].load(Relaxed);
-    let peak = WAIT_PEAK[q].swap(bytes, Relaxed).max(bytes);
-    (
-        WAIT_OBJECTS[q].load(Relaxed),
-        bytes,
-        WAIT_UNKNOWN[q].load(Relaxed),
-        peak,
-    )
+    (WAIT_OBJECTS[q].load(Relaxed), WAIT_UNKNOWN[q].load(Relaxed))
 }
 
 /// A site whose live objects [`Live`] tokens count.
@@ -243,14 +232,10 @@ pub(crate) fn log() {
                 .join(", ")
         );
     }
-    let (rn, rb, ru, rp) = queue_now(Queue::Retired);
-    let (bn, bb, bu, bp) = queue_now(Queue::Release);
+    let (rn, ru) = queue_now(Queue::Retired);
+    let (bn, bu) = queue_now(Queue::Release);
     tracing::info!(
-        "GPU memory waiting to be freed (VICTORY_MEM_CENSUS=1): retire queue {rn} objects ({:.0} MB in those of a known type, {ru} of an unknown one; peak since the last report {:.0} MB), release thread backlog {bn} ({:.0} MB, {bu} of an unknown type; peak {:.0} MB); held by live objects: {}",
-        mb(rb),
-        mb(rp),
-        mb(bb),
-        mb(bp),
+        "GPU memory waiting to be freed (VICTORY_MEM_CENSUS=1): retire queue {rn} objects ({ru} of a type the census does not know), release thread backlog {bn} ({bu} of such a type); held by live objects: {}",
         (0..2)
             .map(|i| format!(
                 "{} {} ({:.0} MB)",
@@ -299,23 +284,14 @@ mod tests {
     }
 
     #[test]
-    fn queues_count_what_waits_and_keep_the_peak_until_read() {
+    fn queues_count_what_waits() {
         // The release queue: the host's tests may use the retire queue.
         let before = queue_now(Queue::Release);
-        waiting(Queue::Release, (2, 1000, 1));
-        waiting(Queue::Release, (1, 500, 0));
-        left(Queue::Release, (2, 1000, 1));
-        let (n, b, u, peak) = queue_now(Queue::Release);
-        assert_eq!((n, b, u), (before.0 + 1, before.1 + 500, before.2));
-        assert!(
-            peak >= before.1 + 1500,
-            "the peak holds what waited at once"
-        );
-        left(Queue::Release, (1, 500, 0));
-        assert_eq!(
-            queue_now(Queue::Release).3,
-            before.1 + 500,
-            "the peak starts again from what waited at the last read"
-        );
+        waiting(Queue::Release, (2, 1));
+        waiting(Queue::Release, (1, 0));
+        left(Queue::Release, (2, 1));
+        assert_eq!(queue_now(Queue::Release), (before.0 + 1, before.1));
+        left(Queue::Release, (1, 0));
+        assert_eq!(queue_now(Queue::Release), before);
     }
 }
