@@ -27,6 +27,7 @@ pub(crate) fn committed(
             format,
             wrapped: 0,
             base: 0,
+            tiles: None,
         });
     }
     recycle::note_site(desc.Width);
@@ -72,6 +73,7 @@ pub(crate) fn committed(
         format: 0,
         wrapped: 0,
         base: 0,
+        tiles: None,
     })
 }
 
@@ -177,6 +179,10 @@ pub(crate) fn of(r: Option<&ID3D12Resource>) -> Option<&Resource> {
 impl Drop for Resource {
     fn drop(&mut self) {
         crate::private::drop_all(std::ptr::from_ref(self) as usize);
+        // A resource of `tiles`: what it holds releases it, as it drops.
+        if self.tiles.is_some() {
+            return;
+        }
         if self.wrapped != 0 {
             if let Some(g) = gpu() {
                 memheap::unwrap(g, self.wrapped);

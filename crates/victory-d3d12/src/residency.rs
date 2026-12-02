@@ -96,6 +96,19 @@ pub(crate) fn release(gpu: &Gpu, h: Handle) {
     }
 }
 
+/// `h`, which its maker releases itself (victorymsc's `tiles` calls, which
+/// release a heap and the buffer over it together), leaves the set as
+/// [`release`] has it leave: once the work sent before is done. The set's
+/// reference taken here keeps it alive until then.
+pub(crate) fn leave(gpu: &Gpu, h: Handle) {
+    if h == 0 {
+        return;
+    }
+    // SAFETY: our live object; `release` drops this reference.
+    unsafe { (gpu.wm.NSObject_retain)(h) };
+    release(gpu, h);
+}
+
 /// The writable alias `[at, at + len)` (`alias`) is freed once the work
 /// sent before is done, after the buffer over it (let go before it).
 pub(crate) fn release_alias(at: usize, len: usize) {

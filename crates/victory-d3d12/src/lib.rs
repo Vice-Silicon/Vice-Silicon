@@ -552,6 +552,9 @@ pub struct Resource {
     /// placed inside a range already wrapped): every offset into the
     /// resource is this much further into `buffer`.
     pub(crate) base: u64,
+    /// A resource of [`tiles`] (a buffer placed in a heap, a reserved
+    /// buffer): what it holds, released when it goes; `None` otherwise.
+    pub(crate) tiles: Option<tiles::Held>,
 }
 
 #[implement(ID3D12RootSignature)]
@@ -623,6 +626,7 @@ pub mod root;
 mod submit;
 pub mod swapchain;
 mod textures;
+mod tiles;
 pub mod timeline;
 mod views;
 

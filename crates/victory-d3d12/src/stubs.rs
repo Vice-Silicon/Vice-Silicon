@@ -493,6 +493,16 @@ impl ID3D12Device_Impl for Device_Impl {
         let desc = unsafe { pdesc.as_ref() }
             .copied()
             .ok_or(windows_core::Error::from(E_INVALIDARG))?;
+        // `VICTORY_D3D12_TILES=1`: a Metal placement heap (`tiles`), whose
+        // tiles reserved buffers can map; as with the switch off where
+        // victorymsc has no tiles call (an older one).
+        if tiles::takes(&desc) {
+            match tiles::create_heap(self.gpu, &desc, self.device2()) {
+                Ok(heap) => return hand_out(heap, riid, ppvheap),
+                Err(e) if e.code() == E_NOTIMPL => {}
+                Err(e) => return Err(e),
+            }
+        }
         match memheap::create(self.gpu, self.device2(), &desc) {
             Ok(heap) => hand_out(heap, riid, ppvheap),
             Err(e) if e.code() == E_NOTIMPL => {
@@ -520,6 +530,10 @@ impl ID3D12Device_Impl for Device_Impl {
             .copied()
             .ok_or(windows_core::Error::from(E_INVALIDARG))?;
         let _ = (initialstate, poptimizedclearvalue);
+        if tiles::on() && tiles::heap_of(heap).is_some() {
+            let r: ID3D12Resource = tiles::placed(heap, heapoffset, &desc, self.device2())?.into();
+            return hand_out(r, riid, ppvresource);
+        }
         let Ok(heap) = heap.cast_object_ref::<memheap::MemHeap>() else {
             stub("ID3D12Device::CreatePlacedResource in a heap of CreateHeap");
             return Err(E_NOTIMPL.into());
@@ -536,6 +550,17 @@ impl ID3D12Device_Impl for Device_Impl {
         riid: *const windows_core::GUID,
         ppvresource: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
+        // `VICTORY_D3D12_TILES=1`: a buffer over tiles of heaps (`tiles`).
+        if tiles::on() {
+            // SAFETY: by the caller.
+            let desc = unsafe { pdesc.as_ref() }
+                .copied()
+                .ok_or(windows_core::Error::from(E_INVALIDARG))?;
+            let _ = (initialstate, poptimizedclearvalue);
+            let r = tiles::reserved::create(self.gpu, &desc, self.device2())?;
+            let r: ID3D12Resource = r.into();
+            return hand_out(r, riid, ppvresource);
+        }
         stub("ID3D12Device::CreateReservedResource");
         Err(E_NOTIMPL.into())
     }
@@ -663,6 +688,24 @@ impl ID3D12Device_Impl for Device_Impl {
         firstsubresourcetilingtoget: u32,
         psubresourcetilingsfornonpackedmips: *mut D3D12_SUBRESOURCE_TILING,
     ) {
+        // `VICTORY_D3D12_TILES=1`: a reserved buffer's tiles (`tiles`).
+        if tiles::on() {
+            // SAFETY: the caller's outputs.
+            let tiled = unsafe {
+                tiles::reserved::tiling(
+                    ptiledresource.as_ref(),
+                    pnumtilesforentireresource,
+                    ppackedmipdesc,
+                    pstandardtileshapefornonpackedmips,
+                    pnumsubresourcetilings,
+                    firstsubresourcetilingtoget,
+                    psubresourcetilingsfornonpackedmips,
+                )
+            };
+            if tiled {
+                return;
+            }
+        }
         stub("ID3D12Device::GetResourceTiling");
     }
     fn GetAdapterLuid(&self) -> windows::Win32::Foundation::LUID {
@@ -792,6 +835,26 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
         prangetilecounts: *const u32,
         flags: D3D12_TILE_MAPPING_FLAGS,
     ) {
+        // `VICTORY_D3D12_TILES=1`: in submission order (`tiles::reserved`).
+        if tiles::on() {
+            // SAFETY: the caller's arrays, as D3D12 says.
+            unsafe {
+                tiles::reserved::update(
+                    std::ptr::from_ref(self) as usize,
+                    presource.as_ref(),
+                    numresourceregions,
+                    presourceregionstartcoordinates,
+                    presourceregionsizes,
+                    pheap.as_ref(),
+                    numranges,
+                    prangeflags,
+                    pheaprangestartoffsets,
+                    prangetilecounts,
+                    flags,
+                );
+            }
+            return;
+        }
         stub("ID3D12CommandQueue::UpdateTileMappings");
     }
     fn CopyTileMappings(
@@ -803,6 +866,22 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
         pregionsize: *const D3D12_TILE_REGION_SIZE,
         flags: D3D12_TILE_MAPPING_FLAGS,
     ) {
+        // `VICTORY_D3D12_TILES=1`: in submission order (`tiles::reserved`).
+        if tiles::on() {
+            // SAFETY: the caller's coordinates and size, as D3D12 says.
+            unsafe {
+                tiles::reserved::copy(
+                    std::ptr::from_ref(self) as usize,
+                    pdstresource.as_ref(),
+                    pdstregionstartcoordinate,
+                    psrcresource.as_ref(),
+                    psrcregionstartcoordinate,
+                    pregionsize,
+                    flags,
+                );
+            }
+            return;
+        }
         stub("ID3D12CommandQueue::CopyTileMappings");
     }
     fn ExecuteCommandLists(

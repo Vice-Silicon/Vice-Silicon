@@ -29,7 +29,14 @@ pub unsafe fn check(
         D3D12_FEATURE_D3D12_OPTIONS => fill!(D3D12_FEATURE_DATA_D3D12_OPTIONS, |d| {
             *d = D3D12_FEATURE_DATA_D3D12_OPTIONS {
                 ResourceBindingTier: D3D12_RESOURCE_BINDING_TIER_3,
-                TiledResourcesTier: D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED,
+                // Reserved buffers over heap tiles (`VICTORY_D3D12_TILES=1`,
+                // `tiles::reserved`): tier 1, a null tile showing a shared
+                // zero page writes can reach.
+                TiledResourcesTier: if crate::tiles::on() && crate::tiles::reserved::available() {
+                    D3D12_TILED_RESOURCES_TIER_1
+                } else {
+                    D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED
+                },
                 ResourceHeapTier: D3D12_RESOURCE_HEAP_TIER_2,
                 TypedUAVLoadAdditionalFormats: true.into(),
                 ..Default::default()
