@@ -22,6 +22,18 @@
 //! shortcut: the budget (half a second of waiting per title frame) is a
 //! guess; a draw the title makes only once and whose pipeline takes longer
 //! is lost.
+//!
+//! `VICTORY_PIPELINE_AHEAD=1`: a pipeline the title sets on a list is
+//! started when the title records the call, ahead of the early starts,
+//! instead of when the list's translation reaches its first draw
+//! ([`ahead`]). A deferred list (`VICTORY_DEFER_RECORD`) is recorded whole
+//! and translated later, call by call: its compute dispatches wait for
+//! their pipelines one after the other, each for a whole compile, while
+//! the other workers make early starts nobody waits for yet (on our fork,
+//! one GTA VI list of 1,361 calls stood 500 s in `ExecuteIndirect`).
+//! Started at the record, the list's pipelines are made side by side
+//! before and while it is translated; no draw or dispatch is dropped that
+//! was not before.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -49,6 +61,9 @@ pub(crate) struct Pending {
     /// and whether a worker took it (it may be in both queues).
     now: AtomicBool,
     taken: AtomicBool,
+    /// Whether it went into the lane of pipelines the title set on a list
+    /// ([`ahead`]).
+    soon: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// A runtime policy that permanently omits this title pipeline before
     /// any early or first-use queue can start it.
@@ -168,6 +183,7 @@ impl Pending {
             queued: AtomicBool::new(false),
             now: AtomicBool::new(false),
             taken: AtomicBool::new(false),
+            soon: AtomicBool::new(false),
             made,
             compile_omission: None,
             refusal: OnceLock::new(),
@@ -391,6 +407,62 @@ pub(crate) fn begin(p: &Arc<Pending>) {
     }
 }
 
+/// Pipelines started when the title set them on a list ([`ahead`]), since
+/// the start.
+static AHEAD: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_PIPELINE_AHEAD=1`.
+fn ahead_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_PIPELINE_AHEAD");
+        if on {
+            tracing::info!(
+                "VICTORY_PIPELINE_AHEAD: a pipeline is started when the title sets it on a list, \
+                 ahead of the early starts, not when the list's translation reaches its first draw"
+            );
+        }
+        on
+    })
+}
+
+/// The title set `p` on a list (`SetPipelineState`): with
+/// `VICTORY_PIPELINE_AHEAD=1` it is started now, without waiting for it,
+/// behind the pipelines a draw or dispatch waits for and ahead of the early
+/// starts ([`Lane::Soon`]). Nothing is dropped or waited for differently:
+/// the draw or dispatch that comes asks as before ([`ready`]), which puts
+/// its pipeline ahead in its own lane if no worker has taken it yet, and a
+/// pipeline waited for is never behind one started here.
+pub(crate) fn ahead(p: &Arc<Pending>) {
+    if p.made.get().is_some()
+        || p.soon.load(Ordering::Relaxed)
+        || p.now.load(Ordering::Relaxed)
+        || !ahead_on()
+    {
+        return;
+    }
+    if p.compile_omission.is_none() && !p.shaders.is_empty() && enqueue_soon(p) {
+        AHEAD.fetch_add(1, Ordering::Relaxed);
+        queue(p.clone(), Lane::Soon);
+    }
+}
+
+/// Whether `p` goes into [`Lane::Soon`] now: once, unless a worker has
+/// taken it or a draw waits for it already.
+fn enqueue_soon(p: &Pending) -> bool {
+    if p.soon.swap(true, Ordering::Relaxed) {
+        return false;
+    }
+    let first = !p.queued.swap(true, Ordering::Relaxed);
+    if first {
+        PEAK.fetch_max(
+            WAITING.fetch_add(1, Ordering::Relaxed) + 1,
+            Ordering::Relaxed,
+        );
+    }
+    first || !p.taken.load(Ordering::Relaxed) && !p.now.load(Ordering::Relaxed)
+}
+
 /// Whether `p`'s host pipeline is made (`Some(true)`), refused or not
 /// translated (`Some(false)`), or not yet (`None`); never waits.
 pub(crate) fn state(p: &Pending) -> Option<bool> {
@@ -565,6 +637,7 @@ fn drained() {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            started_when_set = AHEAD.load(Ordering::Relaxed),
             "host pipelines all made"
         );
     }
@@ -633,6 +706,38 @@ mod tests {
         assert_eq!(enqueue(&cs, true), Some(Lane::Compute));
         assert_eq!(enqueue(&cs, true), None);
         // Counted as waiting by `enqueue`, never handed to a worker.
+        WAITING.fetch_sub(4, Ordering::Relaxed);
+    }
+
+    /// A pipeline the title sets on a list goes into its lane once, also
+    /// one queued for an early start; not one a draw waits for or a worker
+    /// has taken; a draw that comes later still puts it ahead.
+    #[test]
+    fn a_pipeline_set_on_a_list_is_queued_once_behind_those_waited_for() {
+        let new = || {
+            Pending::new(
+                Vec::new(),
+                None,
+                #[cfg(feature = "diagnostics")]
+                &[],
+            )
+        };
+        let p = new();
+        assert!(enqueue_soon(&p));
+        assert!(!enqueue_soon(&p));
+        assert_eq!(enqueue(&p, true), Some(Lane::Graphics));
+        let early = new();
+        assert_eq!(enqueue(&early, false), Some(Lane::Early));
+        assert!(enqueue_soon(&early));
+        let taken = new();
+        assert_eq!(enqueue(&taken, false), Some(Lane::Early));
+        taken.taken.store(true, Ordering::Relaxed);
+        assert!(!enqueue_soon(&taken));
+        let waited = new();
+        assert_eq!(enqueue(&waited, true), Some(Lane::Graphics));
+        assert!(!enqueue_soon(&waited));
+        // Counted as waiting by the first `enqueue` of each, never handed
+        // to a worker.
         WAITING.fetch_sub(4, Ordering::Relaxed);
     }
 

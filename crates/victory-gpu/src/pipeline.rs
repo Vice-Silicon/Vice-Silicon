@@ -1066,6 +1066,17 @@ pub(crate) fn bound(this: This) {
     }
 }
 
+/// The title set `this` on a list: started now with
+/// `VICTORY_PIPELINE_AHEAD=1` ([`make::ahead`]).
+#[cfg(windows)]
+pub(crate) fn set_on_a_list(this: This) {
+    if this.is_null() || no_draws() {
+        return;
+    }
+    // (One a policy filters out is "made" from its creation: nothing starts.)
+    make::ahead(&pipeline(this).host);
+}
+
 /// The host pipeline of a title pipeline; `None` if it is skipped, one of its
 /// shaders does not translate, the host refuses it, or it is still being made
 /// (its first use starts that, see [`make`]).

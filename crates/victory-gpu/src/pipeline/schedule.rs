@@ -114,8 +114,12 @@ pub(crate) enum Lane {
     Compute = 0,
     /// Graphics pipelines (or non-prioritized compute) a live draw waits for.
     Graphics = 1,
+    /// Pipelines the title set on a list whose draws have not asked yet
+    /// (`VICTORY_PIPELINE_AHEAD`): behind every pipeline waited for, ahead
+    /// of the early starts.
+    Soon = 2,
     /// Early pre-warm pipelines started at creation from a prior run's list.
-    Early = 2,
+    Early = 3,
 }
 
 /// Selects the worker lane for a pipeline: early pre-warms go to
@@ -131,16 +135,21 @@ pub(crate) fn lane_for(now: bool, sync_compute: bool) -> Lane {
     }
 }
 
-/// Three-lane FIFO queue draining [`Lane::Compute`], then [`Lane::Graphics`],
-/// then [`Lane::Early`].
+/// FIFO lanes drained in order: [`Lane::Compute`], [`Lane::Graphics`],
+/// [`Lane::Soon`], then [`Lane::Early`].
 pub(crate) struct PriorityQueue<T> {
-    lanes: [VecDeque<T>; 3],
+    lanes: [VecDeque<T>; 4],
 }
 
 impl<T> PriorityQueue<T> {
     pub(crate) const fn new() -> Self {
         Self {
-            lanes: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+            lanes: [
+                VecDeque::new(),
+                VecDeque::new(),
+                VecDeque::new(),
+                VecDeque::new(),
+            ],
         }
     }
 
@@ -377,6 +386,22 @@ mod tests {
         assert_eq!(q.pop(), Some("req-gfx"));
         assert_eq!(q.pop(), Some("early-gfx"));
         assert_eq!(q.pop(), Some("early-compute"));
+        assert_eq!(q.pop(), None);
+    }
+
+    #[test]
+    fn pipelines_set_on_a_list_go_after_those_waited_for_and_before_early_starts() {
+        let mut q = PriorityQueue::new();
+        q.push(Lane::Early, "early");
+        q.push(Lane::Soon, "soon 1");
+        q.push(Lane::Graphics, "drawn");
+        q.push(Lane::Soon, "soon 2");
+        q.push(Lane::Compute, "dispatched");
+        assert_eq!(q.pop(), Some("dispatched"));
+        assert_eq!(q.pop(), Some("drawn"));
+        assert_eq!(q.pop(), Some("soon 1"));
+        assert_eq!(q.pop(), Some("soon 2"));
+        assert_eq!(q.pop(), Some("early"));
         assert_eq!(q.pop(), None);
     }
 

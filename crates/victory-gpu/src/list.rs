@@ -1683,6 +1683,8 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     #[cfg(windows)]
     defer::pin(this, pipeline);
+    #[cfg(windows)]
+    crate::pipeline::set_on_a_list(pipeline);
     deferred!(this, |_| Cmd::Pipeline(pipeline));
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
