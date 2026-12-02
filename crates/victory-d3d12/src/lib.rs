@@ -566,6 +566,7 @@ pub mod gpu_views;
 mod graphics;
 pub mod heaps;
 mod indirect;
+mod kernels;
 mod memheap;
 mod msvc;
 mod order;

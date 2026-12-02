@@ -139,7 +139,7 @@ unsafe fn function(library: Id, name: &CStr, constants: Id) -> Result<Id, String
 ///
 /// # Safety
 /// `error` is an `NSError` or null.
-unsafe fn describe(error: Id) -> String {
+pub(crate) unsafe fn describe(error: Id) -> String {
     if error.is_null() {
         return "Metal refused it".to_string();
     }

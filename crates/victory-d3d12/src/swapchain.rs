@@ -43,9 +43,6 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::{CreateSemaphoreW, GetCurrentProcess, ReleaseSemaphore};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
-#[cfg(victory_present_kernel)]
-pub(crate) static KERNEL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/present.metallib"));
-
 #[implement(IDXGISwapChain4)]
 pub struct SwapChain {
     queue: ID3D12CommandQueue,
@@ -121,7 +118,7 @@ fn path(format: DXGI_FORMAT) -> Option<(u32, Option<DXGI_FORMAT>)> {
         DXGI_FORMAT_R8G8B8A8_UNORM
         | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
         | DXGI_FORMAT_R8G8B8A8_TYPELESS
-            if cfg!(victory_present_kernel) =>
+            if kernels::library().is_ok() =>
         {
             (layer_format::BGRA8_UNORM, Some(DXGI_FORMAT_R8G8B8A8_UNORM))
         }
@@ -156,17 +153,14 @@ pub(crate) fn create(
     }
     let Some((layer_format, _)) = path(desc.Format) else {
         eprintln!("victory-d3d12: no swap chain of {:?} on Metal", desc.Format);
-        if !cfg!(victory_present_kernel)
-            && matches!(
-                desc.Format,
-                DXGI_FORMAT_R8G8B8A8_UNORM
-                    | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-                    | DXGI_FORMAT_R8G8B8A8_TYPELESS
-            )
+        if let (
+            DXGI_FORMAT_R8G8B8A8_UNORM
+            | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            | DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            Err(why),
+        ) = (desc.Format, kernels::library())
         {
-            eprintln!(
-                "victory-d3d12: this build has no present kernel, because Apple's Metal compiler (xcrun metal, from Xcode) was missing when it was built. Install Xcode and its Metal toolchain, then build again"
-            );
+            eprintln!("victory-d3d12: no present kernel: {why}");
         }
         return Err(invalid());
     };
@@ -773,20 +767,7 @@ fn black(pixels: &[u8], format: u32) -> bool {
 /// `present_convert`'s pipeline, made once.
 fn convert_pipeline(gpu: &Gpu) -> Option<Handle> {
     static PSO: OnceLock<Option<Handle>> = OnceLock::new();
-    *PSO.get_or_init(|| {
-        #[cfg(victory_present_kernel)]
-        {
-            gpu.wm
-                .compute_pipeline(gpu.device, KERNEL, c"present_convert")
-                .inspect_err(|e| eprintln!("victory-d3d12: present_convert: {e}"))
-                .ok()
-        }
-        #[cfg(not(victory_present_kernel))]
-        {
-            let _ = gpu;
-            None
-        }
-    })
+    *PSO.get_or_init(|| kernels::pipeline(gpu, c"present_convert"))
 }
 
 impl Drop for SwapChain {

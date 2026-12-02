@@ -209,20 +209,7 @@ pub static PATCHED: AtomicU64 = AtomicU64::new(0);
 /// The kernel's pipeline, made once.
 fn pipeline(gpu: &Gpu) -> Option<Handle> {
     static PSO: OnceLock<Option<Handle>> = OnceLock::new();
-    *PSO.get_or_init(|| {
-        #[cfg(victory_present_kernel)]
-        {
-            gpu.wm
-                .compute_pipeline(gpu.device, swapchain::KERNEL, c"heap_patch")
-                .inspect_err(|e| eprintln!("victory-d3d12: heap_patch: {e}"))
-                .ok()
-        }
-        #[cfg(not(victory_present_kernel))]
-        {
-            let _ = gpu;
-            None
-        }
-    })
+    *PSO.get_or_init(|| kernels::pipeline(gpu, c"heap_patch"))
 }
 
 /// At the head of a submission: the slots written since the last one, in

@@ -26,6 +26,7 @@ mod dxbc;
 mod pipeline;
 mod residency;
 mod sizes;
+mod source;
 
 /// One conversion, as both sides lay it out (`victorymsc::ConvertParams`).
 #[repr(C)]
@@ -355,9 +356,27 @@ unsafe extern "C" fn size_and_align(args: *mut c_void) -> u32 {
     }
 }
 
+/// Unix call 8: a Metal library compiled from its source (`source`).
+unsafe extern "C" fn library_from_source(args: *mut c_void) -> u32 {
+    // SAFETY: the DLL passes a `SourceParams` it owns for the call.
+    let p = unsafe { &mut *args.cast::<source::SourceParams>() };
+    p.library = 0;
+    if p.device == 0 || p.source.is_null() {
+        return fail_with(&mut p.error, "no device or no source");
+    }
+    // SAFETY: the caller's live device and NUL-terminated source.
+    match unsafe { source::compile(p) } {
+        Ok(()) => {
+            p.error[0] = 0;
+            OK
+        }
+        Err(why) => fail_with(&mut p.error, &why),
+    }
+}
+
 /// Wine's table of this library's calls, by number.
 #[unsafe(no_mangle)]
-pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 8] = [
+pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 9] = [
     convert,
     release,
     render_pipeline,
@@ -366,4 +385,5 @@ pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 8]
     convert_ex,
     release_ex,
     size_and_align,
+    library_from_source,
 ];
