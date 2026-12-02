@@ -1868,7 +1868,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) -> Writing {
 /// The bytes of the allocation that starts at `at`: its regions while they
 /// share that allocation base (guarded and open pages are regions of their
 /// own). 0 if nothing is allocated there.
-fn allocation_len(at: usize) -> usize {
+pub(crate) fn allocation_len(at: usize) -> usize {
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut len = 0usize;
     loop {

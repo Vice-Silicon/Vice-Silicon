@@ -386,6 +386,10 @@ fn make_with_tiles(
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let base = start - (first * PAGE) as u64;
     let copy = Shadow::new_aliased(buffer.clone(), start as *mut u8, gpu + base, start, len, base);
+    // A reserved buffer: on our D3D12 a Metal sparse buffer, of which Metal
+    // makes no texture buffer, so typed views of it read copies of their
+    // own (`shadow::for_view_of`).
+    copy.set_sparse();
     {
         let mut list = tiled();
         list.retain(|t| t.copy.strong_count() > 0);
@@ -406,6 +410,8 @@ fn make_with_tiles(
 /// The title's memory `[at, at + len)` now shows `tiles` (one per page; `None`
 /// unmapped, or not on a GPU heap): copies over it map them at once.
 pub fn physical_retiled(at: usize, len: usize, tiles: &[Option<Tile>]) {
+    // Direct title memory: the arena maps them at the next submission.
+    crate::direct::retiled(at, len, tiles);
     let mut list = tiled();
     list.retain(|t| t.copy.strong_count() > 0);
     if list.is_empty() {

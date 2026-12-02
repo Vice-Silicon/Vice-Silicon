@@ -148,6 +148,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         }
         let mut held = held_for(Why::Submission);
         let entered = std::time::Instant::now();
+        // Direct title memory: the lookups made for these lists see the
+        // arena's changes the title made before it submitted them.
+        crate::direct::submitting();
         for &l in lists {
             for segment in crate::list::segments(l) {
                 let waits = segment.waits();
@@ -1332,6 +1335,11 @@ fn system_timestamp() -> u64 {
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn presented() -> u64 {
+    FRAMES.load(Ordering::Relaxed)
+}
+
+/// Frames presented so far (for counters outside this crate).
+pub fn frames_presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
