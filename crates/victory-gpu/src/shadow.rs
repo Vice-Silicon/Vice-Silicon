@@ -1027,6 +1027,15 @@ impl Shadow {
     /// the pages they marked are compared ([`Shadow::copy_back_marked`]).
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, marked: bool) {
         let len = len.min(self.left(address));
+        // A host copy over direct title memory (`crate::direct`): what
+        // shaders write here reaches the memory direct readers see only at
+        // its copy-back (counted for the frame report).
+        if !self.aliased
+            && crate::direct::active()
+            && crate::direct::covers(address as usize, len as usize)
+        {
+            crate::direct::note_copy_write_over(address as usize, len, self.slice.is_some());
+        }
         // Marked copy-back relies on write-fault guards to detect CPU writes;
         // if `[address, address + len)` touches untracked pages (never
         // guarded), fall back to a declared snapshot so 3-way merge preserves
@@ -2620,6 +2629,12 @@ pub(crate) fn generation() -> u64 {
 /// `BUFFERS`, `ALIASED`, or `LOOSE` (while holding that table's write lock).
 static LOOKUP_EPOCH: AtomicU64 = AtomicU64::new(1);
 
+/// Lookups made before are made again: what direct title memory shows at
+/// two addresses, or which of it is direct, changed (`crate::direct`).
+pub(crate) fn lookups_moved() {
+    lookup_changed();
+}
+
 /// Validate a pre-resolved view against the same topology as the lookup cache.
 pub(crate) fn lookup_epoch() -> u64 {
     LOOKUP_EPOCH.load(Ordering::Acquire)
@@ -3089,8 +3104,19 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 
 fn find_uncached(address: u64, end: u64) -> Option<Arc<Shadow>> {
-    if let Some(shadow) = find_aliased(address, end) {
+    // Direct title memory over pages shown at two addresses keeps its
+    // copies (`crate::direct::refuses`).
+    if let Some(shadow) = find_aliased(address, end)
+        && !crate::direct::refuses(address, end)
+    {
         return Some(shadow);
+    }
+    // Direct title memory in windows (`VICTORY_DIRECT_WINDOWS=1`): a range
+    // over spans side by side in one window reads the window's buffer.
+    if let Some(window) = crate::direct::window_over(address, end)
+        && !crate::direct::refuses(address, end)
+    {
+        return Some(window);
     }
     let found = {
         let map = buffers_read();
@@ -3358,7 +3384,15 @@ pub(crate) fn for_view_of(
     {
         return Some(hit);
     }
-    let shadow = find(address, len)?;
+    let mut shadow = find(address, len)?;
+    // Direct title memory (`crate::direct`): a range a typed view reads or
+    // writes is not direct from now on, so that every reader and writer of
+    // it shares one host copy, as without direct memory, instead of the
+    // typed view's own copy going out of step with direct readers. Asked
+    // again, the lookup gives that host copy.
+    if refused(&shadow) && crate::direct::typed_view(address as usize, len as usize) {
+        shadow = find(address, len)?;
+    }
     if refused(&shadow) {
         return Some((exact(address, len, element)?, true));
     }

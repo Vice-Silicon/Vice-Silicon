@@ -19,7 +19,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
@@ -154,7 +154,15 @@ pub extern "system" fn XMemVirtualAlloc(
         // watched (their physical-page views are copied whole). Nor is
         // anything under Rosetta, where Wine's watch faults on first writes
         // Rosetta cannot resume (`victory_gpu::fault_tracking`).
-        if kind & MEM_RESERVE_PLACEHOLDER == 0 && victory_gpu::fault_tracking() {
+        // Nor direct title memory (`victory_gpu::direct_memory`): its pages
+        // are remapped onto GPU heaps, and Wine keeps watched pages
+        // read-only until written.
+        let direct = kind & MEM_COMMIT != 0
+            && protect == PAGE_READWRITE
+            && size >= PAGE
+            && size.is_multiple_of(PAGE)
+            && victory_gpu::direct_memory();
+        if kind & MEM_RESERVE_PLACEHOLDER == 0 && victory_gpu::fault_tracking() && !direct {
             kind |= MEM_WRITE_WATCH;
         }
     }
@@ -218,7 +226,17 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // Committed title memory: aliased zero-copy where it can be, else
     // counted by why not (the frame report: what host copies refresh).
-    if !at.is_null() && kind & MEM_COMMIT != 0 {
+    // `VICTORY_DIRECT_MEMORY=1`: in GPU heaps the arena mirrors, first.
+    let direct = !at.is_null()
+        && kind & MEM_COMMIT != 0
+        && kind & MEM_RESERVE_PLACEHOLDER == 0
+        && protect == PAGE_READWRITE
+        && victory_gpu::direct_memory()
+        && victory_gpu::direct_back(at as usize, size);
+    if !direct && !at.is_null() && kind & MEM_COMMIT != 0 && victory_gpu::direct_memory() {
+        victory_gpu::direct_refused(size);
+    }
+    if !direct && !at.is_null() && kind & MEM_COMMIT != 0 {
         use victory_gpu::Unaliased as U;
         let why = if !victory_gpu::alias_buffers() {
             Some(U::Off)
@@ -236,6 +254,11 @@ pub extern "system" fn XMemVirtualAlloc(
         if let Some(why) = why {
             victory_gpu::note_unaliased(size, why);
         }
+    }
+    // A reservation for physical pages: the arena mirrors it, zeros until
+    // pages are mapped there.
+    if placeholder && !at.is_null() && victory_gpu::direct_memory() {
+        victory_gpu::direct_span(at as usize, size.next_multiple_of(PAGE));
     }
     if base.is_null() {
         tracing::debug!(
@@ -403,6 +426,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            victory_gpu::direct_released(address as usize, 0);
             victory_gpu::unalias_region(address as usize);
             let _going = victory_gpu::title_memory_unmapping(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
@@ -1686,8 +1710,13 @@ fn finish_map(
         // Pages shown elsewhere already: guarded here too if they are there.
         victory_gpu::title_memory_aliased(at, &others);
     }
-    // Copies of title buffers reading these pages in place map them now.
-    if victory_gpu::physical_tiles() {
+    // Copies of title buffers reading these pages in place map them now,
+    // as does the arena of direct title memory. Pages of a section with no
+    // GPU heap cannot be mirrored: their lookups keep their copies.
+    if victory_gpu::direct_memory() {
+        victory_gpu::direct_foreign(base, len, slice.section.shared.is_none());
+    }
+    if victory_gpu::physical_tiles() || victory_gpu::direct_memory() {
         let tiles: Vec<Option<victory_gpu::Tile>> = (0..len / PAGE)
             .map(|k| slice.section.shared.as_ref()?.tile((slice.index + k) * PAGE))
             .collect();
@@ -1834,8 +1863,11 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         };
         map_count::add(map_count::UNMAPPED, size / PAGE);
         shown_mut().forget(at, size, &slice);
-        if victory_gpu::physical_tiles() {
+        if victory_gpu::physical_tiles() || victory_gpu::direct_memory() {
             victory_gpu::physical_retiled(at, size, &vec![None; size / PAGE]);
+        }
+        if victory_gpu::direct_memory() {
+            victory_gpu::direct_foreign(at, size, false);
         }
         let going = victory_gpu::title_memory_unmapping(at, size);
         // SAFETY: a view we mapped; it becomes a placeholder again.
@@ -1942,6 +1974,24 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         let len = if kind & MEM_RELEASE != 0 { 0 } else { size };
         victory_gpu::title_memory_unmapping(address as usize, len)
     });
+    let placeholder = kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0;
+    if !placeholder && kind & MEM_RELEASE != 0 {
+        // Direct title memory in it: no longer mirrored, its heaps let go
+        // once the work before them is done.
+        victory_gpu::direct_released(address as usize, 0);
+    } else if !placeholder && kind & MEM_DECOMMIT != 0 && victory_gpu::direct_memory() {
+        // Direct title memory keeps its pages (the heap's), zeroed; the
+        // rest is decommitted as asked.
+        let rest = victory_gpu::direct_decommitting(address as usize, size);
+        if rest != [(address as usize, size)] {
+            // SAFETY: parts of the title's own range, decommitted as asked.
+            let freed = rest
+                .iter()
+                .all(|&(at, len)| unsafe { VirtualFree(at as *mut c_void, len, kind) } != 0);
+            drop(going);
+            return freed.into();
+        }
+    }
     // SAFETY: the title's own arguments.
     let freed = unsafe { VirtualFree(address, size, kind) };
     drop(going);

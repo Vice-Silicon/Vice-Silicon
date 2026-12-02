@@ -290,7 +290,7 @@ fn shared_aligned(h: &crate::host::Host, len: usize) -> Option<(ID3D12Resource, 
     Some((buffer, unsafe { mem.add(skip) }, skip))
 }
 
-fn supported() -> Option<bool> {
+pub(crate) fn supported() -> Option<bool> {
     static PROBE: OnceLock<Option<bool>> = OnceLock::new();
     *PROBE.get_or_init(|| {
         let warp = cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP");
@@ -369,6 +369,20 @@ pub struct PhysicalHeap {
 
 impl PhysicalHeap {
     pub(crate) fn new(device: &ID3D12Device, len: usize) -> windows::core::Result<Self> {
+        // Tests: heaps are wired whole once resident (#1013, spike A3), and
+        // a test process that kept 60 GB of them alive froze the Mac: past
+        // [`TEST_HEAP_LIMIT`] alive, no more are made, and the test asking
+        // fails.
+        #[cfg(test)]
+        if HEAP_BYTES.load(std::sync::atomic::Ordering::Relaxed) + len as u64 > TEST_HEAP_LIMIT {
+            eprintln!(
+                "test heap limit: {} MB of CPU-visible heaps alive, {len} bytes more asked; refused",
+                HEAP_BYTES.load(std::sync::atomic::Ordering::Relaxed) >> 20
+            );
+            return Err(windows::core::Error::from(
+                windows::Win32::Foundation::E_OUTOFMEMORY,
+            ));
+        }
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: len as u64,
             Properties: D3D12_HEAP_PROPERTIES {
@@ -419,6 +433,7 @@ impl PhysicalHeap {
         if address.is_null() {
             return Err(windows::core::Error::empty());
         }
+        HEAP_BYTES.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(Self {
             backing,
             _heap: heap,
@@ -430,6 +445,11 @@ impl PhysicalHeap {
     /// The CPU view, valid for the lifetime of this heap.
     pub fn cpu_address(&self) -> usize {
         self.address
+    }
+
+    /// Its bytes.
+    pub(crate) fn len(&self) -> usize {
+        self.len
     }
 
     /// Replaces a Windows file view with the corresponding heap pages.
@@ -459,8 +479,38 @@ impl PhysicalHeap {
     }
 }
 
+/// Maps `[src, src + len)` of this process at `at` as well, in place of
+/// what `at` showed (`mach_vm_remap`, the pages shared): direct title
+/// memory (`crate::direct`). Whether it did.
+///
+/// # Safety
+/// The caller owns `[at, at + len)`; both ranges are page aligned and
+/// `[src, src + len)` is mapped.
+pub(crate) unsafe fn remap(at: usize, src: usize, len: usize) -> bool {
+    // SAFETY: by the caller.
+    let r = unsafe {
+        mach::remap_shared(
+            at as u64,
+            src as u64,
+            len as u64,
+            mach::VM_FLAGS_FIXED | mach::VM_FLAGS_OVERWRITE,
+        )
+    };
+    r.msg == 0 && r.kr == 0 && r.address == at as u64
+}
+
+/// Tests: the most bytes of [`PhysicalHeap`]s alive at once.
+#[cfg(test)]
+pub(crate) const TEST_HEAP_LIMIT: u64 = 8 << 30;
+
+/// Bytes of [`PhysicalHeap`]s alive: GPU memory that is wired whole once
+/// resident (#1013, spike A3), for the frame report and direct memory's
+/// budget (`crate::direct`).
+pub(crate) static HEAP_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Drop for PhysicalHeap {
     fn drop(&mut self) {
+        HEAP_BYTES.fetch_sub(self.len as u64, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: unmapped once, while the placed buffer still owns the view.
         unsafe { self.backing.Unmap(0, None) };
     }
@@ -521,11 +571,13 @@ impl PhysicalHeap {
 }
 
 /// CPU-visible GPU memory for a section of the title's physical pages, of
-/// `len` bytes ([`physical_tiles`]); none when off or not made.
+/// `len` bytes ([`physical_tiles`], or direct title memory: every section is
+/// a heap the arena maps, `crate::direct`); none when off or not made.
 pub fn physical_heap(len: usize) -> Option<PhysicalHeap> {
-    if !physical_tiles()
+    if !(physical_tiles() || crate::direct::enabled())
         || len == 0
         || !len.is_multiple_of(PAGE)
+        || (crate::direct::enabled() && !crate::direct::heap_room(len))
     {
         return None;
     }

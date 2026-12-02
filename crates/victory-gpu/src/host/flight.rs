@@ -1232,8 +1232,11 @@ impl Host {
         // Armed before the GPU may write: a title write from here on saves
         // its page.
         let armed = arm_undeclared(&segments, &prep.heaps);
+        // Direct title memory's arena changes are in the host queue's
+        // order: all its work stays on that queue (`crate::direct`).
         let is_async = use_async_queue
             && crate::host::async_compute_enabled()
+            && !crate::direct::active()
             && self.async_queue().is_some()
             && self.async_fence().is_some();
         let queue = if is_async {
@@ -1253,6 +1256,13 @@ impl Host {
         };
         let launched = std::time::Instant::now();
         crate::backend::HostMemory::make_title_memory_resident(self);
+        // Direct title memory: the arena's changes made before this
+        // hand-off are mapped on the queue ahead of its lists.
+        crate::direct::launching(&queue, fence_value);
+        crate::direct::launched(
+            fence_value,
+            segments.iter().any(|s| s.writes_shared_direct()),
+        );
         // SAFETY: closed lists; fence and events are ours.
         let waited = unsafe {
             let mut first = 0;

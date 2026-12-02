@@ -148,6 +148,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         }
         let mut held = held_for(Why::Submission);
         let entered = std::time::Instant::now();
+        // Direct title memory: the lookups made for these lists see the
+        // arena's changes the title made before it submitted them.
+        crate::direct::submitting();
         for &l in lists {
             for segment in crate::list::segments(l) {
                 let waits = segment.waits();

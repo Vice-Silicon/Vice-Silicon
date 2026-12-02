@@ -410,6 +410,8 @@ fn make_with_tiles(
 /// The title's memory `[at, at + len)` now shows `tiles` (one per page; `None`
 /// unmapped, or not on a GPU heap): copies over it map them at once.
 pub fn physical_retiled(at: usize, len: usize, tiles: &[Option<Tile>]) {
+    // Direct title memory: the arena maps them at the next submission.
+    crate::direct::retiled(at, len, tiles);
     let mut list = tiled();
     list.retain(|t| t.copy.strong_count() > 0);
     if list.is_empty() {

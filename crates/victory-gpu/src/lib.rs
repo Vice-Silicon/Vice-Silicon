@@ -135,6 +135,8 @@ pub mod shader_cache;
 mod shadow;
 #[cfg(windows)]
 mod tiled;
+#[cfg(windows)]
+mod direct;
 pub mod signature;
 mod switch;
 #[cfg(windows)]
@@ -183,7 +185,18 @@ pub use alias::{Unaliased, alias_region, enabled as alias_buffers, note_unaliase
 #[cfg(windows)]
 pub use alias::{PhysicalHeap, Tile, physical_heap, physical_tiles};
 #[cfg(windows)]
+pub use direct::{
+    back as direct_back, decommitting as direct_decommitting, foreign as direct_foreign,
+    not_direct as direct_refused, released as direct_released, span as direct_span,
+};
+#[cfg(windows)]
 pub use tiled::{on_physical_tiles, physical_retiled};
+
+/// Whether direct title memory is on (`VICTORY_DIRECT_MEMORY=1`, `crate::direct`).
+#[cfg(windows)]
+pub fn direct_memory() -> bool {
+    direct::enabled()
+}
 #[cfg(windows)]
 pub use host::{MeshSupport, host_mesh_support, on_failure};
 #[cfg(windows)]
