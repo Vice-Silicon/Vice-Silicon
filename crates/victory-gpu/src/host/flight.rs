@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::calls::{LeftOut, Path};
-use super::{Batch, Holding, Host, HostList, Mark, Step as ListStep};
+use super::{Batch, Holding, Host, HostList, Mark};
 use crate::object::This;
 
 /// Whether Wait-Before-Prep Flight-1 overlap is enabled (`VICTORY_FLIGHT1=1`,
@@ -225,8 +225,7 @@ fn arm_undeclared(
     let mut armed: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut arm = |copy: &Arc<crate::shadow::Shadow>, address: usize, len: usize| {
-        copy.arm_undeclared(address, len);
-        if seen.insert(Arc::as_ptr(copy) as usize) {
+        if copy.arm_undeclared(address, len) && seen.insert(Arc::as_ptr(copy) as usize) {
             armed.push(copy.clone());
         }
     };
@@ -234,13 +233,19 @@ fn arm_undeclared(
         crate::bindless::written_ranges(heap, &mut arm);
     }
     for list in segments {
-        for step in &list.deferred().copies {
-            if let &ListStep::Memory(key) = step {
-                crate::memory::copies(key, |copy| {
+        let deferred = list.deferred();
+        if deferred.memory_keys.is_empty() {
+            continue;
+        }
+        let keys: Vec<usize> = deferred.memory_keys.clone();
+        drop(deferred);
+        for key in keys {
+            crate::memory::copies(key, |copy| {
+                if copy.is_tracked() {
                     let (start, len) = copy.range();
                     arm(copy, start as usize, len as usize);
-                });
-            }
+                }
+            });
         }
     }
     armed
@@ -1340,7 +1345,7 @@ impl Host {
         let lists: Vec<&HostList> = segments.iter().map(|s| &**s).collect();
         self.execute_sync(&lists, &barrier_before);
         drop(lists);
-        segments.into_iter().for_each(crate::list::recycle);
+        crate::list::recycle_batch(segments);
     }
 
     /// Attaches a title fence signal behind the newest flight in the air (or
@@ -1562,9 +1567,11 @@ impl Host {
         }
 
         // Return the upload list to `bindless::LIST` and recycle host lists
-        // only after the GPU fence and post-GPU work have finished.
+        // only after the GPU fence and post-GPU work have finished (before
+        // signaling title fences so title threads waking to reset lists find
+        // warm spares ready in `list::SPARE`).
         drop(flight.uploads);
-        flight.segments.into_iter().for_each(crate::list::recycle);
+        crate::list::recycle_batch(flight.segments);
 
         // Deliver every title fence signal queued behind this flight before
         // it stops landing, so later `queue::signal` calls can never overtake

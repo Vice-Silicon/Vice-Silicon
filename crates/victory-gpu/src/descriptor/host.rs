@@ -3117,10 +3117,20 @@ impl HostHeap {
     /// nulled or keeping a prior view under `VICTORY_PLACED_AT_ONCE=keep`).
     pub(crate) fn unmade_placed(&self, index: u32) -> Option<View> {
         let key = self.made.read(index)?;
-        let view = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten()?;
-        let ready = self.ready[index as usize].load(Ordering::Acquire) == key;
-        let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize).is_some();
-        (is_placed_texture(&view) && (!kept || !ready)).then(|| (*view).clone())
+        if key == 0 {
+            return None;
+        }
+        let ready = self
+            .ready
+            .get(index as usize)?
+            .load(Ordering::Acquire)
+            == key;
+        let kept = self.kept_raw.get(index as usize) != 0;
+        if kept && ready {
+            return None;
+        }
+        let view = view_at(key as u32, (key >> 32) as u32)?;
+        is_placed_texture(&view).then(|| (*view).clone())
     }
 
     /// How `make_read` should handle an unmade slot when `heap_worker::on()`.
@@ -3131,13 +3141,11 @@ impl HostHeap {
         if key == 0 {
             return UnmadeRead::None;
         }
-        let ready = self.ready[index as usize].load(Ordering::Acquire) == key;
-        let kept = self
-            .kept
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(index as usize)
-            .is_some();
+        let Some(ready_slot) = self.ready.get(index as usize) else {
+            return UnmadeRead::None;
+        };
+        let ready = ready_slot.load(Ordering::Acquire) == key;
+        let kept = self.kept_raw.get(index as usize) != 0;
         if kept && ready {
             return UnmadeRead::None;
         }
@@ -3160,8 +3168,14 @@ impl HostHeap {
         let Some(view) = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten() else {
             return;
         };
-        let placed = placed_texture(&view);
-        let current = placed.as_ref().unwrap_or(&view);
+        self.stamp_read_view(&view);
+    }
+
+    /// Stamps the texture viewed by an already-resolved `view` without
+    /// re-reading `self.made` or `VIEWS`.
+    pub(crate) fn stamp_read_view(&self, view: &View) {
+        let placed = placed_texture(view);
+        let current = placed.as_ref().unwrap_or(view);
         if let View::Shader(resource, _) = current
             && let Some(t) = crate::resource::made_copy(*resource as crate::object::This)
         {

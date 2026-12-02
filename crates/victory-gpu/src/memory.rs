@@ -576,7 +576,13 @@ impl Shared {
 /// (`crate::host::flight` arms them for a flight).
 #[cfg(windows)]
 pub(crate) fn copies(key: usize, mut each: impl FnMut(&Arc<Shadow>)) {
-    for copy in &layout(key).copies {
+    let l = layout(key);
+    let mut last = std::ptr::null();
+    for copy in &l.copies {
+        let ptr = Arc::as_ptr(copy);
+        if std::mem::replace(&mut last, ptr) == ptr {
+            continue;
+        }
         each(copy);
     }
 }

@@ -1214,6 +1214,9 @@ impl State {
             };
             list.keep(table);
             list.note_marks();
+            if memory {
+                list.note_memory_marks();
+            }
             // SAFETY: `table` lives while the list holds it, `bitmap` for good.
             let table = unsafe { table.GetGPUVirtualAddress() };
             if compute {

@@ -2786,7 +2786,7 @@ fn take_clamp_group_buffer(host: &Host) -> Option<ID3D12Resource> {
     Some(buffer)
 }
 
-fn recycle_clamp_group_buffers(mut chunks: Vec<GroupChunk>) {
+pub(crate) fn recycle_clamp_group_buffers(mut chunks: Vec<GroupChunk>) {
     if chunks.is_empty() {
         return;
     }
@@ -2814,7 +2814,7 @@ pub(crate) fn trim_idle_clamp_group_buffers() {
 
 /// A buffer of group passes' outputs, and whether a pass of this recording
 /// left it readable as arguments (else it is common).
-struct GroupChunk {
+pub(crate) struct GroupChunk {
     buffer: ID3D12Resource,
     readable: bool,
 }
@@ -3049,6 +3049,14 @@ struct Deferred {
     /// Whether the list binds the bitmaps shaders mark their writes through
     /// views in ([`crate::shadow::copy_back_marks`]).
     marks: bool,
+    /// Whether the list bound the title-memory write/read mark bitmap
+    /// (`shadow::view_writes(true)`).
+    memory_marks: bool,
+    /// Indices into [`Self::copies`] of every [`Step::GpuWrite`], letting
+    /// post-GPU completion and landing queries avoid scanning all steps.
+    gpu_write_steps: Vec<u32>,
+    /// Title-memory heap keys pushed via [`HostList::defer_memory`].
+    memory_keys: Vec<usize>,
     /// Whether `copies` contains any `Step::Heap`, `Step::Texture`, or
     /// `Step::GpuWrite` steps, letting submission prep and completion skip
     /// scanning `copies` for lists that have none.
@@ -3070,6 +3078,134 @@ struct Deferred {
     /// shaders read title memory with no copy (`crate::memory`); then what
     /// they wrote through views does not go back either.
     missed: Vec<Box<dyn Fn() -> bool + Send>>,
+}
+
+struct DeferredReset {
+    texture_backs: Vec<crate::texback::Back>,
+    holds: Vec<Box<dyn std::any::Any + Send>>,
+    spent_uploads: Vec<ID3D12Resource>,
+    spent_snapshots: Vec<ID3D12Resource>,
+}
+
+pub(crate) struct OverflowCleanup {
+    pub(crate) clamps: Vec<GroupChunk>,
+    pub(crate) backs: Vec<crate::texback::Back>,
+    pub(crate) holds: Vec<Box<dyn std::any::Any + Send>>,
+}
+
+impl Deferred {
+    /// Clears all per-recording state while retaining warm container capacity
+    /// (up to a cap so peak lists in `list::SPARE` do not hoard RAM). Returns
+    /// texture readbacks (recycled after `list.Reset`), synchronous holds (such
+    /// as list-owned `Upload` blocks), and per-list D3D12 upload/snapshot
+    /// buffers to release off-thread.
+    fn reset_keeping_capacity(&mut self) -> DeferredReset {
+        fn clear_vec<T>(v: &mut Vec<T>, max_cap: usize) {
+            v.clear();
+            if v.capacity() > max_cap {
+                v.shrink_to(max_cap);
+            }
+        }
+        fn clear_set<T: Eq + std::hash::Hash, S: std::hash::BuildHasher>(
+            s: &mut std::collections::HashSet<T, S>,
+            max_cap: usize,
+        ) {
+            s.clear();
+            if s.capacity() > max_cap {
+                s.shrink_to(max_cap);
+            }
+        }
+        fn clear_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
+            m: &mut std::collections::HashMap<K, V, S>,
+            max_cap: usize,
+        ) {
+            m.clear();
+            if m.capacity() > max_cap {
+                m.shrink_to(max_cap);
+            }
+        }
+
+        let Self {
+            copies,
+            uploads,
+            kept,
+            kept_ptrs,
+            bound_pipelines,
+            filled_scratch,
+            snapshots,
+            written,
+            refreshed,
+            slots,
+            textures,
+            back_wanted,
+            texture_backs,
+            texture_aliases,
+            writes,
+            waits,
+            budget_zeroed,
+            marks,
+            memory_marks,
+            gpu_write_steps,
+            memory_keys,
+            has_heaps,
+            has_textures,
+            has_title_copy,
+            has_gpu_writes,
+            has_footprint_upload,
+            has_footprint_readback,
+            after,
+            holds,
+            missed,
+        } = self;
+
+        let backs = std::mem::take(texture_backs);
+        let holds = std::mem::take(holds);
+        let spent_uploads = std::mem::take(uploads);
+        let spent_snapshots: Vec<ID3D12Resource> = if snapshots.is_empty() {
+            Vec::new()
+        } else {
+            let v = snapshots.drain().map(|(_, (buf, _))| buf).collect();
+            if snapshots.capacity() > 256 {
+                snapshots.shrink_to(256);
+            }
+            v
+        };
+
+        clear_vec(copies, 4096);
+        clear_vec(kept, 2048);
+        clear_set(kept_ptrs, 2048);
+        clear_set(bound_pipelines, 256);
+        clear_map(filled_scratch, 256);
+        *written = crate::ranges::Ranges::new();
+        clear_set(refreshed, 4096);
+        clear_set(slots, 4096);
+        clear_set(textures, 256);
+        clear_vec(back_wanted, 64);
+        clear_map(texture_aliases, 256);
+        clear_vec(writes, 64);
+        clear_vec(waits, 64);
+        clear_vec(gpu_write_steps, 1024);
+        clear_vec(memory_keys, 64);
+        clear_vec(after, 64);
+        clear_vec(missed, 64);
+
+        *budget_zeroed = false;
+        *marks = false;
+        *memory_marks = false;
+        *has_heaps = false;
+        *has_textures = false;
+        *has_title_copy = false;
+        *has_gpu_writes = false;
+        *has_footprint_upload = false;
+        *has_footprint_readback = false;
+
+        DeferredReset {
+            texture_backs: backs,
+            holds,
+            spent_uploads,
+            spent_snapshots,
+        }
+    }
 }
 
 /// Features reported by the D3D12 device used for rendering. A failed
@@ -3881,8 +4017,6 @@ impl Host {
         let faults = crate::copystat::page_faults();
         // One list's lock at a time: a submission may name a list twice.
         let mut back: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool)> = Vec::new();
-        let mut index: std::collections::HashMap<(usize, usize, usize), usize> =
-            std::collections::HashMap::new();
         // Shaders that read memory with no copy computed something else than
         // the console's: it stays out of title memory, where it broke the
         // title's own data (runs c1, c4), and so does what every program
@@ -3892,35 +4026,55 @@ impl Host {
         // those lists write through bounded views from their own inputs:
         // their ranges go back (the imposter transforms beside the BVH
         // builder in one list, run light13).
+        let mut scan_memory = false;
+        let mut any_gpu_writes = false;
         let missed: Vec<bool> = runs
             .iter()
-            .map(|list| list.deferred().missed.iter().any(|check| check()))
+            .map(|list| {
+                let deferred = list.deferred();
+                scan_memory |= deferred.memory_marks;
+                any_gpu_writes |= deferred.has_gpu_writes;
+                deferred.missed.iter().any(|check| check())
+            })
             .collect();
         crate::memory::note_submission(missed.contains(&true));
         let withholding = crate::memory::withholding();
         // Whether every declaration of each range was marked (its shaders
         // mark the pages they write through it).
         let mut marked_only: Vec<bool> = Vec::new();
-        for (list, &missed) in runs.iter().zip(&missed) {
-            let deferred = list.deferred();
-            if !deferred.has_gpu_writes {
-                continue;
-            }
-            let missed = missed || withholding && !deferred.missed.is_empty();
-            for step in &deferred.copies {
-                if let Step::GpuWrite(shadow, address, len, marked, memory) = step {
-                    let key = (std::sync::Arc::as_ptr(shadow) as usize, *address, *len);
-                    // A range both kinds declare is withheld whole.
-                    let goes_back = !(missed && *memory);
-                    match index.get(&key) {
-                        Some(&i) => {
-                            back[i].3 &= goes_back;
-                            marked_only[i] &= *marked;
+        let mut any_withheld = false;
+        if any_gpu_writes {
+            let mut index: std::collections::HashMap<
+                (usize, usize, usize),
+                usize,
+                std::hash::BuildHasherDefault<SlotHasher>,
+            > = std::collections::HashMap::default();
+            for (list, &missed) in runs.iter().zip(&missed) {
+                let deferred = list.deferred();
+                if !deferred.has_gpu_writes {
+                    continue;
+                }
+                let missed = missed || withholding && !deferred.missed.is_empty();
+                for &step_idx in &deferred.gpu_write_steps {
+                    if let Some(Step::GpuWrite(shadow, address, len, marked, memory)) =
+                        deferred.copies.get(step_idx as usize)
+                    {
+                        let key = (std::sync::Arc::as_ptr(shadow) as usize, *address, *len);
+                        // A range both kinds declare is withheld whole.
+                        let goes_back = !(missed && *memory);
+                        if !goes_back {
+                            any_withheld = true;
                         }
-                        None => {
-                            index.insert(key, back.len());
-                            back.push((shadow.clone(), *address, *len, goes_back));
-                            marked_only.push(*marked);
+                        match index.get(&key) {
+                            Some(&i) => {
+                                back[i].3 &= goes_back;
+                                marked_only[i] &= *marked;
+                            }
+                            None => {
+                                index.insert(key, back.len());
+                                back.push((shadow.clone(), *address, *len, goes_back));
+                                marked_only.push(*marked);
+                            }
                         }
                     }
                 }
@@ -3929,31 +4083,37 @@ impl Host {
         // A range overlapping a withheld one of the same copy is withheld
         // too: its copy-back would take the other's bytes along (pages a
         // program using title memory and another both wrote).
-        let held: Vec<(usize, usize, usize)> = back
-            .iter()
-            .filter(|b| !b.3)
-            .map(|(s, a, n, _)| (std::sync::Arc::as_ptr(s) as usize, *a, *n))
-            .collect();
-        for b in back.iter_mut().filter(|b| b.3) {
-            let copy = std::sync::Arc::as_ptr(&b.0) as usize;
-            b.3 = !held
+        let withheld: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = if any_withheld {
+            let held: Vec<(usize, usize, usize)> = back
                 .iter()
-                .any(|&(c, a, n)| c == copy && a < b.1 + b.2 && b.1 < a + n);
-        }
+                .filter(|b| !b.3)
+                .map(|(s, a, n, _)| (std::sync::Arc::as_ptr(s) as usize, *a, *n))
+                .collect();
+            for b in back.iter_mut().filter(|b| b.3) {
+                let copy = std::sync::Arc::as_ptr(&b.0) as usize;
+                b.3 = !held
+                    .iter()
+                    .any(|&(c, a, n)| c == copy && a < b.1 + b.2 && b.1 < a + n);
+            }
+            back.iter()
+                .filter(|b| !b.3)
+                .map(|(s, a, n, _)| (s.clone(), *a, *n))
+                .collect()
+        } else {
+            Vec::new()
+        };
         // Pages shaders marked first: the copy-backs below end what the
         // copies keep for them.
-        let withheld: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = back
-            .iter()
-            .filter(|b| !b.3)
-            .map(|(s, a, n, _)| (s.clone(), *a, *n))
-            .collect();
         flight::probe_landing_starts();
         for (_, address, len, _) in &back {
             flight::probe_wrote(*address, *len);
         }
-        crate::shadow::copy_back_marks(&withheld, withholding);
+        crate::shadow::copy_back_marks_for(&withheld, withholding, scan_memory);
         // Texture views left null that shaders read: made for what follows.
-        let read = crate::shadow::take_reads();
+        let read = crate::shadow::take_reads_for(
+            crate::descriptor::max_views_heap_count(),
+            scan_memory,
+        );
         if !read.is_empty() {
             crate::descriptor::make_read(&read);
         }
@@ -4705,12 +4865,24 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
-        let texture_backs = {
+        let DeferredReset {
+            texture_backs,
+            holds,
+            spent_uploads,
+            spent_snapshots,
+        } = {
             let mut deferred = self.deferred();
-            let backs = std::mem::take(&mut deferred.texture_backs);
-            *deferred = Deferred::default();
-            backs
+            deferred.reset_keeping_capacity()
         };
+        // Drop synchronous holds (e.g. list-owned `Upload` memory unregistering
+        // shadows and guards) outside the deferred lock, before submission prep.
+        drop(holds);
+        if !spent_uploads.is_empty() {
+            release_later(Box::new(spent_uploads));
+        }
+        if !spent_snapshots.is_empty() {
+            release_later(Box::new(spent_snapshots));
+        }
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.copies
             .lock()
@@ -5609,9 +5781,11 @@ impl HostList {
         {
             let mut deferred = self.deferred();
             deferred.has_gpu_writes = true;
+            let step_idx = deferred.copies.len() as u32;
             deferred
                 .copies
                 .push(Step::GpuWrite(shadow.clone(), address, len, marked, memory));
+            deferred.gpu_write_steps.push(step_idx);
             if crate::rewritten::enabled() {
                 deferred
                     .written
@@ -5628,6 +5802,11 @@ impl HostList {
     /// mark what they write ([`Self::marks_writes`]).
     pub(crate) fn note_marks(&self) {
         self.deferred().marks = true;
+    }
+
+    /// Notes that the list binds the title-memory write/read mark bitmap.
+    pub(crate) fn note_memory_marks(&self) {
+        self.deferred().memory_marks = true;
     }
 
     /// Whether the list declared, so far, that its shaders write a byte of
@@ -5859,10 +6038,53 @@ impl HostList {
         }
     }
 
+    /// Extracts pooled clamp-group output buffers, texture readbacks, and
+    /// synchronous title-memory holds (such as list-owned `Upload` blocks) for
+    /// an overflow list about to be dropped on the release thread instead of
+    /// reset.
+    pub(crate) fn take_overflow_cleanup(&self) -> OverflowCleanup {
+        if let Some(Some((_, data))) = self.budget.get() {
+            // SAFETY: the list's own mapped budget word; the list is not
+            // running and is uniquely owned before drop.
+            let spent = unsafe {
+                let word = *data as *mut u32;
+                let spent = word.read_volatile();
+                word.write_volatile(0);
+                u64::from(spent)
+            };
+            if spent > u64::from(crate::indirect::BUDGET / 2) {
+                BUDGET_SPENT[0].fetch_add(1, Ordering::Relaxed);
+            }
+            BUDGET_SPENT[1].fetch_max(spent, Ordering::Relaxed);
+        }
+        let clamps = {
+            let mut clamps = self.clamps.lock().unwrap_or_else(|e| e.into_inner());
+            if !clamps.group_chunks.is_empty() && clamp_group_pool_enabled() {
+                std::mem::take(&mut clamps.group_chunks)
+            } else {
+                Vec::new()
+            }
+        };
+        let (backs, holds) = {
+            let mut deferred = self.deferred();
+            (
+                std::mem::take(&mut deferred.texture_backs),
+                std::mem::take(&mut deferred.holds),
+            )
+        };
+        OverflowCleanup {
+            clamps,
+            backs,
+            holds,
+        }
+    }
+
     /// Shaders of the list read title memory through the page table of
     /// view heap `heap` (`crate::memory::prepare` at submission).
     pub(crate) fn defer_memory(&self, heap: usize) {
-        self.deferred().copies.push(Step::Memory(heap));
+        let mut deferred = self.deferred();
+        deferred.copies.push(Step::Memory(heap));
+        deferred.memory_keys.push(heap);
     }
 
     /// After the list has run, before its writes go back: `check` says
@@ -5951,10 +6173,8 @@ impl HostList {
             && d.writes.is_empty()
             && d.texture_backs.is_empty()
             && d.back_wanted.is_empty()
-            && !d
-                .copies
-                .iter()
-                .any(|s| matches!(s, Step::GpuWrite(..) | Step::Texture(..)))
+            && !d.has_gpu_writes
+            && !d.has_textures
     }
 
     /// Whether the list's shaders may mark what they write in the view
@@ -5968,12 +6188,17 @@ impl HostList {
         let d = self.deferred();
         let mut bits = 0;
         let mut set = |r: N, on: bool| bits |= u8::from(on) << r as u8;
-        set(N::Declared, d.copies.iter().any(|s| matches!(s, Step::GpuWrite(_, _, _, false, _))));
+        set(
+            N::Declared,
+            d.gpu_write_steps.iter().any(|&i| {
+                matches!(d.copies.get(i as usize), Some(Step::GpuWrite(_, _, _, false, _)))
+            }),
+        );
         set(N::Marks, marks);
         set(N::After, !d.after.is_empty());
         set(N::BottomOfPipe, !d.writes.is_empty());
         set(N::ReadBack, !d.texture_backs.is_empty() || !d.back_wanted.is_empty());
-        set(N::Textures, d.copies.iter().any(|s| matches!(s, Step::Texture(..))));
+        set(N::Textures, d.has_textures);
         bits
     }
 
@@ -6001,8 +6226,10 @@ impl HostList {
             }
             w.span(at, at.saturating_add(bytes));
         }
-        for step in &d.copies {
-            if let Step::GpuWrite(shadow, address, len, marked, _) = step {
+        for &step_idx in &d.gpu_write_steps {
+            if let Some(Step::GpuWrite(shadow, address, len, marked, _)) =
+                d.copies.get(step_idx as usize)
+            {
                 let (copy, (start, size)) = (std::sync::Arc::as_ptr(shadow) as usize, shadow.range());
                 if shadow.is_aliased() && !shadow.has_widened() {
                     if *marked {
@@ -6026,7 +6253,9 @@ impl HostList {
         unknown
             || d.marks
             || !d.missed.is_empty()
-            || d.copies.iter().any(|s| matches!(s, Step::GpuWrite(_, _, _, true, _)))
+            || d.gpu_write_steps.iter().any(|&i| {
+                matches!(d.copies.get(i as usize), Some(Step::GpuWrite(_, _, _, true, _)))
+            })
     }
 
     pub(crate) fn batch_flags(&self) -> crate::hold::BatchFlags {
