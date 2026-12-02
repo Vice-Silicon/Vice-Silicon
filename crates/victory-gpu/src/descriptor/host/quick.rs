@@ -65,7 +65,11 @@ impl ResolvedBuffer {
     pub(super) fn held(&self) -> Option<HeldSource> {
         match &self.widened {
             Some(widened) => Some(HeldSource::Widened(widened.clone(), self.shadow.clone())),
-            None => self.own.then(|| HeldSource::Shadow(self.shadow.clone())),
+            None => Some(if self.own {
+                HeldSource::Shadow(self.shadow.clone())
+            } else {
+                HeldSource::Buffer
+            }),
         }
     }
 }
