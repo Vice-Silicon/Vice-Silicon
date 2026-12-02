@@ -30,7 +30,6 @@ use std::time::Instant;
 
 use super::*;
 use submit::Batch;
-use victory_metal::render::Chain;
 use victory_metal::{
     CmdBase, CmdDispatch, CmdMemoryBarrier, CmdSetBuffer, CmdSetPso, CmdUseResource, Size, compute,
     scope,
@@ -356,59 +355,53 @@ fn apply_heap(batch: &mut Batch, slots: &'static Slots) {
 /// heap's patches (Metal buffer `heap`) in the batch's compute encoder,
 /// behind a barrier where a dispatch came before them in it.
 fn dispatch_pieces(batch: &mut Batch, pso: Handle, heap: Handle, pieces: &[(Handle, u64, u32)]) {
-    let gpu = batch.gpu;
-    let encoder = batch.compute();
+    let resident = residency::active();
     for (k, &(buffer, offset, count)) in pieces.iter().enumerate() {
-        let mut chain = Chain::default();
-        let earlier = batch.dispatch_in_encoder();
-        if k == 0 && earlier > 0 {
-            chain.push(CmdMemoryBarrier {
-                base: CmdBase::new(compute::MEMORY_BARRIER),
-                scope: scope::BUFFERS,
-            });
-        }
-        chain.push(CmdSetPso {
-            base: CmdBase::new(compute::SET_PSO),
-            pso,
-            threadgroup_size: Size {
-                width: 64,
-                height: 1,
-                depth: 1,
-            },
-        });
-        for (index, (b, at)) in [(buffer, offset + 32), (heap, 0), (buffer, offset)]
-            .into_iter()
-            .enumerate()
-        {
-            chain.push(CmdSetBuffer {
-                base: CmdBase::new(compute::SET_BUFFER),
-                buffer: b,
-                offset: at,
-                index: index as u8,
-            });
-        }
-        if !residency::active() {
-            for resource in [buffer, heap] {
-                chain.push(CmdUseResource {
-                    base: CmdBase::new(compute::USE_RESOURCE),
-                    resource,
-                    usage: victory_metal::USAGE_READ | victory_metal::USAGE_WRITE,
+        batch.encode_compute_helper(|chain, earlier| {
+            if k == 0 && earlier > 0 {
+                chain.push(CmdMemoryBarrier {
+                    base: CmdBase::new(compute::MEMORY_BARRIER),
+                    scope: scope::BUFFERS,
                 });
             }
-        }
-        chain.push(CmdDispatch {
-            base: CmdBase::new(compute::DISPATCH),
-            size: Size {
-                width: u64::from(count).div_ceil(64),
-                height: 1,
-                depth: 1,
-            },
+            chain.push(CmdSetPso {
+                base: CmdBase::new(compute::SET_PSO),
+                pso,
+                threadgroup_size: Size {
+                    width: 64,
+                    height: 1,
+                    depth: 1,
+                },
+            });
+            for (index, (b, at)) in [(buffer, offset + 32), (heap, 0), (buffer, offset)]
+                .into_iter()
+                .enumerate()
+            {
+                chain.push(CmdSetBuffer {
+                    base: CmdBase::new(compute::SET_BUFFER),
+                    buffer: b,
+                    offset: at,
+                    index: index as u8,
+                });
+            }
+            if !resident {
+                for resource in [buffer, heap] {
+                    chain.push(CmdUseResource {
+                        base: CmdBase::new(compute::USE_RESOURCE),
+                        resource,
+                        usage: victory_metal::USAGE_READ | victory_metal::USAGE_WRITE,
+                    });
+                }
+            }
+            chain.push(CmdDispatch {
+                base: CmdBase::new(compute::DISPATCH),
+                size: Size {
+                    width: u64::from(count).div_ceil(64),
+                    height: 1,
+                    depth: 1,
+                },
+            });
         });
-        if let Some(head) = chain.link() {
-            // SAFETY: a winemetal call on the batch's open encoder; the
-            // chain lives until it returns.
-            unsafe { (gpu.wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head) };
-        }
     }
 }
 

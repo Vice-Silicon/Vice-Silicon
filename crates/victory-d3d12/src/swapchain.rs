@@ -553,6 +553,7 @@ impl SwapChain {
         };
         drop(_holding);
         drop(_order);
+        residency::drain(gpu);
         submit::add(submit::S::PresentUs, started.elapsed().as_micros() as u64);
         if shown && copy_out {
             let presents = n;

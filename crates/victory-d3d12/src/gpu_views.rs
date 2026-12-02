@@ -23,7 +23,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::*;
 use heaps::HeapRun;
 use submit::Batch;
-use victory_metal::render::Chain;
 use victory_metal::{
     CmdBase, CmdDispatch, CmdMemoryBarrier, CmdSetBuffer, CmdSetPso, CmdUseResource, Size, compute,
     scope,
@@ -374,24 +373,6 @@ pub(crate) fn encode_ahead(
             // Earlier work that bound the heap reads slots this rewrites.
             batch.heap_write_begin(heap);
         }
-        let encoder = batch.compute();
-        let earlier = batch.dispatch_in_encoder();
-        let mut chain = Chain::default();
-        if earlier > 0 {
-            chain.push(CmdMemoryBarrier {
-                base: CmdBase::new(compute::MEMORY_BARRIER),
-                scope: scope::BUFFERS | scope::TEXTURES,
-            });
-        }
-        chain.push(CmdSetPso {
-            base: CmdBase::new(compute::SET_PSO),
-            pso,
-            threadgroup_size: Size {
-                width: 64,
-                height: 1,
-                depth: 1,
-            },
-        });
         let own = (buffer, offset + at_args);
         let or_own = |b: (Handle, u64)| if b.0 == 0 { own } else { b };
         let [
@@ -417,40 +398,54 @@ pub(crate) fn encode_ahead(
             or_own(addresses),
             (buffer, offset + at_dying),
         ];
-        for (index, (b, at)) in bound.into_iter().enumerate() {
-            chain.push(CmdSetBuffer {
-                base: CmdBase::new(compute::SET_BUFFER),
-                buffer: b,
-                offset: at,
-                index: index as u8,
-            });
-        }
-        if !residency::active() {
-            let mut used: Vec<Handle> = bound.iter().map(|b| b.0).filter(|&h| h != 0).collect();
-            used.sort_unstable();
-            used.dedup();
-            for resource in used {
-                chain.push(CmdUseResource {
-                    base: CmdBase::new(compute::USE_RESOURCE),
-                    resource,
-                    usage: victory_metal::USAGE_READ | victory_metal::USAGE_WRITE,
+        let width = a.runs.iter().map(|r| r.count).max().unwrap_or(0);
+        let height = a.runs.len().max(1) as u64;
+        let resident = residency::active();
+        batch.encode_compute_helper(|chain, earlier| {
+            if earlier > 0 {
+                chain.push(CmdMemoryBarrier {
+                    base: CmdBase::new(compute::MEMORY_BARRIER),
+                    scope: scope::BUFFERS | scope::TEXTURES,
                 });
             }
-        }
-        let width = a.runs.iter().map(|r| r.count).max().unwrap_or(0);
-        chain.push(CmdDispatch {
-            base: CmdBase::new(compute::DISPATCH),
-            size: Size {
-                width: u64::from(width).div_ceil(64).max(1),
-                height: a.runs.len().max(1) as u64,
-                depth: 1,
-            },
+            chain.push(CmdSetPso {
+                base: CmdBase::new(compute::SET_PSO),
+                pso,
+                threadgroup_size: Size {
+                    width: 64,
+                    height: 1,
+                    depth: 1,
+                },
+            });
+            for (index, (b, at)) in bound.into_iter().enumerate() {
+                chain.push(CmdSetBuffer {
+                    base: CmdBase::new(compute::SET_BUFFER),
+                    buffer: b,
+                    offset: at,
+                    index: index as u8,
+                });
+            }
+            if !resident {
+                let mut used: Vec<Handle> = bound.iter().map(|b| b.0).filter(|&h| h != 0).collect();
+                used.sort_unstable();
+                used.dedup();
+                for resource in used {
+                    chain.push(CmdUseResource {
+                        base: CmdBase::new(compute::USE_RESOURCE),
+                        resource,
+                        usage: victory_metal::USAGE_READ | victory_metal::USAGE_WRITE,
+                    });
+                }
+            }
+            chain.push(CmdDispatch {
+                base: CmdBase::new(compute::DISPATCH),
+                size: Size {
+                    width: u64::from(width).div_ceil(64).max(1),
+                    height,
+                    depth: 1,
+                },
+            });
         });
-        if let Some(head) = chain.link() {
-            // SAFETY: a winemetal call on the batch's open encoder; the
-            // chain lives until it returns.
-            unsafe { (gpu.wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head) };
-        }
         TRANSLATED.fetch_add(
             a.runs.iter().map(|r| u64::from(r.count)).sum::<u64>(),
             Ordering::Relaxed,
@@ -548,7 +543,7 @@ pub(crate) fn apply_writes(batch: &mut Batch) {
     };
     let first = queued.first().map_or(0, |(b, _)| *b);
     batch.heap_write_begin(first);
-    let encoder = batch.compute();
+    let resident = residency::active();
     for (buffer, items) in &queued {
         let items: Vec<(u64, [u32; 4])> = items.iter().map(|(&o, &w)| (o, w)).collect();
         for chunk in items.chunks(PIECE) {
@@ -568,55 +563,53 @@ pub(crate) fn apply_writes(batch: &mut Batch) {
                     });
                 }
             }
-            let mut chain = Chain::default();
-            if batch.dispatch_in_encoder() > 0 {
-                chain.push(CmdMemoryBarrier {
-                    base: CmdBase::new(compute::MEMORY_BARRIER),
-                    scope: scope::BUFFERS,
-                });
-            }
-            chain.push(CmdSetPso {
-                base: CmdBase::new(compute::SET_PSO),
-                pso,
-                threadgroup_size: Size {
-                    width: 64,
-                    height: 1,
-                    depth: 1,
-                },
-            });
-            for (index, (b, at)) in [(arena, offset + 32), (*buffer, 0), (arena, offset)]
-                .into_iter()
-                .enumerate()
-            {
-                chain.push(CmdSetBuffer {
-                    base: CmdBase::new(compute::SET_BUFFER),
-                    buffer: b,
-                    offset: at,
-                    index: index as u8,
-                });
-            }
-            if !residency::active() {
-                for resource in [arena, *buffer] {
-                    chain.push(CmdUseResource {
-                        base: CmdBase::new(compute::USE_RESOURCE),
-                        resource,
-                        usage: victory_metal::USAGE_READ | victory_metal::USAGE_WRITE,
+            let dst_buffer = *buffer;
+            let count = chunk.len() as u64;
+            batch.encode_compute_helper(|chain, earlier| {
+                if earlier > 0 {
+                    chain.push(CmdMemoryBarrier {
+                        base: CmdBase::new(compute::MEMORY_BARRIER),
+                        scope: scope::BUFFERS,
                     });
                 }
-            }
-            chain.push(CmdDispatch {
-                base: CmdBase::new(compute::DISPATCH),
-                size: Size {
-                    width: (chunk.len() as u64).div_ceil(64),
-                    height: 1,
-                    depth: 1,
-                },
+                chain.push(CmdSetPso {
+                    base: CmdBase::new(compute::SET_PSO),
+                    pso,
+                    threadgroup_size: Size {
+                        width: 64,
+                        height: 1,
+                        depth: 1,
+                    },
+                });
+                for (index, (b, at)) in [(arena, offset + 32), (dst_buffer, 0), (arena, offset)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    chain.push(CmdSetBuffer {
+                        base: CmdBase::new(compute::SET_BUFFER),
+                        buffer: b,
+                        offset: at,
+                        index: index as u8,
+                    });
+                }
+                if !resident {
+                    for resource in [arena, dst_buffer] {
+                        chain.push(CmdUseResource {
+                            base: CmdBase::new(compute::USE_RESOURCE),
+                            resource,
+                            usage: victory_metal::USAGE_READ | victory_metal::USAGE_WRITE,
+                        });
+                    }
+                }
+                chain.push(CmdDispatch {
+                    base: CmdBase::new(compute::DISPATCH),
+                    size: Size {
+                        width: count.div_ceil(64),
+                        height: 1,
+                        depth: 1,
+                    },
+                });
             });
-            if let Some(head) = chain.link() {
-                // SAFETY: a winemetal call on the batch's open encoder; the
-                // chain lives until it returns.
-                unsafe { (gpu.wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head) };
-            }
         }
     }
     if submit::profile() {

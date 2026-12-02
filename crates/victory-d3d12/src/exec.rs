@@ -15,31 +15,160 @@ use victory_metal::{
     bind, blit, compute, scope,
 };
 
-/// A root argument as set.
+/// Borrowed view of a bound root argument.
+#[derive(Clone, Copy)]
+pub(crate) enum RootRef<'a> {
+    Constants(&'a [u32]),
+    Va(u64),
+}
+
+/// Owned fallback storage for root parameters `>= 64`.
 #[derive(Clone)]
-pub(crate) enum Root {
+enum ExtraRoot {
     Constants(Vec<u32>),
     Va(u64),
 }
 
-/// A number no root arguments had before: the generation of a list's
-/// roots, new whenever one is set (`submit::lean` takes an argument buffer
-/// again only for the same pipeline and generation).
-pub(crate) fn next_generation() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+/// Reusable storage for one inline root parameter (`0..64`), keeping its
+/// `constants` buffer across resets and VA/constant transitions.
+#[derive(Default)]
+struct RootSlot {
+    is_va: bool,
+    va: u64,
+    constants: Vec<u32>,
 }
 
+/// Flat root-argument table indexed directly by root parameter `0..64` with a
+/// bitmask of currently set parameters (O(1) update, O(set bits) iteration,
+/// zero `BTreeMap` or `Vec` churn across command lists).
 #[derive(Default)]
-struct State {
+pub(crate) struct Roots {
+    present: u64,
+    slots: Vec<RootSlot>,
+    extra: BTreeMap<u32, ExtraRoot>,
+}
+
+impl Roots {
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.present = 0;
+        if !self.extra.is_empty() {
+            self.extra.clear();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_va(&mut self, param: u32, va: u64) {
+        if param < 64 {
+            let p = param as usize;
+            if self.slots.len() <= p {
+                self.slots.resize_with(p + 1, RootSlot::default);
+            }
+            let slot = &mut self.slots[p];
+            slot.is_va = true;
+            slot.va = va;
+            self.present |= 1u64 << p;
+        } else {
+            self.extra.insert(param, ExtraRoot::Va(va));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_constants(&mut self, param: u32, offset: u32, values: &[u32]) {
+        if param < 64 {
+            let p = param as usize;
+            if self.slots.len() <= p {
+                self.slots.resize_with(p + 1, RootSlot::default);
+            }
+            let mask = 1u64 << p;
+            let slot = &mut self.slots[p];
+            if self.present & mask == 0 || slot.is_va {
+                slot.constants.clear();
+                slot.is_va = false;
+                self.present |= mask;
+            }
+            let start = offset as usize;
+            let end = start + values.len();
+            if slot.constants.len() < end {
+                slot.constants.resize(end, 0);
+            }
+            slot.constants[start..end].copy_from_slice(values);
+        } else {
+            let entry = self
+                .extra
+                .entry(param)
+                .or_insert_with(|| ExtraRoot::Constants(Vec::new()));
+            if !matches!(entry, ExtraRoot::Constants(_)) {
+                *entry = ExtraRoot::Constants(Vec::new());
+            }
+            if let ExtraRoot::Constants(v) = entry {
+                let start = offset as usize;
+                let end = start + values.len();
+                if v.len() < end {
+                    v.resize(end, 0);
+                }
+                v[start..end].copy_from_slice(values);
+            }
+        }
+    }
+
+    /// Calls `f(param, root)` for every currently bound root parameter in
+    /// ascending parameter order.
+    #[inline]
+    pub(crate) fn for_each<'a>(&'a self, mut f: impl FnMut(u32, RootRef<'a>)) {
+        let mut mask = self.present;
+        while mask != 0 {
+            let p = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let slot = &self.slots[p];
+            let r = if slot.is_va {
+                RootRef::Va(slot.va)
+            } else {
+                RootRef::Constants(&slot.constants)
+            };
+            f(p as u32, r);
+        }
+        for (&param, root) in &self.extra {
+            let r = match root {
+                ExtraRoot::Constants(v) => RootRef::Constants(v),
+                ExtraRoot::Va(va) => RootRef::Va(*va),
+            };
+            f(param, r);
+        }
+    }
+}
+
+/// Reusable per-list encoding state kept across the lists of one
+/// `ExecuteCommandLists` submission to avoid per-list container allocations.
+#[derive(Default)]
+pub(crate) struct State {
     heaps: Vec<(D3D12_DESCRIPTOR_HEAP_TYPE, Handle, &'static Slots)>,
     pipeline: Option<ID3D12PipelineState>,
-    roots: BTreeMap<u32, Root>,
-    /// The compute roots' generation ([`next_generation`]).
+    roots: Roots,
+    /// The compute roots' generation (`Batch::next_generation`).
     roots_generation: u64,
     gfx: draw::Gfx,
     /// A resource barrier came since the last dispatch.
     barrier: bool,
+    /// A geometry pipeline's indirect draws' groups, by command, worked out
+    /// on the GPU before the pass they are in ([`geometry_groups`]).
+    groups: HashMap<usize, (Handle, u64)>,
+}
+
+impl State {
+    fn reset(&mut self, batch: &mut Batch) {
+        self.heaps.clear();
+        self.pipeline = None;
+        self.roots.clear();
+        self.roots_generation = batch.next_generation();
+        self.gfx.reset(batch.next_generation());
+        // With encoders ordered as D3D12 orders them, a list starts behind
+        // everything before it, its first dispatch behind a barrier too.
+        self.barrier = order::mode() == order::Mode::D3d12;
+        if !self.groups.is_empty() {
+            self.groups.clear();
+        }
+    }
 }
 
 /// The first 16 bytes at `offset` in the Metal buffer `buffer`, where the
@@ -244,10 +373,12 @@ fn part(cmd: &Cmd) -> prof::P {
     }
 }
 
-/// Encodes `cmds` in order into `batch`. Each command opens the encoder it
-/// needs (ending the one open before), so only draws and the state they use
-/// keep a render pass open.
-pub(crate) fn run(cmds: &[Cmd], batch: &mut Batch) {
+/// Encodes `recorded` in order into `batch`, reusing `s` across the lists of
+/// one submission. Each command opens the encoder it needs (ending the one open
+/// before), so only draws and the state they use keep a render pass open.
+pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
+    let cmds = &recorded.cmds;
+    let has_geometry = recorded.has_geometry;
     let gpu = batch.gpu;
     if trace_on() {
         eprintln!("victory-d3d12 trace: a list of {} commands", cmds.len());
@@ -255,32 +386,19 @@ pub(crate) fn run(cmds: &[Cmd], batch: &mut Batch) {
             eprintln!("victory-d3d12 trace:   {}", describe(cmd));
         }
     }
-    let mut s = State {
-        gfx: draw::Gfx {
-            blend: [1.0; 4],
-            roots_generation: next_generation(),
-            ..Default::default()
-        },
-        roots_generation: next_generation(),
-        // With encoders ordered as D3D12 orders them, a list starts behind
-        // everything before it, its first dispatch behind a barrier too.
-        barrier: order::mode() == order::Mode::D3d12,
-        ..Default::default()
-    };
+    s.reset(batch);
     batch.list_start();
     // A pass open from the list before keeps what it was given, but not
     // the pipeline variant it found for that list's pipeline object.
     if let Open::Render(pass) = &mut batch.open {
         pass.bound.forget_variant();
     }
-    // A geometry pipeline's indirect draws' groups, by command, worked out
-    // on the GPU before the pass they are in ([`geometry_groups`]).
-    let mut groups: HashMap<usize, (Handle, u64)> = HashMap::new();
     let mut scanned = 0;
     // A row of heap translations since its last barrier (`heaps::encode`).
     let mut translations = Vec::new();
     for (at, cmd) in cmds.iter().enumerate() {
-        if at >= scanned
+        if has_geometry
+            && at >= scanned
             && matches!(
                 cmd,
                 Cmd::Draw { .. }
@@ -290,7 +408,9 @@ pub(crate) fn run(cmds: &[Cmd], batch: &mut Batch) {
             )
         {
             let _t = prof::time(prof::P::Scan);
-            scanned = geometry_groups(batch, &s, cmds, at, &mut groups);
+            let mut groups = std::mem::take(&mut s.groups);
+            scanned = geometry_groups(batch, s, cmds, at, &mut groups);
+            s.groups = groups;
         }
         let _t = if prof::on() {
             prof::time(part(cmd))
@@ -298,7 +418,10 @@ pub(crate) fn run(cmds: &[Cmd], batch: &mut Batch) {
             prof::Timer::off()
         };
         match cmd {
-            Cmd::Heaps(h) => s.heaps = h.clone(),
+            Cmd::Heaps(h) => {
+                s.heaps.clear();
+                s.heaps.extend_from_slice(h);
+            }
             Cmd::Pipeline(p) => s.pipeline = Some(p.clone()),
             Cmd::Constants {
                 graphics,
@@ -306,25 +429,12 @@ pub(crate) fn run(cmds: &[Cmd], batch: &mut Batch) {
                 offset,
                 values,
             } => {
-                let roots = if *graphics {
-                    s.gfx.roots_generation = next_generation();
-                    &mut s.gfx.roots
+                if *graphics {
+                    s.gfx.roots_generation = batch.next_generation();
+                    s.gfx.roots.set_constants(*param, *offset, values);
                 } else {
-                    s.roots_generation = next_generation();
-                    &mut s.roots
-                };
-                let entry = roots
-                    .entry(*param)
-                    .or_insert_with(|| Root::Constants(Vec::new()));
-                if !matches!(entry, Root::Constants(_)) {
-                    *entry = Root::Constants(Vec::new());
-                }
-                if let Root::Constants(v) = entry {
-                    let end = *offset as usize + values.len();
-                    if v.len() < end {
-                        v.resize(end, 0);
-                    }
-                    v[*offset as usize..end].copy_from_slice(values);
+                    s.roots_generation = batch.next_generation();
+                    s.roots.set_constants(*param, *offset, values);
                 }
             }
             Cmd::Table {
@@ -332,46 +442,45 @@ pub(crate) fn run(cmds: &[Cmd], batch: &mut Batch) {
                 param,
                 gpu,
             } => {
-                let roots = if *graphics {
-                    s.gfx.roots_generation = next_generation();
-                    &mut s.gfx.roots
+                if *graphics {
+                    s.gfx.roots_generation = batch.next_generation();
+                    s.gfx.roots.set_va(*param, *gpu);
                 } else {
-                    s.roots_generation = next_generation();
-                    &mut s.roots
-                };
-                roots.insert(*param, Root::Va(*gpu));
+                    s.roots_generation = batch.next_generation();
+                    s.roots.set_va(*param, *gpu);
+                }
             }
             Cmd::RootView {
                 graphics,
                 param,
                 va,
             } => {
-                let roots = if *graphics {
-                    s.gfx.roots_generation = next_generation();
-                    &mut s.gfx.roots
+                if *graphics {
+                    s.gfx.roots_generation = batch.next_generation();
+                    s.gfx.roots.set_va(*param, *va);
                 } else {
-                    s.roots_generation = next_generation();
-                    &mut s.roots
-                };
-                roots.insert(*param, Root::Va(*va));
+                    s.roots_generation = batch.next_generation();
+                    s.roots.set_va(*param, *va);
+                }
             }
             Cmd::Dispatch(_) if debug::skip("dispatch") => {}
             Cmd::Dispatch(groups) => {
-                dispatch(gpu, batch, &mut s, *groups, None);
+                dispatch(gpu, batch, s, *groups, None);
                 if trace_on() {
                     trace_finish(batch);
-                    for (param, root) in &s.roots {
-                        if let Root::Va(va) = root {
+                    s.roots.for_each(|param, root| {
+                        if let RootRef::Va(va) = root {
                             eprintln!(
                                 "victory-d3d12 trace:   after the dispatch, root {param}: {}",
-                                peek(Some(*va))
+                                peek(Some(va))
                             );
                         }
-                    }
+                    });
                 }
             }
             Cmd::Targets { colors, depth } => {
-                s.gfx.colors = colors.clone();
+                s.gfx.colors.clear();
+                s.gfx.colors.extend_from_slice(colors);
                 s.gfx.depth = *depth;
             }
             Cmd::ClearColor { target, color } => {
@@ -395,11 +504,17 @@ pub(crate) fn run(cmds: &[Cmd], batch: &mut Batch) {
                 draw::Clear::Depth(*depth, *stencil),
             ),
             Cmd::Topology(t) => s.gfx.topology = *t,
-            Cmd::Viewports(v) => s.gfx.viewports = v.clone(),
-            Cmd::Scissors(r) => s.gfx.scissors = r.clone(),
+            Cmd::Viewports(v) => {
+                s.gfx.viewports.clear();
+                s.gfx.viewports.extend_from_slice(v);
+            }
+            Cmd::Scissors(r) => {
+                s.gfx.scissors.clear();
+                s.gfx.scissors.extend_from_slice(r);
+            }
             Cmd::VertexBuffers { start, views } => {
                 for (i, v) in views.iter().enumerate() {
-                    s.gfx.vbs.insert(start + i as u32, *v);
+                    s.gfx.set_vb(start + i as u32, *v);
                 }
             }
             Cmd::IndexBuffer(ib) => s.gfx.ib = *ib,
@@ -465,7 +580,7 @@ pub(crate) fn run(cmds: &[Cmd], batch: &mut Batch) {
                 len,
             } => {
                 if *len > 0 {
-                    let mut c = CmdCopyBuffer {
+                    let c = CmdCopyBuffer {
                         base: CmdBase::new(blit::COPY_BUFFER_TO_BUFFER),
                         src: *src,
                         src_offset: *src_offset,
@@ -474,7 +589,7 @@ pub(crate) fn run(cmds: &[Cmd], batch: &mut Batch) {
                         length: *len,
                     };
                     batch.copy(
-                        &mut c.base,
+                        c,
                         || "buffer to buffer".into(),
                         Span::bytes(*src, *src_offset, *len),
                         Span::bytes(*dst, *dst_offset, *len),
@@ -492,7 +607,7 @@ pub(crate) fn run(cmds: &[Cmd], batch: &mut Batch) {
                 slice,
                 origin,
             } => {
-                let mut c = CmdCopyBufferToTexture {
+                let c = CmdCopyBufferToTexture {
                     base: CmdBase::new(blit::COPY_BUFFER_TO_TEXTURE),
                     src: *src,
                     src_offset: *offset,
@@ -505,7 +620,7 @@ pub(crate) fn run(cmds: &[Cmd], batch: &mut Batch) {
                     origin: origin3(*origin),
                 };
                 batch.copy(
-                    &mut c.base,
+                    c,
                     || "buffer to texture".into(),
                     Span::bytes(*src, *offset, rows_extent(*row, *image, *size)),
                     Span::texels(*dst, *level, *slice, *origin, *size),
@@ -529,7 +644,7 @@ pub(crate) fn run(cmds: &[Cmd], batch: &mut Batch) {
                 row,
                 image,
             } => {
-                let mut c = CmdCopyTextureToBuffer {
+                let c = CmdCopyTextureToBuffer {
                     base: CmdBase::new(blit::COPY_TEXTURE_TO_BUFFER),
                     src: *src,
                     slice: *slice,
@@ -542,7 +657,7 @@ pub(crate) fn run(cmds: &[Cmd], batch: &mut Batch) {
                     bytes_per_image: *image,
                 };
                 batch.copy(
-                    &mut c.base,
+                    c,
                     || "texture to buffer".into(),
                     Span::texels(*src, *level, *slice, *origin, *size),
                     Span::bytes(*dst, *offset, rows_extent(*row, *image, *size)),
@@ -571,7 +686,7 @@ pub(crate) fn run(cmds: &[Cmd], batch: &mut Batch) {
                         *src_block,
                     );
                 } else {
-                    let mut c = CmdCopyTextureToTexture {
+                    let c = CmdCopyTextureToTexture {
                         base: CmdBase::new(blit::COPY_TEXTURE_TO_TEXTURE),
                         src: *src,
                         src_slice: *src_slice,
@@ -584,7 +699,7 @@ pub(crate) fn run(cmds: &[Cmd], batch: &mut Batch) {
                         dst_origin: origin3(*dst_origin),
                     };
                     batch.copy(
-                        &mut c.base,
+                        c,
                         || "texture to texture".into(),
                         Span::texels(*src, *src_level, *src_slice, *src_origin, *size),
                         Span::texels(*dst, *dst_level, *dst_slice, *dst_origin, *size),
@@ -622,9 +737,13 @@ pub(crate) fn run(cmds: &[Cmd], batch: &mut Batch) {
                     continue;
                 };
                 let counted = count.as_ref().map(|c| (c, *count_offset));
-                let geometry = groups.get(&at).copied();
+                let geometry = if has_geometry {
+                    s.groups.get(&at).copied()
+                } else {
+                    None
+                };
                 if submit::indirect_on_gpu()
-                    && indirect_on_gpu(batch, &mut s, sig, (*max, args, *offset), counted, geometry)
+                    && indirect_on_gpu(batch, s, sig, (*max, args, *offset), counted, geometry)
                 {
                     continue;
                 }
@@ -644,7 +763,7 @@ pub(crate) fn run(cmds: &[Cmd], batch: &mut Batch) {
                     let kind = match sig.op {
                         indirect::Op::Dispatch => {
                             if r[0] != 0 && r[1] != 0 && r[2] != 0 {
-                                dispatch(gpu, batch, &mut s, [r[0], r[1], r[2]], None);
+                                dispatch(gpu, batch, s, [r[0], r[1], r[2]], None);
                             }
                             continue;
                         }
@@ -787,7 +906,9 @@ fn indirect_on_gpu(
         // that records the dispatch before wrote are there.
         s.barrier = true;
     }
-    for i in 0..n {
+    let fast_rest = n > 1 && sig.op != indirect::Op::Dispatch && geometry.is_none();
+    let count_loop = if fast_rest { 1 } else { n };
+    for i in 0..count_loop {
         let record = Some((buffer, at + i * stride));
         let groups = geometry.map(|(b, o)| (b, o + GROUPS_RECORD * i));
         let none = [0; 3];
@@ -834,6 +955,68 @@ fn indirect_on_gpu(
                 record,
                 None,
             ),
+        }
+    }
+    if fast_rest
+        && !draw::draw_indirect_rest(
+            gpu,
+            batch,
+            s.pipeline.as_ref(),
+            &s.gfx,
+            sig.op,
+            buffer,
+            at,
+            stride,
+            n,
+        )
+    {
+        for i in 1..n {
+            let record = Some((buffer, at + i * stride));
+            let none = [0; 3];
+            match sig.op {
+                indirect::Op::Draw => draw::draw(
+                    gpu,
+                    batch,
+                    s.pipeline.as_ref(),
+                    &s.heaps,
+                    &s.gfx,
+                    draw::Kind::Draw {
+                        vertices: 0,
+                        instances: 0,
+                        first_vertex: 0,
+                        first_instance: 0,
+                    },
+                    record,
+                    None,
+                ),
+                indirect::Op::DrawIndexed => draw::draw(
+                    gpu,
+                    batch,
+                    s.pipeline.as_ref(),
+                    &s.heaps,
+                    &s.gfx,
+                    draw::Kind::Indexed {
+                        indices: 0,
+                        instances: 0,
+                        first_index: 0,
+                        base_vertex: 0,
+                        first_instance: 0,
+                    },
+                    record,
+                    None,
+                ),
+                indirect::Op::DispatchMesh => draw::draw(
+                    gpu,
+                    batch,
+                    s.pipeline.as_ref(),
+                    &s.heaps,
+                    &s.gfx,
+                    draw::Kind::Mesh(none),
+                    record,
+                    None,
+                ),
+                indirect::Op::Dispatch => unreachable!(),
+            }
         }
     }
     submit::add(submit::S::IndirectGpu, n);
@@ -1023,50 +1206,45 @@ fn geometry_groups(
                 0,
             ]);
         }
-        let encoder = batch.compute();
-        let before = batch.dispatch_in_encoder();
-        let mut chain = Chain::default();
-        if before > 0 {
-            chain.push(CmdMemoryBarrier {
-                base: CmdBase::new(compute::MEMORY_BARRIER),
-                scope: scope::BUFFERS | scope::TEXTURES,
-            });
-        }
-        chain.push(CmdSetPso {
-            base: CmdBase::new(compute::SET_PSO),
-            pso,
-            threadgroup_size: Size {
-                width: 64,
-                height: 1,
-                depth: 1,
-            },
-        });
         // Without a count, the records stand in for it (not read).
         let count = job.count.unwrap_or(job.records);
-        for (index, (buffer, offset)) in [job.records, count, (groups, groups_at), (args, args_at)]
-            .into_iter()
-            .enumerate()
-        {
-            chain.push(CmdSetBuffer {
-                base: CmdBase::new(compute::SET_BUFFER),
-                buffer,
-                offset,
-                index: index as u8,
+        batch.encode_compute_helper(|chain, before| {
+            if before > 0 {
+                chain.push(CmdMemoryBarrier {
+                    base: CmdBase::new(compute::MEMORY_BARRIER),
+                    scope: scope::BUFFERS | scope::TEXTURES,
+                });
+            }
+            chain.push(CmdSetPso {
+                base: CmdBase::new(compute::SET_PSO),
+                pso,
+                threadgroup_size: Size {
+                    width: 64,
+                    height: 1,
+                    depth: 1,
+                },
             });
-        }
-        chain.push(CmdDispatch {
-            base: CmdBase::new(compute::DISPATCH),
-            size: Size {
-                width: job.n.div_ceil(64),
-                height: 1,
-                depth: 1,
-            },
+            for (index, (buffer, offset)) in
+                [job.records, count, (groups, groups_at), (args, args_at)]
+                    .into_iter()
+                    .enumerate()
+            {
+                chain.push(CmdSetBuffer {
+                    base: CmdBase::new(compute::SET_BUFFER),
+                    buffer,
+                    offset,
+                    index: index as u8,
+                });
+            }
+            chain.push(CmdDispatch {
+                base: CmdBase::new(compute::DISPATCH),
+                size: Size {
+                    width: job.n.div_ceil(64),
+                    height: 1,
+                    depth: 1,
+                },
+            });
         });
-        if let Some(head) = chain.link() {
-            // SAFETY: a winemetal call on the batch's open encoder; the
-            // chain lives until it returns.
-            unsafe { (gpu.wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head) };
-        }
         if submit::profile() {
             batch.what = Some("geometry groups".into());
             batch.end();
@@ -1107,48 +1285,42 @@ fn count_records(
         cpu.cast::<[u32; 4]>()
             .write_unaligned([n as u32, (stride / 4) as u32, words as u32, 0]);
     }
-    let encoder = batch.compute();
-    let before = batch.dispatch_in_encoder();
-    let mut chain = Chain::default();
-    if before > 0 {
-        chain.push(CmdMemoryBarrier {
-            base: CmdBase::new(compute::MEMORY_BARRIER),
-            scope: scope::BUFFERS | scope::TEXTURES,
+    batch.encode_compute_helper(|chain, before| {
+        if before > 0 {
+            chain.push(CmdMemoryBarrier {
+                base: CmdBase::new(compute::MEMORY_BARRIER),
+                scope: scope::BUFFERS | scope::TEXTURES,
+            });
+        }
+        chain.push(CmdSetPso {
+            base: CmdBase::new(compute::SET_PSO),
+            pso,
+            threadgroup_size: Size {
+                width: 64,
+                height: 1,
+                depth: 1,
+            },
         });
-    }
-    chain.push(CmdSetPso {
-        base: CmdBase::new(compute::SET_PSO),
-        pso,
-        threadgroup_size: Size {
-            width: 64,
-            height: 1,
-            depth: 1,
-        },
-    });
-    for (index, (buffer, offset)) in [records, count, (out, out_at), (args, args_at)]
-        .into_iter()
-        .enumerate()
-    {
-        chain.push(CmdSetBuffer {
-            base: CmdBase::new(compute::SET_BUFFER),
-            buffer,
-            offset,
-            index: index as u8,
+        for (index, (buffer, offset)) in [records, count, (out, out_at), (args, args_at)]
+            .into_iter()
+            .enumerate()
+        {
+            chain.push(CmdSetBuffer {
+                base: CmdBase::new(compute::SET_BUFFER),
+                buffer,
+                offset,
+                index: index as u8,
+            });
+        }
+        chain.push(CmdDispatch {
+            base: CmdBase::new(compute::DISPATCH),
+            size: Size {
+                width: n.div_ceil(64),
+                height: 1,
+                depth: 1,
+            },
         });
-    }
-    chain.push(CmdDispatch {
-        base: CmdBase::new(compute::DISPATCH),
-        size: Size {
-            width: n.div_ceil(64),
-            height: 1,
-            depth: 1,
-        },
     });
-    if let Some(head) = chain.link() {
-        // SAFETY: a winemetal call on the batch's open encoder; the chain
-        // lives until it returns.
-        unsafe { (gpu.wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head) };
-    }
     if submit::profile() {
         batch.what = Some("ExecuteIndirect count".into());
     }
@@ -1395,7 +1567,7 @@ fn dispatch(
 pub(crate) fn write_roots(
     cpu: *mut u8,
     p: &Pipeline,
-    roots: &BTreeMap<u32, Root>,
+    roots: &Roots,
     mut used: Option<&mut Vec<(Handle, u32)>>,
 ) {
     if let Some((offset, va, buffer)) = p.static_samplers {
@@ -1405,15 +1577,15 @@ pub(crate) fn write_roots(
             used.push((buffer, USAGE_READ));
         }
     }
-    for (&param, root) in roots {
+    roots.for_each(|param, root| {
         let Some(&(offset, size)) = p.args.get(param as usize) else {
-            continue;
+            return;
         };
         // SAFETY: inside the argument buffer, which is `p.args_len` long
         // (offset + size <= it).
         unsafe {
             match root {
-                Root::Constants(v) => {
+                RootRef::Constants(v) => {
                     let n = v.len().min(size as usize / 4);
                     std::ptr::copy_nonoverlapping(
                         v.as_ptr().cast::<u8>(),
@@ -1421,17 +1593,17 @@ pub(crate) fn write_roots(
                         n * 4,
                     );
                 }
-                Root::Va(va) => {
-                    cpu.add(offset as usize).cast::<u64>().write_unaligned(*va);
+                RootRef::Va(va) => {
+                    cpu.add(offset as usize).cast::<u64>().write_unaligned(va);
                     if let Some(used) = used.as_deref_mut()
-                        && let Some(b) = buffer_at(*va)
+                        && let Some(b) = buffer_at(va)
                     {
                         used.push((b, USAGE_READ | USAGE_WRITE));
                     }
                 }
             }
         }
-    }
+    });
 }
 
 /// The bytes a copy between a buffer and a texture of `size` texels takes
@@ -1492,7 +1664,7 @@ fn blocks_copy(
     let Some((staging, at, _)) = batch.arena.take(gpu, len) else {
         return;
     };
-    let mut c = CmdCopyTextureToBuffer {
+    let c = CmdCopyTextureToBuffer {
         base: CmdBase::new(blit::COPY_TEXTURE_TO_BUFFER),
         src: s,
         slice: s_slice,
@@ -1505,12 +1677,12 @@ fn blocks_copy(
         bytes_per_image: image,
     };
     batch.copy(
-        &mut c.base,
+        c,
         || "texture to texture of another block, out".into(),
         Span::texels(s, s_level, s_slice, s_origin, s_size),
         Span::bytes(staging, at, len),
     );
-    let mut c = CmdCopyBufferToTexture {
+    let c = CmdCopyBufferToTexture {
         base: CmdBase::new(blit::COPY_BUFFER_TO_TEXTURE),
         src: staging,
         src_offset: at,
@@ -1523,7 +1695,7 @@ fn blocks_copy(
         origin: origin3(d_origin),
     };
     batch.copy(
-        &mut c.base,
+        c,
         || "texture to texture of another block, in".into(),
         Span::bytes(staging, at, len),
         Span::texels(d, d_level, d_slice, d_origin, d_size),
@@ -1700,7 +1872,7 @@ fn clear_uav(
         }
         let bytes = words[0].to_le_bytes();
         if bytes.iter().all(|&b| b == bytes[0]) {
-            let mut c = CmdFillBuffer {
+            let c = CmdFillBuffer {
                 base: CmdBase::new(blit::FILL_BUFFER),
                 buffer,
                 offset: at,
@@ -1708,7 +1880,7 @@ fn clear_uav(
                 value: bytes[0],
             };
             batch.copy(
-                &mut c.base,
+                c,
                 || "UAV clear".into(),
                 Span::NONE,
                 Span::bytes(buffer, at, len),
@@ -1729,7 +1901,7 @@ fn clear_uav(
         let mut done = 0;
         while done < len {
             let n = piece.min(len - done);
-            let mut c = CmdCopyBuffer {
+            let c = CmdCopyBuffer {
                 base: CmdBase::new(blit::COPY_BUFFER_TO_BUFFER),
                 src: staging,
                 src_offset: staging_at,
@@ -1738,7 +1910,7 @@ fn clear_uav(
                 length: n,
             };
             batch.copy(
-                &mut c.base,
+                c,
                 || "UAV clear".into(),
                 Span::bytes(staging, staging_at, n),
                 Span::bytes(buffer, at + done, n),
@@ -1778,7 +1950,7 @@ fn clear_uav(
         }
     }
     for slice in 0..r.slices {
-        let mut c = CmdCopyBufferToTexture {
+        let c = CmdCopyBufferToTexture {
             base: CmdBase::new(blit::COPY_BUFFER_TO_TEXTURE),
             src: staging,
             src_offset: 0,
@@ -1791,7 +1963,7 @@ fn clear_uav(
             origin: origin3([0; 3]),
         };
         batch.copy(
-            &mut c.base,
+            c,
             || "UAV clear".into(),
             Span::whole(staging),
             Span::texels(r.texture, 0, slice, [0; 3], [w, h, depth]),
@@ -1836,8 +2008,13 @@ impl List {
     }
 
     pub(crate) fn push(&self, cmd: Cmd) {
-        let mut cmds = self.cmds.lock().unwrap_or_else(|e| e.into_inner());
-        std::sync::Arc::make_mut(&mut cmds).push(cmd);
+        let has_geo = matches!(&cmd, Cmd::Pipeline(p) if draw::geometry_of(Some(p)).is_some());
+        let mut rec = self.cmds.lock().unwrap_or_else(|e| e.into_inner());
+        let rec = std::sync::Arc::make_mut(&mut rec);
+        if has_geo {
+            rec.has_geometry = true;
+        }
+        rec.cmds.push(cmd);
     }
 }
 
@@ -1910,5 +2087,54 @@ mod clear_tests {
         );
         assert_eq!(v, 0x3c0 | 0x3c0 << 11 | 0x1e0 << 22);
         assert!(clear_texel(93, 4, &w([0.0; 4]), true).is_none());
+    }
+
+    #[test]
+    fn flat_roots_preserve_order_overwrite_and_reset_cleanly() {
+        let mut roots = Roots::default();
+        roots.set_constants(2, 1, &[0x11, 0x22]);
+        roots.set_va(0, 0x1000);
+        roots.set_constants(65, 0, &[0x33]);
+        roots.set_va(64, 0x2000);
+        // Partial overwrite merges into existing constants at param 2.
+        roots.set_constants(2, 0, &[0xAA]);
+
+        let snapshot = |r: &Roots| -> Vec<(u32, Result<u64, Vec<u32>>)> {
+            let mut out = Vec::new();
+            r.for_each(|p, v| match v {
+                RootRef::Va(va) => out.push((p, Ok(va))),
+                RootRef::Constants(c) => out.push((p, Err(c.to_vec()))),
+            });
+            out
+        };
+        assert_eq!(
+            snapshot(&roots),
+            vec![
+                (0, Ok(0x1000)),
+                (2, Err(vec![0xAA, 0x11, 0x22])),
+                (64, Ok(0x2000)),
+                (65, Err(vec![0x33])),
+            ]
+        );
+
+        // Switching VA -> constants -> VA on the same slot replaces cleanly.
+        roots.set_constants(0, 0, &[7, 8]);
+        roots.set_va(2, 0x3000);
+        assert_eq!(
+            snapshot(&roots),
+            vec![
+                (0, Err(vec![7, 8])),
+                (2, Ok(0x3000)),
+                (64, Ok(0x2000)),
+                (65, Err(vec![0x33])),
+            ]
+        );
+
+        // Clearing forgets all bindings without dropping slot buffers, and a
+        // subsequent constant write does not leak old words.
+        roots.clear();
+        assert!(snapshot(&roots).is_empty());
+        roots.set_constants(0, 1, &[9]);
+        assert_eq!(snapshot(&roots), vec![(0, Err(vec![0, 9]))]);
     }
 }

@@ -20,7 +20,34 @@ pub(crate) struct Cmds {
     kept: Vec<Box<dyn Any>>,
 }
 
+/// Saved position in a [`Cmds`] buffer so a draw that bails out early can
+/// roll back any state commands it already pushed.
+#[derive(Clone, Copy)]
+pub(crate) struct Mark {
+    words: usize,
+    at: usize,
+    kept: usize,
+}
+
 impl Cmds {
+    /// Records the current end of the buffer for a possible [`Cmds::rewind`].
+    #[inline]
+    pub fn mark(&self) -> Mark {
+        Mark {
+            words: self.words.len(),
+            at: self.at.len(),
+            kept: self.kept.len(),
+        }
+    }
+
+    /// Discards commands pushed since `mark`, keeping the buffer's capacity.
+    #[inline]
+    pub fn rewind(&mut self, mark: Mark) {
+        self.words.truncate(mark.words);
+        self.at.truncate(mark.at);
+        self.kept.truncate(mark.kept);
+    }
+
     /// Adds `c` after the others.
     pub fn push<C: Command + 'static>(&mut self, c: C) {
         const {
