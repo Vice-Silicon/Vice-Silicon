@@ -355,6 +355,9 @@ pub(crate) struct Shadow {
     /// ([`NOW_MS`]), for [`release_stale`].
     used: AtomicU64,
     used_ms: AtomicU64,
+    /// Its host buffer is a reserved buffer over tiles, of which the host
+    /// makes no typed views ([`Shadow::set_sparse`]).
+    sparse: AtomicBool,
 }
 
 /// A 16-byte-element host copy of a three-channel 32-bit buffer view. D3DMetal
@@ -837,6 +840,7 @@ impl Shadow {
             sums: Mutex::default(),
             has_sums: AtomicBool::new(false),
             used: AtomicU64::new(crate::queue::presented()),
+            sparse: AtomicBool::new(false),
             used_ms: AtomicU64::new(NOW_MS.load(Ordering::Relaxed)),
         });
         if let Some(base) = marks {
@@ -876,6 +880,7 @@ impl Shadow {
             sums: Mutex::default(),
             has_sums: AtomicBool::new(false),
             used: AtomicU64::new(crate::queue::presented()),
+            sparse: AtomicBool::new(false),
             used_ms: AtomicU64::new(NOW_MS.load(Ordering::Relaxed)),
         });
         if let Some(base) = marks {
@@ -911,6 +916,7 @@ impl Shadow {
             sums: Mutex::default(),
             has_sums: AtomicBool::new(false),
             used: AtomicU64::new(crate::queue::presented()),
+            sparse: AtomicBool::new(false),
             used_ms: AtomicU64::new(NOW_MS.load(Ordering::Relaxed)),
         });
         if let Some(base) = marks {
@@ -952,12 +958,27 @@ impl Shadow {
             sums: Mutex::default(),
             has_sums: AtomicBool::new(false),
             used: AtomicU64::new(crate::queue::presented()),
+            sparse: AtomicBool::new(false),
             used_ms: AtomicU64::new(NOW_MS.load(Ordering::Relaxed)),
         });
         if let Some(base) = marks {
             self::marks().owners.insert(base, Arc::downgrade(&shadow));
         }
         shadow
+    }
+
+    /// Its host buffer is a reserved buffer over tiles (`crate::tiled`,
+    /// `crate::direct`).
+    pub(crate) fn set_sparse(&self) {
+        self.sparse.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the host makes no typed view of this copy's buffer: a
+    /// reserved buffer over tiles on our D3D12 is a Metal placement sparse
+    /// buffer, of which Metal makes no texture buffer. A typed view of it
+    /// reads a copy of its own bytes ([`for_view_of`]).
+    pub(crate) fn no_typed_views(&self) -> bool {
+        self.sparse.load(Ordering::Relaxed)
     }
 
     pub(crate) fn is_aliased(&self) -> bool {
@@ -3314,15 +3335,33 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
 ///
 /// What it found is remembered per thread ([`view_copy_cache_on`]).
 pub(crate) fn for_view(address: u64, len: u64, element: u64) -> Option<(Arc<Shadow>, bool)> {
+    for_view_of(address, len, element, false)
+}
+
+/// [`for_view`] for a view that is typed or not (`typed`). A typed view of
+/// a copy the host makes no typed view of ([`Shadow::no_typed_views`]: a
+/// reserved buffer over tiles) gets a copy of its own bytes, as a view off
+/// its buffer's elements does.
+pub(crate) fn for_view_of(
+    address: u64,
+    len: u64,
+    element: u64,
+    typed: bool,
+) -> Option<(Arc<Shadow>, bool)> {
     let cached = view_copy_cache_on();
     let epoch = if cached { lookup_epoch() } else { 0 };
+    let refused = |copy: &Shadow| typed && copy.no_typed_views();
     if cached
         && let Some(hit) =
             VIEW_COPIES.with(|c| c.borrow_mut().as_mut()?.get(epoch, address, len, element))
+        && !refused(&hit.0)
     {
         return Some(hit);
     }
     let shadow = find(address, len)?;
+    if refused(&shadow) {
+        return Some((exact(address, len, element)?, true));
+    }
     if element == 0 || shadow.offset(address).is_multiple_of(element) {
         if cached {
             remember_view_copy(epoch, address, len, element, &shadow, None);

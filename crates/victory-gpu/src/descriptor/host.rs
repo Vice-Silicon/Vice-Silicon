@@ -4310,7 +4310,11 @@ fn buffer_srv(
     let start = address + buffer.FirstElement * element;
     let bytes = u64::from(buffer.NumElements) * element;
     let view_align = raw_struct.map_or(element, |(align, _)| align);
-    let Some((shadow, own)) = crate::shadow::for_view(start, bytes, view_align) else {
+    let typed = typed_buffer(
+        buffer.StructureByteStride,
+        buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0,
+    );
+    let Some((shadow, own)) = crate::shadow::for_view_of(start, bytes, view_align, typed) else {
         #[cfg(feature = "diagnostics")]
         if REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
             tracing::info!(start = format_args!("{start:#x}"), len, element, count = buffer.NumElements, "refused buffer view: no host copy");
@@ -4485,7 +4489,8 @@ fn buffer_uav(
     let start = address + buffer.FirstElement * element;
     let bytes = u64::from(buffer.NumElements) * element;
     let view_align = raw_struct.map_or(element, |(align, _)| align);
-    let (shadow, own) = crate::shadow::for_view(start, bytes, view_align)?;
+    let typed = typed_buffer(buffer.StructureByteStride, raw);
+    let (shadow, own) = crate::shadow::for_view_of(start, bytes, view_align, typed)?;
     // SAFETY: a live buffer.
     let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {

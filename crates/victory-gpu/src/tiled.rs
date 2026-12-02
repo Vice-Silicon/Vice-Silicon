@@ -386,6 +386,10 @@ fn make_with_tiles(
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let base = start - (first * PAGE) as u64;
     let copy = Shadow::new_aliased(buffer.clone(), start as *mut u8, gpu + base, start, len, base);
+    // A reserved buffer: on our D3D12 a Metal sparse buffer, of which Metal
+    // makes no texture buffer, so typed views of it read copies of their
+    // own (`shadow::for_view_of`).
+    copy.set_sparse();
     {
         let mut list = tiled();
         list.retain(|t| t.copy.strong_count() > 0);
