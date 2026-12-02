@@ -415,7 +415,7 @@ fn with_resources(
                     .iter()
                     .any(|u| u.root == RootType::Table && u.kind == ResourceType::Uav)
         })
-        .map(|p| written_used(p, &used))
+        .map(|p| written_kept(container, p, &used))
         .unwrap_or((Vec::new(), chosen.is_none() && !programs.is_empty()));
     if programs.len() > 1 {
         // Another stage in the container could store through a shared table.
@@ -428,6 +428,76 @@ fn with_resources(
         write_unknown,
         threads,
     })
+}
+
+/// `VICTORY_WRITTEN_CACHE=1` (off by default): [`written_used`]'s answer
+/// for a container is kept beside its translation and read back by later
+/// runs. Worked out again at every start, it is nearly all a warm start's
+/// pipeline workers do: GTA VI's 1,198 compute programs with table UAVs
+/// took 105 s of the 129 s the workers spent on 3,369 pipelines whose
+/// translations, conversions and Metal pipelines were all cached (87 ms a
+/// program, up to 669 ms, the IR built and its resources tracked again
+/// under Rosetta).
+#[cfg(windows)]
+fn written_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_WRITTEN_CACHE");
+        if on {
+            tracing::info!(
+                "VICTORY_WRITTEN_CACHE: which table UAVs a program writes is kept beside its \
+                 translation, not worked out again at every start"
+            );
+        }
+        on
+    })
+}
+
+/// [`written_used`] of `program`, the chosen one of `container`: read from
+/// beside the container's translation if a run before kept it there
+/// ([`written_cache_on`]), else worked out (and kept).
+#[cfg(windows)]
+fn written_kept(
+    container: &[u8],
+    program: &victory_shader::NativeProgram,
+    used: &[victory_shader::UsedResource],
+) -> (Vec<bool>, bool) {
+    /// Bumped when [`written_used`] answers differently for the same
+    /// program (the translator's own changes start a new cache folder).
+    const VERSION: u32 = 1;
+    if !written_cache_on() {
+        return written_used(program, used);
+    }
+    let (bytes, _) = crate::shader_cache::kept("shader.written", VERSION, container, || {
+        let (written, unknown) = written_used(program, used);
+        encode_written(&written, unknown)
+    });
+    // An entry that does not fit this program's resources is not used.
+    decode_written(&bytes, used.len()).unwrap_or_else(|| written_used(program, used))
+}
+
+/// [`written_used`]'s answer as bytes: whether a store is unknown, how many
+/// resources, and a byte each.
+#[cfg(windows)]
+fn encode_written(written: &[bool], unknown: bool) -> Vec<u8> {
+    let mut bytes = vec![u8::from(unknown)];
+    bytes.extend((written.len() as u32).to_le_bytes());
+    bytes.extend(written.iter().map(|&w| u8::from(w)));
+    bytes
+}
+
+/// [`encode_written`] back, for a program of `used` resources (`written`
+/// has one entry each, or none where the tracking failed); `None` for
+/// anything else.
+#[cfg(windows)]
+fn decode_written(bytes: &[u8], used: usize) -> Option<(Vec<bool>, bool)> {
+    let (&unknown, rest) = bytes.split_first()?;
+    let (len, rest) = rest.split_first_chunk::<4>()?;
+    let len = u32::from_le_bytes(*len) as usize;
+    if unknown > 1 || rest.len() != len || len != used || rest.iter().any(|&b| b > 1) {
+        return None;
+    }
+    Some((rest.iter().map(|&b| b == 1).collect(), unknown == 1))
 }
 
 /// Which [`Translated::used`] table UAV descriptors a buffer store or atomic
@@ -1720,6 +1790,45 @@ pub fn wanted_early(key: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// What a run keeps of the write analysis comes back as it was, and an
+    /// entry that does not fit the program's resources is not taken.
+    #[cfg(windows)]
+    #[test]
+    fn the_kept_write_analysis_comes_back_or_not_at_all() {
+        use super::{decode_written, encode_written};
+        for (written, unknown) in [
+            (vec![], false),
+            (vec![], true),
+            (vec![true, false, false, true, true], false),
+            (vec![false; 300], true),
+        ] {
+            let bytes = encode_written(&written, unknown);
+            assert_eq!(
+                decode_written(&bytes, written.len()),
+                Some((written.clone(), unknown))
+            );
+            // Another count of resources, a cut or longer file, other bytes.
+            assert_eq!(decode_written(&bytes, written.len() + 1), None);
+            assert_eq!(
+                decode_written(&bytes[..bytes.len() - 1], written.len()),
+                None
+            );
+            let mut longer = bytes.clone();
+            longer.push(0);
+            assert_eq!(decode_written(&longer, written.len()), None);
+            let mut other = bytes.clone();
+            other[0] = 2;
+            assert_eq!(decode_written(&other, written.len()), None);
+            if let Some(last) = other.last_mut().filter(|_| !written.is_empty()) {
+                *last = 7;
+                other[0] = 0;
+                assert_eq!(decode_written(&other, written.len()), None);
+            }
+        }
+        assert_eq!(decode_written(&[], 0), None);
+        assert_eq!(decode_written(&[0, 1, 0], 0), None);
+    }
     #[cfg(feature = "diagnostics")]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
