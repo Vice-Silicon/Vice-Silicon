@@ -195,3 +195,15 @@ pub unsafe extern "system" fn victory_msc_archive(params: *mut c_void) -> i32 {
 pub unsafe extern "system" fn victory_msc_archived_pipeline(params: *mut c_void) -> i32 {
     call(10, params)
 }
+
+/// Metal 4 placement heaps, placement sparse buffers and their mappings,
+/// unix call 11: `params` is a `TilesParams` (`crates/victorymsc-unix`'s
+/// `tiles`), whose `op` says what to do. 0 on success.
+///
+/// # Safety
+/// `params` points to a `TilesParams` whose Metal objects and arrays are
+/// live.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn victory_msc_tiles(params: *mut c_void) -> i32 {
+    call(11, params)
+}

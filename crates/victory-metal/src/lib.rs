@@ -1073,6 +1073,9 @@ pub struct Msc {
     archived_pipeline: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
     /// Metal libraries compiled from source: `None` from an older victorymsc.
     library_from_source: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+    /// Placement heaps, sparse buffers and their mappings: `None` from an
+    /// older victorymsc.
+    tiles: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
 }
 
 /// A request about the pipeline archive (`crates/victorymsc-unix`'s
@@ -1319,6 +1322,133 @@ impl Default for SizeParams {
     }
 }
 
+/// A request to victorymsc's tiles call (`crates/victorymsc-unix`'s
+/// `tiles::TilesParams`, field for field): see [`Msc::tiles_heap_create`]
+/// and the calls after it.
+#[repr(C)]
+pub struct TilesParams {
+    pub op: u32,
+    pub page: u32,
+    pub device: u64,
+    pub size: u64,
+    pub heap: u64,
+    pub buffer: u64,
+    pub gpu: u64,
+    pub cpu: u64,
+    pub queue: u64,
+    pub cmdbuf: u64,
+    pub event: u64,
+    pub after: u64,
+    pub value: u64,
+    pub timeout_ms: u64,
+    pub ops: *const TileOp,
+    pub op_count: u64,
+    pub unmaps: *const TileUnmap,
+    pub unmap_count: u64,
+    pub error: [u8; 256],
+}
+
+const _: () = assert!(size_of::<TilesParams>() == 392);
+
+impl TilesParams {
+    /// A request for `op` with nothing else filled in.
+    pub fn new(op: u32) -> TilesParams {
+        TilesParams {
+            op,
+            page: 0,
+            device: 0,
+            size: 0,
+            heap: 0,
+            buffer: 0,
+            gpu: 0,
+            cpu: 0,
+            queue: 0,
+            cmdbuf: 0,
+            event: 0,
+            after: 0,
+            value: 0,
+            timeout_ms: 0,
+            ops: std::ptr::null(),
+            op_count: 0,
+            unmaps: std::ptr::null(),
+            unmap_count: 0,
+            error: [0; 256],
+        }
+    }
+}
+
+/// The tiles call's operations ([`TilesParams::op`]).
+pub mod tiles_op {
+    pub const HEAP_CREATE: u32 = 0;
+    pub const HEAP_RELEASE: u32 = 1;
+    pub const BUFFER_CREATE: u32 = 2;
+    pub const BUFFER_RELEASE: u32 = 3;
+    pub const MAP: u32 = 4;
+    pub const MAP_ORDERED: u32 = 5;
+    pub const CMDBUF_SIGNAL: u32 = 6;
+    pub const CMDBUF_WAIT: u32 = 7;
+    pub const WAIT: u32 = 8;
+    pub const EVENT: u32 = 9;
+    pub const QUEUE_RELEASE: u32 = 10;
+}
+
+/// A placement heap of shared memory ([`Msc::tiles_heap_create`]): an
+/// `MTLHeap` of type placement, shared storage, untracked, and one buffer
+/// placed over all of it at offset 0, through which the CPU and the GPU
+/// reach its memory. A placed buffer is a window into that buffer
+/// (`gpu + offset`, `cpu + offset`), never a second Metal buffer over the
+/// same pages (#221).
+#[derive(Clone, Copy, Debug)]
+pub struct TilesHeap {
+    /// `id<MTLHeap>`: what [`TileOp::heap`] names, and what goes into
+    /// residency sets.
+    pub heap: Handle,
+    /// `id<MTLBuffer>` over the whole heap.
+    pub buffer: Handle,
+    /// The heap's memory as the GPU reaches it (`buffer.gpuAddress`).
+    pub gpu: u64,
+    /// The heap's memory as the CPU reaches it (`buffer.contents`).
+    pub cpu: *mut u8,
+    /// Bytes: the size asked for, rounded up to the page.
+    pub size: u64,
+    /// The sparse page in bytes.
+    pub page: u64,
+}
+
+/// A placement sparse buffer ([`Msc::tiles_buffer_create`]): no memory of
+/// its own, its pages are mapped onto heap pages ([`Msc::tiles_map`]).
+#[derive(Clone, Copy, Debug)]
+pub struct TilesBuffer {
+    /// `id<MTLBuffer>`, private storage, untracked.
+    pub buffer: Handle,
+    /// `gpuAddress`.
+    pub gpu: u64,
+    /// Bytes: the length asked for, rounded up to the page.
+    pub len: u64,
+    /// The sparse page in bytes.
+    pub page: u64,
+}
+
+/// `count` pages of a sparse buffer from `buffer_page` on, mapped onto as
+/// many pages of `heap` ([`TilesHeap::heap`]) from `heap_page` on.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileOp {
+    pub buffer_page: u64,
+    pub heap: Handle,
+    pub heap_page: u64,
+    pub count: u64,
+}
+
+/// `count` pages of a sparse buffer from `buffer_page` on, unmapped (they
+/// read zero after it).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileUnmap {
+    pub buffer_page: u64,
+    pub count: u64,
+}
+
 /// A request to victorymsc's debugging call (`crates/victorymsc-unix`'s
 /// `DebugParams`, field for field).
 #[repr(C)]
@@ -1408,6 +1538,7 @@ impl Msc {
                         archive: optional(c"victory_msc_archive"),
                         archived_pipeline: optional(c"victory_msc_archived_pipeline"),
                         library_from_source: optional(c"victory_msc_library_from_source"),
+                        tiles: optional(c"victory_msc_tiles"),
                     })
                 }
             })
@@ -1813,5 +1944,258 @@ impl Msc {
             return Err(String::from_utf8_lossy(&p.error[..end]).into_owned());
         }
         Ok(p.library)
+    }
+
+    /// Whether this victorymsc has the tiles call ([`Msc::tiles_heap_create`]
+    /// and the calls after it).
+    pub fn has_tiles(&self) -> bool {
+        self.tiles.is_some()
+    }
+
+    /// Runs the tiles request `p`.
+    ///
+    /// # Safety
+    /// `p`'s Metal objects are live and of the kinds its op takes, and its
+    /// arrays hold as many as their counts say.
+    pub unsafe fn tiles(&self, p: &mut TilesParams) -> Result<(), String> {
+        let Some(f) = self.tiles else {
+            return Err("this victorymsc has no tiles call".into());
+        };
+        // SAFETY: by the caller; the block outlives the call.
+        if unsafe { f((&raw mut *p).cast()) } != 0 {
+            let end = p
+                .error
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(p.error.len());
+            return Err(String::from_utf8_lossy(&p.error[..end]).into_owned());
+        }
+        Ok(())
+    }
+
+    /// A placement heap of `size` bytes (rounded up to `page`, 16, 64 or
+    /// 256 KiB) on `device`, and the buffer over it ([`TilesHeap`]).
+    ///
+    /// # Safety
+    /// `device` is a live Metal device.
+    pub unsafe fn tiles_heap_create(
+        &self,
+        device: Handle,
+        size: u64,
+        page: u64,
+    ) -> Result<TilesHeap, String> {
+        let mut p = TilesParams::new(tiles_op::HEAP_CREATE);
+        p.device = device;
+        p.size = size;
+        p.page = u32::try_from(page).map_err(|_| format!("a sparse page of {page} bytes"))?;
+        // SAFETY: by the caller.
+        unsafe { self.tiles(&mut p) }?;
+        Ok(TilesHeap {
+            heap: p.heap,
+            buffer: p.buffer,
+            gpu: p.gpu,
+            cpu: p.cpu as *mut u8,
+            size: p.size,
+            page,
+        })
+    }
+
+    /// The CPU address of the heap's memory.
+    pub fn tiles_heap_cpu(&self, heap: &TilesHeap) -> *mut u8 {
+        heap.cpu
+    }
+
+    /// Releases the heap and the buffer over it (a mapping in flight keeps
+    /// the heap until it is done).
+    ///
+    /// # Safety
+    /// `heap` came from [`Msc::tiles_heap_create`] and is released once.
+    pub unsafe fn tiles_heap_release(&self, heap: &TilesHeap) {
+        let mut p = TilesParams::new(tiles_op::HEAP_RELEASE);
+        p.heap = heap.heap;
+        p.buffer = heap.buffer;
+        // SAFETY: by the caller.
+        let _ = unsafe { self.tiles(&mut p) };
+    }
+
+    /// A placement sparse buffer of `len` bytes (rounded up to `page`) on
+    /// `device`, with nothing mapped (it reads zero).
+    ///
+    /// # Safety
+    /// `device` is a live Metal device.
+    pub unsafe fn tiles_buffer_create(
+        &self,
+        device: Handle,
+        len: u64,
+        page: u64,
+    ) -> Result<TilesBuffer, String> {
+        let mut p = TilesParams::new(tiles_op::BUFFER_CREATE);
+        p.device = device;
+        p.size = len;
+        p.page = u32::try_from(page).map_err(|_| format!("a sparse page of {page} bytes"))?;
+        // SAFETY: by the caller.
+        unsafe { self.tiles(&mut p) }?;
+        Ok(TilesBuffer {
+            buffer: p.buffer,
+            gpu: p.gpu,
+            len: p.size,
+            page,
+        })
+    }
+
+    /// The GPU address of the sparse buffer.
+    pub fn tiles_buffer_gpu(&self, buffer: &TilesBuffer) -> u64 {
+        buffer.gpu
+    }
+
+    /// Releases the sparse buffer (a mapping in flight keeps it until it is
+    /// done).
+    ///
+    /// # Safety
+    /// `buffer` came from [`Msc::tiles_buffer_create`] and is released once.
+    pub unsafe fn tiles_buffer_release(&self, buffer: &TilesBuffer) {
+        let mut p = TilesParams::new(tiles_op::BUFFER_RELEASE);
+        p.buffer = buffer.buffer;
+        // SAFETY: by the caller.
+        let _ = unsafe { self.tiles(&mut p) };
+    }
+
+    fn map_params(
+        op: u32,
+        queue: Handle,
+        buffer: Handle,
+        ops: &[TileOp],
+        unmap: &[TileUnmap],
+    ) -> TilesParams {
+        let mut p = TilesParams::new(op);
+        p.queue = queue;
+        p.buffer = buffer;
+        p.ops = ops.as_ptr();
+        p.op_count = ops.len() as u64;
+        p.unmaps = unmap.as_ptr();
+        p.unmap_count = unmap.len() as u64;
+        p
+    }
+
+    /// Maps pages of the sparse `buffer` ([`TilesBuffer::buffer`]): `unmap`
+    /// first (those pages read zero after it), then `ops` in order, on the
+    /// MTL4 queue that goes with our `queue`, ordered against it by a
+    /// command buffer this call commits on `queue`: everything committed to
+    /// `queue` before the call completes before the mapping changes, and
+    /// everything committed after it sees the new mapping. Nothing waits on
+    /// the CPU; the mapping keeps the buffer and the heaps it names until
+    /// it is done. The value it signals on `queue`'s event comes back
+    /// ([`Msc::tiles_wait`]).
+    ///
+    /// # Safety
+    /// `queue` is a live command queue of ours and `buffer`, the heaps in
+    /// `ops` live objects of [`Msc::tiles_buffer_create`] and
+    /// [`Msc::tiles_heap_create`].
+    pub unsafe fn tiles_map(
+        &self,
+        queue: Handle,
+        buffer: Handle,
+        ops: &[TileOp],
+        unmap: &[TileUnmap],
+    ) -> Result<u64, String> {
+        let mut p = Self::map_params(tiles_op::MAP, queue, buffer, ops, unmap);
+        // SAFETY: by the caller; the arrays outlive the call.
+        unsafe { self.tiles(&mut p) }?;
+        Ok(p.value)
+    }
+
+    /// As [`Msc::tiles_map`], ordered by the caller instead: nothing is
+    /// committed on `queue`; the MTL4 queue waits until `queue`'s event
+    /// reaches `after` (0: no wait), maps, and signals `signal` (above
+    /// `after`). The caller's command buffers signal `after`
+    /// ([`Msc::tiles_cmdbuf_signal`]) where every earlier piece of work
+    /// that reaches the remapped pages has COMPLETED (command buffers of a
+    /// queue may overlap: a signal merely encoded after a read is not
+    /// enough), and wait for `signal` ([`Msc::tiles_cmdbuf_wait`]) before
+    /// the work after the mapping. Values grow strictly in GPU order.
+    ///
+    /// # Safety
+    /// As [`Msc::tiles_map`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn tiles_map_ordered(
+        &self,
+        queue: Handle,
+        buffer: Handle,
+        ops: &[TileOp],
+        unmap: &[TileUnmap],
+        after: u64,
+        signal: u64,
+    ) -> Result<(), String> {
+        let mut p = Self::map_params(tiles_op::MAP_ORDERED, queue, buffer, ops, unmap);
+        p.after = after;
+        p.value = signal;
+        // SAFETY: by the caller; the arrays outlive the call.
+        unsafe { self.tiles(&mut p) }
+    }
+
+    /// Encodes a signal of `value` on the tiles event of `cmdbuf`'s queue
+    /// into our command buffer `cmdbuf` (no encoder open).
+    ///
+    /// # Safety
+    /// `cmdbuf` is a live, uncommitted command buffer of ours with no
+    /// encoder open.
+    pub unsafe fn tiles_cmdbuf_signal(&self, cmdbuf: Handle, value: u64) -> Result<(), String> {
+        let mut p = TilesParams::new(tiles_op::CMDBUF_SIGNAL);
+        p.cmdbuf = cmdbuf;
+        p.value = value;
+        // SAFETY: by the caller.
+        unsafe { self.tiles(&mut p) }
+    }
+
+    /// Encodes a wait for `value` on the tiles event of `cmdbuf`'s queue
+    /// into our command buffer `cmdbuf` (no encoder open).
+    ///
+    /// # Safety
+    /// As [`Msc::tiles_cmdbuf_signal`].
+    pub unsafe fn tiles_cmdbuf_wait(&self, cmdbuf: Handle, value: u64) -> Result<(), String> {
+        let mut p = TilesParams::new(tiles_op::CMDBUF_WAIT);
+        p.cmdbuf = cmdbuf;
+        p.value = value;
+        // SAFETY: by the caller.
+        unsafe { self.tiles(&mut p) }
+    }
+
+    /// Waits on the CPU, up to `timeout_ms`, for `queue`'s tiles event to
+    /// reach `value`: whether it did.
+    ///
+    /// # Safety
+    /// `queue` is a live command queue of ours.
+    pub unsafe fn tiles_wait(&self, queue: Handle, value: u64, timeout_ms: u64) -> bool {
+        let mut p = TilesParams::new(tiles_op::WAIT);
+        p.queue = queue;
+        p.value = value;
+        p.timeout_ms = timeout_ms;
+        // SAFETY: by the caller.
+        unsafe { self.tiles(&mut p) }.is_ok()
+    }
+
+    /// `queue`'s tiles event (`id<MTLSharedEvent>`) and its signalled value.
+    ///
+    /// # Safety
+    /// `queue` is a live command queue of ours.
+    pub unsafe fn tiles_event(&self, queue: Handle) -> Result<(Handle, u64), String> {
+        let mut p = TilesParams::new(tiles_op::EVENT);
+        p.queue = queue;
+        // SAFETY: by the caller.
+        unsafe { self.tiles(&mut p) }?;
+        Ok((p.event, p.value))
+    }
+
+    /// Lets go of what goes with `queue` here (its MTL4 queue and event,
+    /// what mappings in flight keep), after waiting up to 5 s for its last
+    /// mapping. Before `queue` itself goes.
+    ///
+    /// # Safety
+    /// `queue` maps no more.
+    pub unsafe fn tiles_queue_release(&self, queue: Handle) {
+        let mut p = TilesParams::new(tiles_op::QUEUE_RELEASE);
+        p.queue = queue;
+        // SAFETY: by the caller.
+        let _ = unsafe { self.tiles(&mut p) };
     }
 }
