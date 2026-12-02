@@ -768,6 +768,15 @@ pub(crate) fn adapter_luid() -> LUID {
     })
 }
 
+/// Tile mappings (`UpdateTileMappings`, `CopyTileMappings`) whose command
+/// buffers are done since the last call: how many, the milliseconds each was
+/// at the head of our queue on average and at most, and how many took
+/// `VICTORY_D3D12_TILES_SLOW_MS` (100) or more, each of which was told
+/// (`tiles::reserved::trace`). For tests and reports.
+pub fn tile_mapping_times() -> (u64, f64, f64, u64) {
+    tiles::reserved::trace::times()
+}
+
 /// Committed buffers taken again from the pool so far
 /// (`VICTORY_D3D12_BUFFER_POOL`). For tests.
 pub fn buffers_taken_again() -> u64 {

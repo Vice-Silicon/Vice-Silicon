@@ -1390,6 +1390,9 @@ pub mod tiles_op {
     pub const WAIT: u32 = 8;
     pub const EVENT: u32 = 9;
     pub const QUEUE_RELEASE: u32 = 10;
+    /// As `WAIT`, with kicks while the event is late (a victorymsc that
+    /// has it; one that does not fails with "an unknown tiles op").
+    pub const WAIT_KICKED: u32 = 11;
 }
 
 /// A placement heap of shared memory ([`Msc::tiles_heap_create`]): an
@@ -2172,6 +2175,34 @@ impl Msc {
         p.timeout_ms = timeout_ms;
         // SAFETY: by the caller.
         unsafe { self.tiles(&mut p) }.is_ok()
+    }
+
+    /// As [`Msc::tiles_wait`], and while the event is late (below `value`
+    /// after `patience_ms`) victorymsc tries the `kicks` it names (bits:
+    /// 1 an empty command buffer on `queue`, 2 an empty MTL4 command buffer
+    /// on the MTL4 queue, 4 a page mapped on a second MTL4 queue, 8 the
+    /// late mapping made again there) and tells on stderr what each did.
+    /// `Err` says why: the event stayed below, or this victorymsc has no
+    /// such call ("an unknown tiles op").
+    ///
+    /// # Safety
+    /// `queue` is a live command queue of ours.
+    pub unsafe fn tiles_wait_kicked(
+        &self,
+        queue: Handle,
+        value: u64,
+        timeout_ms: u64,
+        patience_ms: u64,
+        kicks: u64,
+    ) -> Result<(), String> {
+        let mut p = TilesParams::new(tiles_op::WAIT_KICKED);
+        p.queue = queue;
+        p.value = value;
+        p.timeout_ms = timeout_ms;
+        p.after = patience_ms;
+        p.size = kicks;
+        // SAFETY: by the caller.
+        unsafe { self.tiles(&mut p) }
     }
 
     /// `queue`'s tiles event (`id<MTLSharedEvent>`) and its signalled value.

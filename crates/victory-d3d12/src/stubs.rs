@@ -957,6 +957,11 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
         if let Ok(fence) = pfence.ok() {
             submit::queue_wait(std::ptr::from_ref(self) as usize, fence, value);
         }
+        // `VICTORY_D3D12_WAIT_BOUNDARY=1`: an event boundary there, for
+        // work that reaches one heap tile through two addresses.
+        if tiles::reserved::wait_boundary() {
+            tiles::reserved::boundary(std::ptr::from_ref(self) as usize);
+        }
         Ok(())
     }
     fn GetTimestampFrequency(&self) -> windows_core::Result<u64> {

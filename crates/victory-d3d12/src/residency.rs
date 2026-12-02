@@ -55,6 +55,139 @@ pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
 
+/// Keeps the set as it is while the caller holds what comes back: no
+/// commit of it is made or under way meanwhile, on any thread (additions
+/// wait, a removal and the release behind it too). For a tile mapping in
+/// flight (`tiles::reserved`): the kernel made neither a commit of the set
+/// nor the mapping of a sparse buffer in the set while the other was
+/// pending, for seconds (a sample taken in a game: this thread in
+/// `-[IOGPUMetalResidencySet commit]` and the MTL4 queue in
+/// `IOGPUCommandQueueSubmitCommandBuffers` for all of it, while a page of a
+/// sparse buffer outside the set mapped in 4 ms).
+pub(crate) fn hold() -> impl Sized {
+    if own_set() {
+        let t = tiles();
+        if !t.failed {
+            return t;
+        }
+    }
+    state()
+}
+
+/// A second set on the queue for what tile mappings name: the placement
+/// heaps and the sparse buffers ([`add_tiles`]). The kernel made neither a
+/// commit of the one set nor the mapping of a sparse buffer in it while
+/// the other was pending, for seconds at a time ([`hold`]), and the one set
+/// is committed for every resource the title makes or frees. This one
+/// changes only when a heap or a sparse buffer comes or goes, and only it
+/// is kept still while a mapping is in flight.
+static TILES: Mutex<State> = Mutex::new(State {
+    set: 0,
+    pending: Vec::new(),
+    failed: false,
+    retired: Vec::new(),
+    aliases: Vec::new(),
+});
+
+fn tiles() -> std::sync::MutexGuard<'static, State> {
+    TILES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether heaps and sparse buffers have the set of their own
+/// (`VICTORY_D3D12_TILES_OWN_SET`, on unless 0; only tiles reach it).
+fn own_set() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_D3D12_TILES_OWN_SET").map_or(true, |v| v != "0"))
+}
+
+/// A placement heap or a sparse buffer `h` joins its set ([`TILES`]) at the
+/// next submission or mapping; the one set where that set could not be
+/// made.
+pub(crate) fn add_tiles(h: Handle) {
+    if h == 0 {
+        return;
+    }
+    if own_set() {
+        let mut t = tiles();
+        if !t.failed {
+            t.pending.push(h);
+            return;
+        }
+    }
+    add(h);
+}
+
+/// `h` of [`add_tiles`] leaves its set as [`leave`] has it leave the one
+/// set: once the work sent before is done, kept alive until then.
+pub(crate) fn leave_tiles(gpu: &Gpu, h: Handle) {
+    if h == 0 {
+        return;
+    }
+    if own_set() {
+        let mut t = tiles();
+        if !t.failed {
+            let was_pending = match t.pending.iter().position(|&p| p == h) {
+                Some(i) => {
+                    t.pending.swap_remove(i);
+                    true
+                }
+                None => false,
+            };
+            let in_set = t.set != 0 && !was_pending;
+            match submit::ticket() {
+                // Still pending: no work reached it (every mapping and
+                // submission adds what is pending first).
+                Some(ticket) if !was_pending => {
+                    // SAFETY: our live object; [`flush`] drops this
+                    // reference.
+                    unsafe { (gpu.wm.NSObject_retain)(h) };
+                    t.retired.push((h, in_set, ticket));
+                }
+                _ => {
+                    if in_set {
+                        apply(gpu, &mut t, &[h], false);
+                    }
+                }
+            }
+            return;
+        }
+    }
+    leave(gpu, h);
+}
+
+/// Adds what is pending to the tiles' set ([`TILES`]), and takes out and
+/// lets go of what no work still uses (the work up to `done`).
+fn flush_tiles(gpu: &Gpu, done: u64) {
+    if !own_set() {
+        return;
+    }
+    let mut t = tiles();
+    if t.failed || (t.pending.is_empty() && !t.retired.iter().any(|r| r.2 <= done)) {
+        return;
+    }
+    let mut remove = Vec::new();
+    let mut gone = Vec::new();
+    t.retired.retain(|&(h, in_set, ticket)| {
+        if ticket > done {
+            return true;
+        }
+        if in_set {
+            remove.push(h);
+        }
+        gone.push(h);
+        false
+    });
+    if !t.pending.is_empty() || !remove.is_empty() {
+        apply(gpu, &mut t, &remove, false);
+    }
+    drop(t);
+    for h in gone {
+        // SAFETY: the reference [`leave_tiles`] took, out of the set and of
+        // any work.
+        unsafe { (gpu.wm.NSObject_release)(h) };
+    }
+}
+
 /// `h` joins the set at the next submission.
 pub(crate) fn add(h: Handle) {
     if h != 0 {
@@ -86,7 +219,7 @@ pub(crate) fn release(gpu: &Gpu, h: Handle) {
         Some(t) if !(was_pending && active) => s.retired.push((h, in_set, t)),
         _ => {
             if in_set {
-                apply(gpu, &mut s, &[h]);
+                apply(gpu, &mut s, &[h], true);
             }
             drop(s);
             // SAFETY: our object, released once, out of the set and of any
@@ -135,6 +268,7 @@ pub(crate) fn drain(gpu: &Gpu) {
 
 fn flush_inner(gpu: &Gpu, force_remove: bool) {
     let done = submit::done_ticket();
+    flush_tiles(gpu, done);
     let mut s = state();
     let needs_add = !s.failed && (s.set == 0 || !s.pending.is_empty());
     let mut ready_in_set = 0usize;
@@ -174,7 +308,7 @@ fn flush_inner(gpu: &Gpu, force_remove: bool) {
     }
 
     if !s.failed && (needs_add || !remove.is_empty()) {
-        apply(gpu, &mut s, &remove);
+        apply(gpu, &mut s, &remove, true);
     }
 
     // Aliases must only be freed after the buffers over them have been
@@ -202,17 +336,53 @@ fn flush_inner(gpu: &Gpu, force_remove: bool) {
     }
 }
 
-fn apply(gpu: &Gpu, s: &mut State, remove: &[Handle]) {
+/// Commits of a residency set that took this long are told (the first 200).
+const SLOW_COMMIT_MS: u128 = 50;
+
+/// Commits `s`'s pending additions and `remove` to its set: the one set
+/// (`main`) or the tiles' ([`TILES`]), made first if need be.
+fn apply(gpu: &Gpu, s: &mut State, remove: &[Handle], main: bool) {
     let Some(msc) = gpu.msc else {
         s.failed = true;
-        ACTIVE.store(false, Ordering::Release);
+        if main {
+            ACTIVE.store(false, Ordering::Release);
+        } else {
+            let add = std::mem::take(&mut s.pending);
+            state().pending.extend(add);
+        }
         return;
     };
     let add = std::mem::take(&mut s.pending);
     let first = s.set == 0;
+    let started = std::time::Instant::now();
     // SAFETY: our device, queue and set; the allocations are live (a
     // removal comes before its release).
     let done = unsafe { msc.residency(gpu.device, gpu.queue, &mut s.set, &add, remove) };
+    let took = started.elapsed();
+    if took.as_millis() >= SLOW_COMMIT_MS {
+        static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if TOLD.fetch_add(1, Ordering::Relaxed) < 200 {
+            eprintln!(
+                "victory-d3d12: a commit of {} residency set took {:.1} ms ({} added, {} removed)",
+                if main { "the" } else { "the tiles'" },
+                took.as_secs_f64() * 1e3,
+                add.len(),
+                remove.len()
+            );
+        }
+    }
+    if !main {
+        if let Err(why) = done {
+            // Only the making of the set fails: what it was to hold joins
+            // the one set instead, as does what comes later.
+            eprintln!(
+                "victory-d3d12: no residency set for heaps and sparse buffers ({why}); they join the one set"
+            );
+            s.failed = true;
+            state().pending.extend(add);
+        }
+        return;
+    }
     if first && done.is_ok() {
         tracing::info!("victory-d3d12: allocations resident through a residency set");
         eprintln!("victory-d3d12: allocations resident through a residency set");
