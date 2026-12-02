@@ -9735,6 +9735,7 @@ impl Meter {
             crate::shadow::log_refreshed(report_frames);
             log_in_place_whole(report_frames);
             crate::tiled::log_made(report_frames);
+            crate::descriptor::host::log_typed_raw(report_frames);
             crate::alias::log_unaliased();
             {
                 let k = COPY_KINDS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));

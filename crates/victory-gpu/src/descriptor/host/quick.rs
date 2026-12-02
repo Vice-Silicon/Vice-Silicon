@@ -167,6 +167,11 @@ pub(super) fn resolve(view: &View) -> Option<ResolvedBuffer> {
     let start = address.checked_add(first_elem.checked_mul(element)?)?;
     let len = u64::from(count).checked_mul(element)?;
 
+    // A typed view made raw (`VICTORY_TYPED_AS_RAW`): the standard path's
+    // (`buffer_srv`).
+    if struct_stride == 0 && !raw && victory_shader::emit::typed_as_raw() {
+        return None;
+    }
     let raw_struct = raw_structured_srv_align(struct_stride, count, desc.Format.0);
     if struct_stride > 0 && raw_structured() && raw_struct.is_none() {
         // Fall back to `buffer_srv` for unaligned structured views and their warning.
@@ -542,16 +547,18 @@ mod tests {
         crate::descriptor::create_srv(null, buf, &[62, 1, 0x1688, 0, 0, 0, 0, 0, 0, 0], at(16));
         // 17..32: empty slots.
 
-        // Verify quick::resolve classification explicitly.
+        // Verify quick::resolve classification explicitly. (Typed views
+        // made raw, `VICTORY_TYPED_AS_RAW`, take the standard path.)
+        let typed = !victory_shader::emit::typed_as_raw();
         for (slot, want_quick) in [
-            (0, true),
-            (3, true),
+            (0, typed),
+            (3, typed),
             (4, true),
             (6, true),
             (7, true),
             (9, false),
-            (10, true),
-            (12, true),
+            (10, typed),
+            (12, typed),
             (13, false),
             (14, false),
             (15, false),
@@ -609,7 +616,8 @@ mod tests {
             standard.widened_buffers().len(),
             "widened buffer count mismatch"
         );
-        if crate::under_wine() {
+        // (Made raw, three-channel views have no widened copies.)
+        if crate::under_wine() && typed {
             assert_eq!(
                 quick.widened_buffers().len(),
                 2,
@@ -683,6 +691,11 @@ mod tests {
     /// duplicate template slot.
     #[test]
     fn quick_sync_gpu_reads_match_standard_for_cbv_typed_structured_placed_and_widened_srvs() {
+        // (Typed views made raw are read by translated shaders only:
+        // this test's own typed shader reads nothing through one.)
+        if victory_shader::emit::typed_as_raw() {
+            return;
+        }
         // Placed-texture slots stay null until read (`0`), as this test expects;
         // the default `keep` would make one at once when a host texture exists.
         let _placed = crate::descriptor::host::tests::PlacedAtOnceGuard::set(crate::descriptor::host::PlacedAtOnce::Off);
