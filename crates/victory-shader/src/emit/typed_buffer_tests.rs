@@ -56,7 +56,7 @@ const ROUND_TRIP_WAVE32: &[u32] = &[
     0xBF81_0000, // s_endpgm
 ];
 
-fn lowered() -> lower::Lowered {
+pub(super) fn lowered() -> lower::Lowered {
     let range = |kind, slot| UsedResource {
         kind,
         root: RootType::Table,
@@ -128,7 +128,7 @@ fn lowered() -> lower::Lowered {
 }
 
 #[cfg(windows)]
-fn shader() -> HostShader {
+pub(super) fn shader() -> HostShader {
     let lowered = lowered();
     HostShader {
         stage: HwStage::Cs,

@@ -973,3 +973,153 @@ fn d16_x_loads_read_r16_uint_and_r16_float_views() {
         }
     }
 }
+
+/// The d16 accesses with typed views made raw (`VICTORY_TYPED_AS_RAW`):
+/// 16-bit float and integer channels move as their bits (NaN patterns and
+/// denormals too, through a float view as well), from views that start
+/// inside a dword; a normalised view converts as the console does.
+#[test]
+fn d16_accesses_move_bits_through_typed_views_made_raw() {
+    use super::host::view_strides;
+    use super::typed_raw::with_typed_as_raw;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16_SINT, DXGI_FORMAT_R16G16B16A16_SINT,
+    };
+    let round_trip = with_typed_as_raw(true, || {
+        build(
+            D16_ROUND_TRIP_WAVE32,
+            vec![
+                param(RootType::Table, 0),
+                param(RootType::Table, 1),
+                param(RootType::Table, 2),
+            ],
+            vec![
+                entry(ResourceType::Uav, 4, 0),
+                entry(ResourceType::Srv, 4, 1),
+                entry(ResourceType::Uav, 4, 2),
+            ],
+            32,
+        )
+    });
+    assert!(round_trip.half_views.is_empty());
+    let bits: Vec<u32> = (0..32u32)
+        .flat_map(|l| {
+            [
+                (0x8000 | l) | (0x7C01 + l) << 16,
+                (1 + l) | (0xFFFF - l) << 16,
+            ]
+        })
+        .collect();
+    for format in [
+        DXGI_FORMAT_R16G16B16A16_UINT,
+        DXGI_FORMAT_R16G16B16A16_SINT,
+        DXGI_FORMAT_R16G16B16A16_FLOAT,
+    ] {
+        // 32 elements from the buffer's third.
+        let views = [
+            View::TypedAt {
+                data: &[0x5A5A_5A5A; 72],
+                format,
+                bytes: 8,
+                first: 3,
+                count: 32,
+                uav: true,
+                raw: true,
+            },
+            View::Buffer {
+                data: &bits,
+                stride: Stride::Raw,
+            },
+            View::RawUav(64),
+        ];
+        for (label, words) in run_tables(&round_trip, &views, view_strides(&views)) {
+            assert_eq!(
+                words[0][6..70],
+                bits,
+                "{label} {format:?}: the typed view's bytes"
+            );
+            assert!(
+                words[0][..6]
+                    .iter()
+                    .chain(&words[0][70..])
+                    .all(|&w| w == 0x5A5A_5A5A),
+                "{label} {format:?}: outside"
+            );
+            assert_eq!(words[1], bits, "{label} {format:?}: what the loads read");
+        }
+    }
+    // Halves through a normalised view: 0 and 1 are its ends.
+    let ends: Vec<u32> = (0..32u32)
+        .flat_map(|l| {
+            [
+                if l % 2 == 0 { 0x3C00_0000 } else { 0x0000_3C00 },
+                0x3C00_3C00,
+            ]
+        })
+        .collect();
+    let views = [
+        View::TypedAt {
+            data: &[0; 32],
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            bytes: 4,
+            first: 0,
+            count: 32,
+            uav: true,
+            raw: true,
+        },
+        View::Buffer {
+            data: &ends,
+            stride: Stride::Raw,
+        },
+        View::RawUav(64),
+    ];
+    for (label, words) in run_tables(&round_trip, &views, view_strides(&views)) {
+        let want: Vec<u32> = (0..32u32)
+            .map(|l| if l % 2 == 0 { 0xFFFF_FF00 } else { 0xFFFF_00FF })
+            .collect();
+        assert_eq!(words[0], want, "{label}: the normalised view's bytes");
+        assert_eq!(words[1], ends, "{label}: the halves read back");
+    }
+    let load = with_typed_as_raw(true, || {
+        build(
+            D16_X_LOAD_WAVE32,
+            vec![param(RootType::Table, 0), param(RootType::Table, 1)],
+            vec![
+                entry(ResourceType::Srv, 4, 0),
+                entry(ResourceType::Uav, 4, 1),
+            ],
+            32,
+        )
+    });
+    let pack = |h: &dyn Fn(u32) -> u32| -> Vec<u32> {
+        (0..20u32).map(|k| h(2 * k) | h(2 * k + 1) << 16).collect()
+    };
+    let pattern = |l: u32| (0x7C01 + 97 * l) & 0xFFFF;
+    for format in [
+        DXGI_FORMAT_R16_UINT,
+        DXGI_FORMAT_R16_SINT,
+        DXGI_FORMAT_R16_FLOAT,
+    ] {
+        // 30 elements from the third (inside a dword): lanes 30 and 31
+        // read outside the view.
+        let data = pack(&pattern);
+        let views = [
+            View::TypedAt {
+                data: &data,
+                format,
+                bytes: 2,
+                first: 3,
+                count: 30,
+                uav: false,
+                raw: true,
+            },
+            View::RawUav(32),
+        ];
+        let want: Vec<u32> = (0..32)
+            .map(|l| if l < 30 { pattern(l + 3) } else { 0 })
+            .collect();
+        for (label, words) in run_tables(&load, &views, view_strides(&views)) {
+            assert_eq!(words[0], want, "{label} {format:?}");
+        }
+    }
+}

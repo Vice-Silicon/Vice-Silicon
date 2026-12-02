@@ -612,7 +612,12 @@ impl Shader {
         // Unordered typed, raw and structured buffers (kinds 10-12), and
         // typed buffers read (their format kind, `Lower::view_word`).
         let kind = props.0 & 0xFF;
-        if !sampler && (kind == 10 || props.0 & 0x1000 != 0 && (11..=12).contains(&kind)) {
+        // With typed views made raw, raw buffers read too (a typed view's
+        // word, `lower::typed_raw`).
+        let typed_raw = kind == 11 && super::typed_raw::typed_as_raw();
+        if !sampler
+            && (kind == 10 || typed_raw || props.0 & 0x1000 != 0 && (11..=12).contains(&kind))
+        {
             self.view_index.insert(h, index);
         }
         // Texture shader views (kinds 1-9).

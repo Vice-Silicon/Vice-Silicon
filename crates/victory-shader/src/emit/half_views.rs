@@ -8,8 +8,7 @@ use std::collections::{BTreeSet, HashSet};
 use super::super::bitcode::{Attr, Bin, Term, V, pred};
 use super::{
     Fields, Inst, Lower, Operand, Reg, Role, RootType, Site, Source, TYPED_F32_PROPS,
-    TYPED_I32_PROPS, TYPED_U32_PROPS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES,
-    Value, Why,
+    TYPED_I32_PROPS, TYPED_U32_PROPS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDES, Value, Why,
 };
 
 impl<'a> Lower<'a> {
@@ -171,7 +170,7 @@ impl<'a> Lower<'a> {
     /// view-stride table (`t`[`VIEW_STRIDES`]).
     pub(super) fn stride_at(&mut self, index: V) -> V {
         let word = self.view_word(index);
-        let bits = self.s.m.i32(VIEW_STRIDE_BITS);
+        let bits = self.s.m.i32(Self::stride_bits());
         self.s.m.bin(self.cur, Bin::And, word, bits)
     }
 
