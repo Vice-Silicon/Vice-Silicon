@@ -1636,9 +1636,32 @@ impl HostHeap {
     /// Makes again the slots [`HostHeap::sync_slots_bytes_gathered`]
     /// gathered (title slot `i` at `start + i * step`), in one batch, and
     /// empties `gathered`.
+    #[cfg(test)]
     pub(crate) fn make_gathered(&self, gathered: &mut Vec<(u32, [u32; 3])>, start: u64, step: u64) {
+        self.make_gathered_with_gpu(gathered, start, step, None);
+    }
+
+    /// Like [`HostHeap::make_gathered`], additionally offloading aliased
+    /// constant buffer view records (`kind == 1`) to `VictoryTranslateHeapAhead`
+    /// when `VICTORY_GPU_HEAPS=1` and `records_gpu` is available.
+    pub(crate) fn make_gathered_with_gpu(
+        &self,
+        gathered: &mut Vec<(u32, [u32; 3])>,
+        start: u64,
+        step: u64,
+        records_gpu: Option<u64>,
+    ) {
         if gathered.is_empty() {
             return;
+        }
+        if let Some(records_gpu) = records_gpu
+            && !self.sampler
+            && crate::descriptor::gpu::enabled()
+        {
+            self.translate_gpu_constants(gathered, records_gpu, start, step);
+            if gathered.is_empty() {
+                return;
+            }
         }
         let at = |i: u32| start + u64::from(i) * step;
         if quick::on() && !self.sampler {
@@ -1647,6 +1670,152 @@ impl HostHeap {
             self.mirror_synced_batch::<false>(gathered, at);
         }
         gathered.clear();
+    }
+
+    /// Offloads aliased inline CBV slots (`kind == 1`) from `gathered` to the
+    /// GPU via `VictoryTranslateHeapAhead` (`MODE_CONSTANTS_ONLY`), updating
+    /// `strides` (`= 4`), `marks`, `addresses`, `kept`, `viewed`, and
+    /// `made`/`synced`/`ready`/`made_nonzero` so the CPU skips descriptor
+    /// creation and copies for those slots.
+    fn translate_gpu_constants(
+        &self,
+        gathered: &mut Vec<(u32, [u32; 3])>,
+        records_gpu: u64,
+        start: u64,
+        step: u64,
+    ) {
+        use crate::descriptor::gpu;
+
+        let started = std::time::Instant::now();
+        let ranges = gpu::aliased_ranges();
+        if ranges.is_empty() {
+            return;
+        }
+        let mut candidates: Vec<(u32, [u32; 3])> = Vec::new();
+        let mut remaining: Vec<(u32, [u32; 3])> = Vec::with_capacity(gathered.len());
+        for &(index, record) in gathered.iter() {
+            let [tag, view, generation] = record;
+            if tag == VIEW_TAG
+                && index < self.count
+                && let Some((addr, size)) = gpu::decode_constant(view, generation)
+                && gpu::covered_by_ranges(&ranges, addr, size)
+            {
+                candidates.push((index, record));
+            } else {
+                remaining.push((index, record));
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+
+        let at = |i: u32| start + u64::from(i) * step;
+        let addr_data = self
+            .addresses
+            .get()
+            .and_then(Option::as_ref)
+            .map(|&(_, data, _)| data);
+        let addr_slots = self.address_slots();
+        let mut again: Vec<u32> = Vec::new();
+        let mut retired: Vec<RetiredView> = Vec::new();
+        let mut fell_back = false;
+
+        {
+            let _slots = self.made.all();
+            let live = live_records(&candidates, &at);
+            let mut to_gpu: Vec<(u32, u64)> = Vec::with_capacity(candidates.len());
+            for (entry_idx, &(index, snapshot)) in candidates.iter().enumerate() {
+                let Some(live) = live[entry_idx] else {
+                    continue;
+                };
+                if live != snapshot {
+                    again.push(index);
+                    continue;
+                }
+                let key = u64::from(snapshot[2]) << 32 | u64::from(snapshot[1]);
+                if self.made.get(index) == Some(key) {
+                    continue;
+                }
+                to_gpu.push((index, key));
+            }
+            if !to_gpu.is_empty() {
+                let mut indices: Vec<u32> = to_gpu.iter().map(|&(i, _)| i).collect();
+                if indices.windows(2).any(|w| w[0] > w[1]) {
+                    indices.sort_unstable();
+                    indices.dedup();
+                }
+                let runs = gpu::coalesce_runs(&indices);
+                if gpu::translate_constants_ahead(
+                    &self.heap,
+                    self.count,
+                    records_gpu,
+                    step as u32,
+                    VIEW_TAG,
+                    &runs,
+                    &ranges,
+                ) {
+                    let mut kept_clears: Vec<(u32, Kept)> = Vec::new();
+                    for &(index, key) in &to_gpu {
+                        self.ready[index as usize].store(0, Ordering::Relaxed);
+                        self.synced[index as usize].store(0, Ordering::Relaxed);
+                        // Critical: CBV raw buffers require stride == 4 even
+                        // when overwriting a previous texture slot (stride 0).
+                        self.write_stride(index, 4);
+                        self.set_mark(index, None);
+                        if let Some(data) = addr_data
+                            && index < addr_slots
+                        {
+                            write_buffer_address(data, index as usize, 0, 0);
+                        }
+                        self.made.set(index, key);
+                        if self.kept(index) {
+                            kept_clears.push((index, None));
+                        }
+                    }
+                    if !kept_clears.is_empty() {
+                        self.keep_batch(kept_clears, &mut retired);
+                    }
+                    self.viewed.clear_batch(&indices);
+                    // Publish made_nonzero bits before synced/ready.
+                    let mut set_word = usize::MAX;
+                    let mut set_mask = 0u64;
+                    for &index in &indices {
+                        let word = (index / 64) as usize;
+                        if word != set_word {
+                            if set_word != usize::MAX && set_mask != 0 {
+                                self.made_nonzero[set_word].fetch_or(set_mask, Ordering::Release);
+                            }
+                            set_word = word;
+                            set_mask = 0;
+                        }
+                        set_mask |= 1u64 << (index & 63);
+                    }
+                    if set_word != usize::MAX && set_mask != 0 {
+                        self.made_nonzero[set_word].fetch_or(set_mask, Ordering::Release);
+                    }
+                    for &(index, key) in &to_gpu {
+                        self.synced[index as usize].store(key, Ordering::Release);
+                        self.ready[index as usize].store(key, Ordering::Release);
+                    }
+                    gpu::record_stats(
+                        to_gpu.len() as u64,
+                        runs.len() as u64,
+                        started.elapsed().as_micros() as u64,
+                    );
+                } else {
+                    fell_back = true;
+                }
+            }
+        }
+
+        crate::host::retire_all(retired);
+        if fell_back {
+            return;
+        }
+        *gathered = remaining;
+        for index in again {
+            self.mirror(index, at(index), false);
+        }
     }
 
     #[allow(clippy::too_many_arguments)] // the sync's own, and where stale slots go

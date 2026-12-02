@@ -190,7 +190,10 @@ pub(crate) fn make(start: u64, len: u64) -> Option<Arc<Shadow>> {
         host.device
             .CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
     } {
-        tracing::warn!(%error, len, "no reserved buffer over physical pages; copying them");
+        static WARNED_RESERVED: std::sync::Once = std::sync::Once::new();
+        WARNED_RESERVED.call_once(|| {
+            tracing::warn!(%error, len, "no reserved buffer over physical pages; copying multi-run buffers");
+        });
         return None;
     }
     let buffer = buffer?;

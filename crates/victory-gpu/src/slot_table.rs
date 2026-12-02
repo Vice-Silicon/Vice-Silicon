@@ -44,6 +44,11 @@ impl<T> SlotTable<T> {
         self.len + self.far.len()
     }
 
+    #[cfg(windows)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0 && self.far.is_empty()
+    }
+
     pub(crate) fn get(&self, index: &u32) -> Option<&T> {
         let index = *index;
         if index >= DENSE_LIMIT {
