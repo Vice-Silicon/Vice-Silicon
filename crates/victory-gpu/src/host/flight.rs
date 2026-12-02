@@ -766,6 +766,11 @@ pub(crate) fn log_frame(frames: f64) {
         .each_ref()
         .map(|a| a.swap(0, Ordering::Relaxed));
     crate::back_split::log(frames);
+    if crate::land_why::on()
+        && let Some(line) = crate::land_why::COUNTS.line(frames)
+    {
+        tracing::info!("{line}");
+    }
     if flights == 0 {
         return;
     }
@@ -866,6 +871,8 @@ pub(crate) enum NotQuiet {
 }
 
 const NOT_QUIET: usize = NotQuiet::Uploads as usize + 1;
+// `VICTORY_LAND_WHY` counts the same bits in the same order.
+const _: () = assert!(NOT_QUIET == crate::land_why::REASONS);
 
 /// The `VICTORY_PREP_AHEAD` probe's counts since the last frame report:
 /// [`Probe`]'s slots, then per [`NotQuiet`] reason the flights that had it.
@@ -1561,19 +1568,26 @@ impl Host {
             copy.disarm_undeclared();
         }
 
-        if prep_ahead_enabled() {
+        let (probe, land_why) = (prep_ahead_enabled(), crate::land_why::on());
+        if probe || land_why {
             let mut reasons = flight.segments.iter().fold(0, |b, s| b | s.not_quiet_reasons());
             if flight.uploads.is_some() {
                 reasons |= 1 << NotQuiet::Uploads as u8;
             }
-            for r in 0..NOT_QUIET {
-                if reasons & (1 << r) != 0 {
-                    PROBE[Probe::Optimistic as usize + 1 + r].fetch_add(1, Ordering::Relaxed);
-                }
+            if land_why {
+                crate::land_why::COUNTS.landed(reasons);
             }
-            let (wrote, marked) = std::mem::take(&mut *PROBE_SINK.lock().unwrap_or_else(|e| e.into_inner()));
-            *LAST_LANDED.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(Landed { fence: done, reasons, wrote, marked });
+            if probe {
+                for r in 0..NOT_QUIET {
+                    if reasons & (1 << r) != 0 {
+                        PROBE[Probe::Optimistic as usize + 1 + r].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                let (wrote, marked) =
+                    std::mem::take(&mut *PROBE_SINK.lock().unwrap_or_else(|e| e.into_inner()));
+                *LAST_LANDED.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Landed { fence: done, reasons, wrote, marked });
+            }
         }
 
         // Return the upload list to `bindless::LIST` and recycle host lists

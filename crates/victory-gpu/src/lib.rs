@@ -92,6 +92,9 @@ mod host;
 pub(crate) mod metal;
 #[cfg(windows)]
 mod indirect;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod land_why;
 pub mod list;
 #[cfg(all(windows, test))]
 mod list_bench;
