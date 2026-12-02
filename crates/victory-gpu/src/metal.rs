@@ -1404,9 +1404,10 @@ impl MetalHost {
             return None;
         }
         let guard = self.buffer_vas.lock().unwrap_or_else(|e| e.into_inner());
+        // `then`, not `then_some`: the offset is worked out only for the
+        // span that holds the address (below a span's start it overflows).
         guard.iter().find_map(|(&handle, &(start, end))| {
-            (gpu_address >= start && gpu_address < end)
-                .then_some((handle, gpu_address - start))
+            (gpu_address >= start && gpu_address < end).then(|| (handle, gpu_address - start))
         })
     }
 
