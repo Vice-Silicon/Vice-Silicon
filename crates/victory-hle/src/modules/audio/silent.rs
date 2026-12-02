@@ -175,9 +175,8 @@ impl Drop for SilentStream {
     fn drop(&mut self) {
         lock(&self.clock.state).1 = true;
         self.clock.changed.notify_all();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        // Detach instead of joining so COM Release never panics on Rust's thread join packet under Wine.
+        drop(self.thread.take());
     }
 }
 

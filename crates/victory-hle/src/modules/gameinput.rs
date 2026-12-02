@@ -65,8 +65,9 @@ const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
-/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
-const FALLBACK_BUTTONS: [(u8, u32); 14] = [
+/// QWERTY sticks: W/A/S/D left, I/J/K/L right; triggers Z and C; shoulders Q and E.
+/// AZERTY (`VICTORY_KEYBOARD_LAYOUT=azerty`): Z/Q/S/D left, I/J/K/L right; triggers W and C; shoulders A and E.
+const FALLBACK_BUTTONS_QWERTY: [(u8, u32); 14] = [
     (0x1B, MENU), // Esc
     (0x09, VIEW), // Tab
     (0x0D, A),    // Enter
@@ -82,6 +83,32 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'F', LEFT_STICK),
     (b'H', RIGHT_STICK),
 ];
+
+const FALLBACK_BUTTONS_AZERTY: [(u8, u32); 14] = [
+    (0x1B, MENU), // Esc
+    (0x09, VIEW), // Tab
+    (0x0D, A),    // Enter
+    (0x08, B),    // Backspace
+    (b'X', X),
+    (b'Y', Y),
+    (0x26, UP), // arrows
+    (0x28, DOWN),
+    (0x25, LEFT),
+    (0x27, RIGHT),
+    (b'A', LEFT_SHOULDER),
+    (b'E', RIGHT_SHOULDER),
+    (b'F', LEFT_STICK),
+    (b'H', RIGHT_STICK),
+];
+
+fn is_azerty_layout() -> bool {
+    static AZERTY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AZERTY.get_or_init(|| {
+        std::env::var("VICTORY_KEYBOARD_LAYOUT")
+            .map(|v| v.trim().eq_ignore_ascii_case("azerty"))
+            .unwrap_or(false)
+    })
+}
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
@@ -131,15 +158,26 @@ fn fallback(keys: &[KeyState]) -> PadState {
             0.0
         }
     };
+    let azerty = is_azerty_layout();
+    let table = if azerty {
+        &FALLBACK_BUTTONS_AZERTY
+    } else {
+        &FALLBACK_BUTTONS_QWERTY
+    };
+    let (up, left, lt) = if azerty {
+        (b'Z', b'Q', b'W')
+    } else {
+        (b'W', b'A', b'Z')
+    };
     PadState {
-        buttons: FALLBACK_BUTTONS
+        buttons: table
             .iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
+        left_trigger: on(lt),
         right_trigger: on(b'C'),
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
+        left_x: on(b'D') - on(left),
+        left_y: on(up) - on(b'S'),
         right_x: on(b'L') - on(b'J'),
         right_y: on(b'I') - on(b'K'),
     }
