@@ -455,8 +455,11 @@ struct Lower<'a> {
     /// In halves: the group-shared dwords values pass between the halves
     /// through, once made ([`Lower::exchange_halves`]).
     half_words: Option<V>,
-    /// The guarded first-lane exchange's additional dword per half.
+    /// The guarded first-lane and convergent f16 reduction exchanges' second
+    /// dword per half.
     half_ballots: Option<V>,
+    /// The convergent f16 reduction exchange's third dword per half.
+    half_lanes: Option<V>,
     /// In halves, a group of more than one host wave: the divergent
     /// regions where the halves can meet (`lower::meet`).
     meet: Option<meet::Meet>,
@@ -1065,6 +1068,7 @@ impl<'a> Lower<'a> {
             cap_escaped,
             half_words: None,
             half_ballots: None,
+            half_lanes: None,
             meet,
             meet_plan,
             meet_found,
