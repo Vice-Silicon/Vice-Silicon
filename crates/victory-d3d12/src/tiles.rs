@@ -204,7 +204,8 @@ pub(crate) fn create_heap(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(memory.gpu, memory.cpu);
-    residency::add(memory.heap);
+    residency::add_tiles(memory.heap);
+    crate::keeper::start();
     static TOLD: std::sync::Once = std::sync::Once::new();
     TOLD.call_once(|| {
         tracing::info!("victory-d3d12: heaps are Metal placement heaps (VICTORY_D3D12_TILES=1)");
@@ -251,7 +252,7 @@ impl Drop for TilesHeap {
         let Some(g) = gpu() else { return };
         // Out of the residency set once the work sent before is done, kept
         // alive until then (the release below lets go of ours).
-        residency::leave(g, self.metal);
+        residency::leave_tiles(g, self.metal);
         let memory = Memory {
             heap: self.metal,
             buffer: self.buffer,

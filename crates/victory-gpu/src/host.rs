@@ -9,6 +9,8 @@ mod descriptors;
 mod flight;
 mod pipelines;
 #[cfg(test)]
+mod direct_tests;
+#[cfg(test)]
 mod present_probe;
 pub(crate) mod same_copy;
 pub(crate) use flight::{async_submit_enabled, flight1_enabled, probe_marked};
@@ -3643,6 +3645,10 @@ impl Host {
             }
             let queue = self.queue();
             self.make_title_memory_resident();
+            // Direct title memory: the arena's changes made before this
+            // hand-off are mapped on the queue ahead of its lists.
+            crate::direct::launching(&queue, *submitted);
+            crate::direct::launched(*submitted, runs.iter().any(|r| r.writes_shared_direct()));
             // SAFETY: closed lists; the fence and event are ours.
             let waited = unsafe {
                 // All native calls share the existing fence signal and wait.
@@ -4445,6 +4451,11 @@ impl Host {
     }
 
     /// The queue submissions go to now.
+    /// The fence host submissions signal, by number.
+    pub(crate) fn submission_fence(&self) -> &ID3D12Fence {
+        &self.fence
+    }
+
     pub(crate) fn queue(&self) -> ID3D12CommandQueue {
         self.queue.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -6340,6 +6351,26 @@ impl HostList {
         true
     }
 
+    /// Whether shaders of the list may write direct title memory shown at
+    /// two addresses (`crate::direct`): writes it knows only by their marks
+    /// or not at all ([`HostList::marks_writes`]) while some page is shown
+    /// twice, a program using title memory through a page table, or a
+    /// declared write over such pages.
+    pub(crate) fn writes_shared_direct(&self) -> bool {
+        if !crate::direct::any_shared() {
+            return false;
+        }
+        if self.marks_writes() {
+            return true;
+        }
+        let d = self.deferred();
+        d.copies.iter().any(|s| match s {
+            Step::GpuWrite(_, at, len, _, _) => crate::direct::shares(*at, *len),
+            Step::Memory(_) => true,
+            _ => false,
+        })
+    }
+
     pub(crate) fn marks_writes(&self) -> bool {
         let unknown = self.clamps.lock().unwrap_or_else(|e| e.into_inner()).hazard.unknown;
         let d = self.deferred();
@@ -7556,6 +7587,19 @@ impl Batch {
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        let _timed = crate::direct::time_ask();
+        // A copy over direct title memory shown at two addresses (kept off
+        // the arena, `crate::direct::refuses`): the flight in the air may
+        // write its pages through the other address, which no write it
+        // declared names. Counted (`crate::direct`'s frame line); it is left
+        // to the existing landings.
+        if !shadow.is_aliased()
+            && crate::direct::any_shared()
+            && crate::direct::ask_counted()
+            && crate::direct::shares(address, len)
+        {
+            crate::direct::note_shared_refresh();
+        }
         // Nothing to copy: a world submission asks for every copy its heaps'
         // views and page tables reach (~9,000), a few of them written.
         if shadow.clean() {
@@ -9736,6 +9780,7 @@ impl Meter {
             log_in_place_whole(report_frames);
             crate::tiled::log_made(report_frames);
             crate::descriptor::host::log_typed_raw(report_frames);
+            crate::direct::log_frame(report_frames);
             crate::alias::log_unaliased();
             {
                 let k = COPY_KINDS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));

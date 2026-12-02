@@ -99,6 +99,33 @@ pub struct TilesParams {
 
 const _: () = assert!(size_of::<TilesParams>() == 392);
 
+impl TilesParams {
+    /// A request for `op` with nothing else set.
+    pub fn zeroed(op: u32) -> TilesParams {
+        TilesParams {
+            op,
+            page: 0,
+            device: 0,
+            size: 0,
+            heap: 0,
+            buffer: 0,
+            gpu: 0,
+            cpu: 0,
+            queue: 0,
+            cmdbuf: 0,
+            event: 0,
+            after: 0,
+            value: 0,
+            timeout_ms: 0,
+            ops: std::ptr::null(),
+            op_count: 0,
+            unmaps: std::ptr::null(),
+            unmap_count: 0,
+            error: [0; 256],
+        }
+    }
+}
+
 /// `count` pages of a sparse buffer from `buffer_page` on, mapped onto as
 /// many pages of `heap` (an `id<MTLHeap>` of [`HEAP_CREATE`]) from
 /// `heap_page` on (`victory_metal::TileOp`).
@@ -149,6 +176,29 @@ pub const EVENT: u32 = 9;
 /// Waits (up to 5 s) for `queue`'s last mapping, then lets its MTL4 queue,
 /// event and kept objects go.
 pub const QUEUE_RELEASE: u32 = 10;
+/// As [`WAIT`], and while the event is late (not at `value` after `after`
+/// ms, 50 if 0) tries the kicks `size` names ([`KICK_HEARTBEAT`] and on),
+/// one every [`KICK_STAGE_MS`], and tells on stderr when each was made and
+/// when the event got there: which of them, if any, gets a mapping going
+/// that the MTL4 queue leaves lying (in a GTA run, mappings that wait for
+/// nothing not made for 0.5 to 5 s, never reproduced natively).
+pub const WAIT_KICKED: u32 = 11;
+
+/// Kick: an empty command buffer committed on our queue.
+pub const KICK_HEARTBEAT: u64 = 1;
+/// Kick: an empty MTL4 command buffer committed on the MTL4 queue (nothing
+/// else is ever committed there: only queue-level mappings and signals).
+pub const KICK_MTL4_COMMIT: u64 = 2;
+/// Kick (told only, changes nothing): one page of a sparse buffer of its
+/// own mapped on a second MTL4 queue with an event of its own: whether
+/// sparse mapping as such is held up, or the first MTL4 queue.
+pub const KICK_SECOND_QUEUE: u64 = 4;
+/// Kick: the late mapping's operations made again on the second MTL4 queue
+/// (the same pages onto the same heap pages: whichever queue comes first,
+/// the pages show the same).
+pub const KICK_AGAIN: u64 = 8;
+/// What a kick is given before the next.
+pub const KICK_STAGE_MS: u64 = 100;
 
 /// `MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked`.
 const SHARED_UNTRACKED: u64 = 0x100;
@@ -177,12 +227,36 @@ struct MappingOp {
 /// What one of our queues has here: its MTL4 queue and event, the last
 /// value given out or seen, the objects kept for mappings in flight, and
 /// the zero heaps' residency sets added to it.
+/// A mapping asked for: the value it signals, its buffer, and its
+/// operations by heap ([`Queue::asked`]).
+type Asked = (u64, u64, Vec<(u64, Vec<MappingOp>)>);
+
 struct Queue {
     mtl4: u64,
     event: u64,
     last: u64,
     kept: VecDeque<(u64, Vec<u64>)>,
     zeros: Vec<u64>,
+    /// The last mapping asked for: the value it signals, its buffer, and
+    /// its operations by heap ([`KICK_AGAIN`]; alive while `kept` has it).
+    asked: Option<Asked>,
+    /// What the kicks use, made at the first late mapping.
+    kicks: Option<Kicks>,
+    /// Late mappings so far: the kicks take turns going first.
+    late: u64,
+}
+
+/// What [`WAIT_KICKED`]'s kicks use: an MTL4 command allocator and command
+/// buffer (0: this Metal makes none), and a second MTL4 queue with its own
+/// event, sparse page and heap page.
+struct Kicks {
+    allocator: u64,
+    cmdbuf: u64,
+    mtl4: u64,
+    event: u64,
+    value: u64,
+    sparse: u64,
+    heap: u64,
 }
 
 /// Our queues by `id<MTLCommandQueue>`.
@@ -243,6 +317,7 @@ pub unsafe fn run(p: &mut TilesParams) -> Result<(), String> {
             MAP_ORDERED => map(p, false),
             CMDBUF_SIGNAL | CMDBUF_WAIT => encode(p),
             WAIT => wait(p),
+            WAIT_KICKED => wait_kicked(p),
             EVENT => event(p),
             QUEUE_RELEASE => queue_release(p),
             op => Err(format!("an unknown tiles op {op}")),
@@ -368,6 +443,9 @@ unsafe fn state(queues: &mut HashMap<u64, Queue>, queue: u64) -> Result<&mut Que
                 last: 0,
                 kept: VecDeque::new(),
                 zeros: Vec::new(),
+                asked: None,
+                kicks: None,
+                late: 0,
             });
         }
     }
@@ -551,6 +629,7 @@ unsafe fn map(p: &mut TilesParams, commit: bool) -> Result<(), String> {
         }
         let buffer = p.buffer as Id;
         let mut kept = vec![p.buffer];
+        let mut asked: Vec<(u64, Vec<MappingOp>)> = Vec::new();
         if !unmaps.is_empty() {
             // Mapped over onto the zero pages, never unmapped.
             let mut batch = Vec::new();
@@ -576,6 +655,7 @@ unsafe fn map(p: &mut TilesParams, commit: bool) -> Result<(), String> {
                 batch.len() as u64 => u64;
                 -> ()
             );
+            asked.push((zero.heap, batch));
         }
         for run in ops.chunk_by(|a, b| a.heap == b.heap) {
             let batch: Vec<MappingOp> = run
@@ -599,7 +679,9 @@ unsafe fn map(p: &mut TilesParams, commit: bool) -> Result<(), String> {
             if !kept.contains(&run[0].heap) {
                 kept.push(run[0].heap);
             }
+            asked.push((run[0].heap, batch));
         }
+        q.asked = Some((value, p.buffer, asked));
         send!(mtl4, c"signalEvent:value:", event => Id, value => u64; -> ());
         for &o in &kept {
             send!(o as Id, c"retain"; -> Id);
@@ -658,6 +740,363 @@ unsafe fn wait(p: &mut TilesParams) -> Result<(), String> {
             p.timeout_ms => u64;
             -> u8
         ) != 0;
+        if !reached {
+            return Err(format!(
+                "the tiles event stayed at {} below {}",
+                signaled(event),
+                p.value
+            ));
+        }
+        let mut queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(q) = queues.get_mut(&p.queue) {
+            let_go(q);
+        }
+    }
+    Ok(())
+}
+
+/// Whether `object` answers the message named `name`.
+///
+/// # Safety
+/// `object` is a live Objective-C object.
+unsafe fn responds(object: Id, name: &std::ffi::CStr) -> bool {
+    // SAFETY: NSObject's method with its signature.
+    unsafe {
+        send!(object, c"respondsToSelector:", crate::objc::sel(name) => crate::objc::Sel; -> u8)
+            != 0
+    }
+}
+
+/// Waits up to `ms` for `event` to reach `value`: whether it has.
+///
+/// # Safety
+/// `event` is a live `id<MTLSharedEvent>`.
+unsafe fn reaches(event: u64, value: u64, ms: u64) -> bool {
+    // SAFETY: MTLSharedEvent's method with its signature.
+    unsafe {
+        send!(
+            event as Id,
+            c"waitUntilSignaledValue:timeoutMS:",
+            value => u64,
+            ms => u64;
+            -> u8
+        ) != 0
+    }
+}
+
+/// What the kicks of our queue `queue` use, made once.
+///
+/// # Safety
+/// `queue` is a live `id<MTLCommandQueue>` whose state is `q`.
+unsafe fn kicks_of(q: &mut Queue, queue: u64) -> &mut Kicks {
+    if q.kicks.is_none() {
+        // SAFETY: Metal's methods with their signatures, asked for first
+        // where macOS 26's Metal 4 names might not be there.
+        let made = unsafe {
+            let device = send!(queue as Id, c"device"; -> Id);
+            let (mut allocator, mut cmdbuf) = (0u64, 0u64);
+            if responds(device, c"newCommandAllocator") && responds(device, c"newCommandBuffer") {
+                allocator = send!(device, c"newCommandAllocator"; -> Id) as u64;
+                cmdbuf = send!(device, c"newCommandBuffer"; -> Id) as u64;
+                if allocator == 0
+                    || cmdbuf == 0
+                    || !responds(cmdbuf as Id, c"beginCommandBufferWithAllocator:")
+                    || !responds(cmdbuf as Id, c"endCommandBuffer")
+                    || !responds(q.mtl4 as Id, c"commit:count:")
+                {
+                    release(allocator);
+                    release(cmdbuf);
+                    (allocator, cmdbuf) = (0, 0);
+                }
+            }
+            let mtl4 = send!(device, c"newMTL4CommandQueue"; -> Id) as u64;
+            let event = send!(device, c"newSharedEvent"; -> Id) as u64;
+            let mut b = TilesParams::zeroed(BUFFER_CREATE);
+            b.device = device as u64;
+            b.page = 65_536;
+            b.size = 65_536;
+            let mut h = TilesParams::zeroed(HEAP_CREATE);
+            h.device = device as u64;
+            h.page = 65_536;
+            h.size = 65_536;
+            let (sparse, heap) = match (buffer_create(&mut b), heap_create(&mut h)) {
+                (Ok(()), Ok(())) => {
+                    // The heap's own buffer is not needed: the heap keeps
+                    // the memory.
+                    release(h.buffer);
+                    (b.buffer, h.heap)
+                }
+                _ => (0, 0),
+            };
+            Kicks {
+                allocator,
+                cmdbuf,
+                mtl4,
+                event,
+                value: 0,
+                sparse,
+                heap,
+            }
+        };
+        q.kicks = Some(made);
+    }
+    q.kicks.as_mut().expect("made above")
+}
+
+/// At the first three late mappings, with `VICTORY_TILES_SAMPLE=1` (off by
+/// default) and `VICTORY_TILES_SAMPLE_DIR` set: starts `/usr/bin/sample` on
+/// this process for two seconds, writing `tiles-late-<pid>-<n>.txt` there
+/// (not waited for): what every thread of ours is in while the MTL4 queue
+/// leaves a mapping lying.
+///
+/// The directory alone does not sample: a sample of a game walks its whole
+/// memory map (in one, 12.8 GB of footprint and over a hundred GB of
+/// reserved windows), which can hold the whole Mac up while it loads.
+fn sample(n: u64, told: &mut String) {
+    use std::fmt::Write;
+    if n >= 3 || !std::env::var("VICTORY_TILES_SAMPLE").is_ok_and(|v| v == "1") {
+        return;
+    }
+    let Some(dir) = std::env::var_os("VICTORY_TILES_SAMPLE_DIR") else {
+        return;
+    };
+    let pid = std::process::id();
+    let file = std::path::Path::new(&dir).join(format!("tiles-late-{pid}-{n}.txt"));
+    let spawned = std::process::Command::new("/usr/bin/sample")
+        .arg(pid.to_string())
+        .arg("2")
+        .arg("-file")
+        .arg(&file)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let _ = match spawned {
+        Ok(_) => write!(told, "; sampling this process into {}", file.display()),
+        Err(e) => write!(told, "; no sample ({e})"),
+    };
+}
+
+/// [`WAIT_KICKED`].
+///
+/// # Safety
+/// `p.queue` is a live `id<MTLCommandQueue>`.
+unsafe fn wait_kicked(p: &mut TilesParams) -> Result<(), String> {
+    use std::fmt::Write;
+    let started = std::time::Instant::now();
+    let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+    // SAFETY: by the caller; Metal's methods with their signatures; the
+    // queues' lock is never held across a wait.
+    unsafe {
+        let event = event_of(p.queue)?;
+        let patience = if p.after == 0 { 50 } else { p.after };
+        let mut reached = reaches(event, p.value, patience.min(p.timeout_ms));
+        if !reached && patience < p.timeout_ms {
+            let mut told = format!(
+                "victorymsc tiles: the tiles event of queue {:#x} is at {} below {} after {:.0} ms",
+                p.queue,
+                signaled(event),
+                p.value,
+                ms(started)
+            );
+            let mask = p.size;
+            let turn = {
+                let mut queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+                let q = state(&mut queues, p.queue)?;
+                q.late += 1;
+                q.late - 1
+            };
+            sample(turn, &mut told);
+            let all = [
+                KICK_HEARTBEAT,
+                KICK_MTL4_COMMIT,
+                KICK_SECOND_QUEUE,
+                KICK_AGAIN,
+            ];
+            let mut again: Option<(u64, u64)> = None;
+            for i in 0..all.len() {
+                let kick = all[(i + turn as usize) % all.len()];
+                if mask & kick == 0 || reached {
+                    continue;
+                }
+                let left = p
+                    .timeout_ms
+                    .saturating_sub(started.elapsed().as_millis() as u64);
+                if left == 0 {
+                    break;
+                }
+                let at = ms(started);
+                // What is watched besides the tiles event: a command buffer
+                // of ours (its status), or the second queue's event (value).
+                let (mut heartbeat, mut second): (Id, Option<(u64, u64)>) =
+                    (std::ptr::null_mut(), None);
+                {
+                    let mut queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+                    let q = state(&mut queues, p.queue)?;
+                    let mtl4 = q.mtl4;
+                    let asked = q.asked.clone();
+                    let k = kicks_of(q, p.queue);
+                    match kick {
+                        KICK_HEARTBEAT => {
+                            heartbeat = send!(p.queue as Id, c"commandBuffer"; -> Id);
+                            if !heartbeat.is_null() {
+                                send!(heartbeat, c"commit"; -> ());
+                            }
+                            let _ = write!(
+                                told,
+                                "; at {at:.0} ms an empty command buffer committed on our queue"
+                            );
+                        }
+                        KICK_MTL4_COMMIT => {
+                            if k.cmdbuf == 0 {
+                                let _ = write!(told, "; no MTL4 command buffer to commit");
+                                continue;
+                            }
+                            send!(k.cmdbuf as Id, c"beginCommandBufferWithAllocator:", k.allocator as Id => Id; -> ());
+                            send!(k.cmdbuf as Id, c"endCommandBuffer"; -> ());
+                            let list = [k.cmdbuf as Id];
+                            send!(mtl4 as Id, c"commit:count:", list.as_ptr() => *const Id, 1u64 => u64; -> ());
+                            let _ = write!(
+                                told,
+                                "; at {at:.0} ms an empty MTL4 command buffer committed on the MTL4 queue"
+                            );
+                        }
+                        KICK_SECOND_QUEUE | KICK_AGAIN => {
+                            if k.mtl4 == 0 || k.event == 0 || k.sparse == 0 {
+                                let _ = write!(told, "; no second MTL4 queue");
+                                continue;
+                            }
+                            k.value += 1;
+                            if kick == KICK_SECOND_QUEUE {
+                                let op = [MappingOp {
+                                    mode: MODE_MAP,
+                                    location: 0,
+                                    length: 1,
+                                    heap_offset: 0,
+                                }];
+                                send!(
+                                    k.mtl4 as Id,
+                                    c"updateBufferMappings:heap:operations:count:",
+                                    k.sparse as Id => Id,
+                                    k.heap as Id => Id,
+                                    op.as_ptr() => *const MappingOp,
+                                    1u64 => u64;
+                                    -> ()
+                                );
+                                let _ = write!(
+                                    told,
+                                    "; at {at:.0} ms a page of another sparse buffer mapped on a second MTL4 queue"
+                                );
+                            } else {
+                                let Some((value, buffer, runs)) = asked.filter(|a| a.0 == p.value)
+                                else {
+                                    let _ = write!(
+                                        told,
+                                        "; the late mapping is not the last asked for: not made again"
+                                    );
+                                    continue;
+                                };
+                                let _ = value;
+                                for (heap, batch) in &runs {
+                                    send!(
+                                        k.mtl4 as Id,
+                                        c"updateBufferMappings:heap:operations:count:",
+                                        buffer as Id => Id,
+                                        *heap as Id => Id,
+                                        batch.as_ptr() => *const MappingOp,
+                                        batch.len() as u64 => u64;
+                                        -> ()
+                                    );
+                                }
+                                let _ = write!(
+                                    told,
+                                    "; at {at:.0} ms the mapping made again on a second MTL4 queue"
+                                );
+                            }
+                            send!(k.mtl4 as Id, c"signalEvent:value:", k.event as Id => Id, k.value => u64; -> ());
+                            second = Some((k.event, k.value));
+                        }
+                        _ => {}
+                    }
+                }
+                // The stage: the tiles event in slices, the other between.
+                let stage = std::time::Instant::now();
+                let mut other_at = None;
+                while !reached && (stage.elapsed().as_millis() as u64) < KICK_STAGE_MS.min(left) {
+                    reached = reaches(event, p.value, 4);
+                    if other_at.is_none() {
+                        let done = match second {
+                            Some((e, v)) => signaled(e) >= v,
+                            // MTLCommandBufferStatusCompleted and Error.
+                            None => {
+                                !heartbeat.is_null() && send!(heartbeat, c"status"; -> u64) >= 4
+                            }
+                        };
+                        if done {
+                            other_at = Some(ms(started));
+                        }
+                    }
+                }
+                if second.is_some() || !heartbeat.is_null() {
+                    let _ = match other_at {
+                        Some(t) => write!(told, " (done at {t:.0} ms)"),
+                        None => write!(told, " (not done by {:.0} ms)", ms(started)),
+                    };
+                }
+                if kick == KICK_AGAIN && other_at.is_none() {
+                    again = second;
+                }
+                if reached {
+                    let _ = write!(told, "; the event got there at {:.0} ms", ms(started));
+                }
+            }
+            // The rest of the wait: the tiles event in slices, and the
+            // second queue's copy of the mapping, each told when it came.
+            let mut again_at = None;
+            let left = |started: std::time::Instant| {
+                p.timeout_ms
+                    .saturating_sub(started.elapsed().as_millis() as u64)
+            };
+            while !reached && left(started) > 0 {
+                reached = reaches(event, p.value, 4.min(left(started)));
+                if again_at.is_none()
+                    && let Some((e, v)) = again
+                    && signaled(e) >= v
+                {
+                    again_at = Some(ms(started));
+                }
+                if reached {
+                    let _ = write!(told, "; the event got there at {:.0} ms", ms(started));
+                }
+            }
+            if !reached {
+                let _ = write!(
+                    told,
+                    "; GIVEN UP, the event still below at {:.0} ms",
+                    ms(started)
+                );
+            }
+            if let Some((e, v)) = again {
+                // The second queue must have made it before the first may go
+                // on to later mappings of these pages.
+                let _ = match again_at {
+                    Some(t) => write!(told, "; the second queue made it at {t:.0} ms"),
+                    None if reaches(e, v, left(started).max(100)) => {
+                        write!(
+                            told,
+                            "; the second queue made it only at {:.0} ms",
+                            ms(started)
+                        )
+                    }
+                    None => write!(
+                        told,
+                        "; the second queue had NOT made it at {:.0} ms",
+                        ms(started)
+                    ),
+                };
+            }
+            eprintln!("{told}");
+        }
         if !reached {
             return Err(format!(
                 "the tiles event stayed at {} below {}",

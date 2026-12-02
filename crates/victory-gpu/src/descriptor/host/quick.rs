@@ -178,9 +178,17 @@ pub(super) fn resolve(view: &View) -> Option<ResolvedBuffer> {
         return None;
     }
     let view_align = raw_struct.map_or(element, |(align, _)| align);
+    // A typed view of a reserved buffer reads a copy of its own
+    // (`Shadow::no_typed_views`).
+    let typed = struct_stride == 0 && !raw;
     let (shadow, own) = match &constant {
-        Some(found) if found.offset(start).is_multiple_of(view_align) => (found.clone(), false),
-        _ => crate::shadow::for_view(start, len, view_align)?,
+        Some(found)
+            if found.offset(start).is_multiple_of(view_align)
+                && !(typed && found.no_typed_views()) =>
+        {
+            (found.clone(), false)
+        }
+        _ => crate::shadow::for_view_of(start, len, view_align, typed)?,
     };
 
     let (widened, buffer) = if let Some((align, dwords)) = raw_struct {

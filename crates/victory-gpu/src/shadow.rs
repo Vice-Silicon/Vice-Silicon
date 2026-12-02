@@ -355,6 +355,9 @@ pub(crate) struct Shadow {
     /// ([`NOW_MS`]), for [`release_stale`].
     used: AtomicU64,
     used_ms: AtomicU64,
+    /// Its host buffer is a reserved buffer over tiles, of which the host
+    /// makes no typed views ([`Shadow::set_sparse`]).
+    sparse: AtomicBool,
 }
 
 /// A 16-byte-element host copy of a three-channel 32-bit buffer view. D3DMetal
@@ -837,6 +840,7 @@ impl Shadow {
             sums: Mutex::default(),
             has_sums: AtomicBool::new(false),
             used: AtomicU64::new(crate::queue::presented()),
+            sparse: AtomicBool::new(false),
             used_ms: AtomicU64::new(NOW_MS.load(Ordering::Relaxed)),
         });
         if let Some(base) = marks {
@@ -876,6 +880,7 @@ impl Shadow {
             sums: Mutex::default(),
             has_sums: AtomicBool::new(false),
             used: AtomicU64::new(crate::queue::presented()),
+            sparse: AtomicBool::new(false),
             used_ms: AtomicU64::new(NOW_MS.load(Ordering::Relaxed)),
         });
         if let Some(base) = marks {
@@ -911,6 +916,7 @@ impl Shadow {
             sums: Mutex::default(),
             has_sums: AtomicBool::new(false),
             used: AtomicU64::new(crate::queue::presented()),
+            sparse: AtomicBool::new(false),
             used_ms: AtomicU64::new(NOW_MS.load(Ordering::Relaxed)),
         });
         if let Some(base) = marks {
@@ -952,12 +958,27 @@ impl Shadow {
             sums: Mutex::default(),
             has_sums: AtomicBool::new(false),
             used: AtomicU64::new(crate::queue::presented()),
+            sparse: AtomicBool::new(false),
             used_ms: AtomicU64::new(NOW_MS.load(Ordering::Relaxed)),
         });
         if let Some(base) = marks {
             self::marks().owners.insert(base, Arc::downgrade(&shadow));
         }
         shadow
+    }
+
+    /// Its host buffer is a reserved buffer over tiles (`crate::tiled`,
+    /// `crate::direct`).
+    pub(crate) fn set_sparse(&self) {
+        self.sparse.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the host makes no typed view of this copy's buffer: a
+    /// reserved buffer over tiles on our D3D12 is a Metal placement sparse
+    /// buffer, of which Metal makes no texture buffer. A typed view of it
+    /// reads a copy of its own bytes ([`for_view_of`]).
+    pub(crate) fn no_typed_views(&self) -> bool {
+        self.sparse.load(Ordering::Relaxed)
     }
 
     pub(crate) fn is_aliased(&self) -> bool {
@@ -1006,6 +1027,15 @@ impl Shadow {
     /// the pages they marked are compared ([`Shadow::copy_back_marked`]).
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, marked: bool) {
         let len = len.min(self.left(address));
+        // A host copy over direct title memory (`crate::direct`): what
+        // shaders write here reaches the memory direct readers see only at
+        // its copy-back (counted for the frame report).
+        if !self.aliased
+            && crate::direct::active()
+            && crate::direct::covers(address as usize, len as usize)
+        {
+            crate::direct::note_copy_write_over(address as usize, len, self.slice.is_some());
+        }
         // Marked copy-back relies on write-fault guards to detect CPU writes;
         // if `[address, address + len)` touches untracked pages (never
         // guarded), fall back to a declared snapshot so 3-way merge preserves
@@ -2599,6 +2629,12 @@ pub(crate) fn generation() -> u64 {
 /// `BUFFERS`, `ALIASED`, or `LOOSE` (while holding that table's write lock).
 static LOOKUP_EPOCH: AtomicU64 = AtomicU64::new(1);
 
+/// Lookups made before are made again: what direct title memory shows at
+/// two addresses, or which of it is direct, changed (`crate::direct`).
+pub(crate) fn lookups_moved() {
+    lookup_changed();
+}
+
 /// Validate a pre-resolved view against the same topology as the lookup cache.
 pub(crate) fn lookup_epoch() -> u64 {
     LOOKUP_EPOCH.load(Ordering::Acquire)
@@ -3068,8 +3104,19 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 
 fn find_uncached(address: u64, end: u64) -> Option<Arc<Shadow>> {
-    if let Some(shadow) = find_aliased(address, end) {
+    // Direct title memory over pages shown at two addresses keeps its
+    // copies (`crate::direct::refuses`).
+    if let Some(shadow) = find_aliased(address, end)
+        && !crate::direct::refuses(address, end)
+    {
         return Some(shadow);
+    }
+    // Direct title memory in windows (`VICTORY_DIRECT_WINDOWS=1`): a range
+    // over spans side by side in one window reads the window's buffer.
+    if let Some(window) = crate::direct::window_over(address, end)
+        && !crate::direct::refuses(address, end)
+    {
+        return Some(window);
     }
     let found = {
         let map = buffers_read();
@@ -3128,6 +3175,9 @@ fn find_uncached(address: u64, end: u64) -> Option<Arc<Shadow>> {
         entry.shadow = Some(Shadow::new(buffer, data, gpu, key.0, len));
         released().remade(key.0);
         changed();
+        // All of it in direct title memory, yet no one buffer of the arena
+        // holds it (a window line across it): said in the log.
+        crate::direct::copied_over_spans(key.0, len);
     }
     entry.shadow.clone()
 }
@@ -3314,15 +3364,41 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
 ///
 /// What it found is remembered per thread ([`view_copy_cache_on`]).
 pub(crate) fn for_view(address: u64, len: u64, element: u64) -> Option<(Arc<Shadow>, bool)> {
+    for_view_of(address, len, element, false)
+}
+
+/// [`for_view`] for a view that is typed or not (`typed`). A typed view of
+/// a copy the host makes no typed view of ([`Shadow::no_typed_views`]: a
+/// reserved buffer over tiles) gets a copy of its own bytes, as a view off
+/// its buffer's elements does.
+pub(crate) fn for_view_of(
+    address: u64,
+    len: u64,
+    element: u64,
+    typed: bool,
+) -> Option<(Arc<Shadow>, bool)> {
     let cached = view_copy_cache_on();
     let epoch = if cached { lookup_epoch() } else { 0 };
+    let refused = |copy: &Shadow| typed && copy.no_typed_views();
     if cached
         && let Some(hit) =
             VIEW_COPIES.with(|c| c.borrow_mut().as_mut()?.get(epoch, address, len, element))
+        && !refused(&hit.0)
     {
         return Some(hit);
     }
-    let shadow = find(address, len)?;
+    let mut shadow = find(address, len)?;
+    // Direct title memory (`crate::direct`): a range a typed view reads or
+    // writes is not direct from now on, so that every reader and writer of
+    // it shares one host copy, as without direct memory, instead of the
+    // typed view's own copy going out of step with direct readers. Asked
+    // again, the lookup gives that host copy.
+    if refused(&shadow) && crate::direct::typed_view(address as usize, len as usize) {
+        shadow = find(address, len)?;
+    }
+    if refused(&shadow) {
+        return Some((exact(address, len, element)?, true));
+    }
     if element == 0 || shadow.offset(address).is_multiple_of(element) {
         if cached {
             remember_view_copy(epoch, address, len, element, &shadow, None);

@@ -19,7 +19,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
@@ -154,7 +154,15 @@ pub extern "system" fn XMemVirtualAlloc(
         // watched (their physical-page views are copied whole). Nor is
         // anything under Rosetta, where Wine's watch faults on first writes
         // Rosetta cannot resume (`victory_gpu::fault_tracking`).
-        if kind & MEM_RESERVE_PLACEHOLDER == 0 && victory_gpu::fault_tracking() {
+        // Nor direct title memory (`victory_gpu::direct_memory`): its pages
+        // are remapped onto GPU heaps, and Wine keeps watched pages
+        // read-only until written.
+        let direct = kind & MEM_COMMIT != 0
+            && protect == PAGE_READWRITE
+            && size >= PAGE
+            && size.is_multiple_of(PAGE)
+            && victory_gpu::direct_memory();
+        if kind & MEM_RESERVE_PLACEHOLDER == 0 && victory_gpu::fault_tracking() && !direct {
             kind |= MEM_WRITE_WATCH;
         }
     }
@@ -218,7 +226,17 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // Committed title memory: aliased zero-copy where it can be, else
     // counted by why not (the frame report: what host copies refresh).
-    if !at.is_null() && kind & MEM_COMMIT != 0 {
+    // `VICTORY_DIRECT_MEMORY=1`: in GPU heaps the arena mirrors, first.
+    let direct = !at.is_null()
+        && kind & MEM_COMMIT != 0
+        && kind & MEM_RESERVE_PLACEHOLDER == 0
+        && protect == PAGE_READWRITE
+        && victory_gpu::direct_memory()
+        && victory_gpu::direct_back(at as usize, size);
+    if !direct && !at.is_null() && kind & MEM_COMMIT != 0 && victory_gpu::direct_memory() {
+        victory_gpu::direct_refused(size);
+    }
+    if !direct && !at.is_null() && kind & MEM_COMMIT != 0 {
         use victory_gpu::Unaliased as U;
         let why = if !victory_gpu::alias_buffers() {
             Some(U::Off)
@@ -236,6 +254,11 @@ pub extern "system" fn XMemVirtualAlloc(
         if let Some(why) = why {
             victory_gpu::note_unaliased(size, why);
         }
+    }
+    // A reservation for physical pages: the arena mirrors it, zeros until
+    // pages are mapped there.
+    if placeholder && !at.is_null() && victory_gpu::direct_memory() {
+        victory_gpu::direct_span(at as usize, size.next_multiple_of(PAGE));
     }
     if base.is_null() {
         tracing::debug!(
@@ -403,6 +426,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            victory_gpu::direct_released(address as usize, 0);
             victory_gpu::unalias_region(address as usize);
             let _going = victory_gpu::title_memory_unmapping(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
@@ -521,6 +545,80 @@ static LEAN: LazyLock<AtomicBool> = LazyLock::new(|| {
 /// remapping a single 64 KiB page inside a coalesced multi-page host view has
 /// to `UnmapViewOfFile2` the whole view before re-mapping its outer halves,
 /// briefly unmapping sibling pages that streaming threads may be reading.
+/// `VICTORY_XMEM_MAP_COUNT=1` (off by default): how often the title changes
+/// its physical-page mappings, for the direct-memory decision (piece 0: a
+/// GPU page table over title memory pays per update). Every 5 s it logs,
+/// per presented frame: the API calls (`XMemMapPhysicalPages`, `…Scatter`,
+/// the GPU's page-mapping copies) with their pages, and the address-space
+/// updates they make (views mapped and views unmapped, with their 64 KiB
+/// pages), which is what a sparse arena would have to mirror.
+mod map_count {
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Instant;
+
+    pub(super) static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = matches!(
+            std::env::var("VICTORY_XMEM_MAP_COUNT").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        if on {
+            tracing::info!("physical-page mapping counts every 5 s (VICTORY_XMEM_MAP_COUNT=1)");
+        }
+        on
+    });
+
+    /// calls, pages for: map, scatter, alias; views mapped, pages; views unmapped, pages.
+    pub(super) static N: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+    pub(super) const MAP: usize = 0;
+    pub(super) const SCATTER: usize = 2;
+    pub(super) const ALIAS: usize = 4;
+    pub(super) const MAPPED: usize = 6;
+    pub(super) const UNMAPPED: usize = 8;
+
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static LAST_FRAMES: AtomicU64 = AtomicU64::new(0);
+    static LOGGING: AtomicBool = AtomicBool::new(false);
+
+    #[inline]
+    pub(super) fn add(which: usize, pages: usize) {
+        if !*ON {
+            return;
+        }
+        N[which].fetch_add(1, Ordering::Relaxed);
+        N[which + 1].fetch_add(pages as u64, Ordering::Relaxed);
+        let now = START.elapsed().as_millis() as u64;
+        let last = LAST.load(Ordering::Relaxed);
+        if now < last + 5000 || LOGGING.swap(true, Ordering::Acquire) {
+            return;
+        }
+        LAST.store(now, Ordering::Relaxed);
+        let frames_now = victory_gpu::queue::frames_presented();
+        let frames = frames_now
+            .saturating_sub(LAST_FRAMES.swap(frames_now, Ordering::Relaxed))
+            .max(1) as f64;
+        let n: Vec<f64> = N
+            .iter()
+            .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames)
+            .collect();
+        tracing::info!(
+            "physical mappings per frame ({frames} frames): XMemMapPhysicalPages {:.1} calls {:.1} pages, Scatter {:.1} calls {:.1} pages, GPU page-mapping copies {:.1} calls {:.1} pages; views mapped {:.1} ({:.1} pages), views unmapped {:.1} ({:.1} pages)",
+            n[0],
+            n[1],
+            n[2],
+            n[3],
+            n[4],
+            n[5],
+            n[6],
+            n[7],
+            n[8],
+            n[9]
+        );
+        LOGGING.store(false, Ordering::Release);
+    }
+}
+
 fn map_runs() -> bool {
     #[cfg(test)]
     if let Some(on) = tests::TEST_MAP_RUNS.with(std::cell::Cell::get) {
@@ -1234,6 +1332,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     if n == 0 {
         return address;
     }
+    map_count::add(map_count::MAP, n);
     let base = address as usize;
     // Read title memory and resolve slices before taking `PHYSICAL`: a fault
     // in title memory may wait for a mapping call on another thread.
@@ -1302,6 +1401,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
+    map_count::add(map_count::SCATTER, n);
     if !map_runs() {
         for i in 0..n {
             // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
@@ -1366,6 +1466,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
+    map_count::add(map_count::ALIAS, len / PAGE);
     let mut physical = physical();
     if map_runs() {
         alias_in_runs(&mut physical, to, from, len)
@@ -1575,6 +1676,7 @@ fn finish_map(
 ) -> bool {
     #[cfg(test)]
     tests::MAPS.with(|m| m.set(m.get() + 1));
+    map_count::add(map_count::MAPPED, len / PAGE);
     let mapped = slice.section.commit_shown(slice.index, base, len);
     let mapped = mapped
         && slice.section.shared.as_ref().is_none_or(|shared| {
@@ -1608,8 +1710,13 @@ fn finish_map(
         // Pages shown elsewhere already: guarded here too if they are there.
         victory_gpu::title_memory_aliased(at, &others);
     }
-    // Copies of title buffers reading these pages in place map them now.
-    if victory_gpu::physical_tiles() {
+    // Copies of title buffers reading these pages in place map them now,
+    // as does the arena of direct title memory. Pages of a section with no
+    // GPU heap cannot be mirrored: their lookups keep their copies.
+    if victory_gpu::direct_memory() {
+        victory_gpu::direct_foreign(base, len, slice.section.shared.is_none());
+    }
+    if victory_gpu::physical_tiles() || victory_gpu::direct_memory() {
         let tiles: Vec<Option<victory_gpu::Tile>> = (0..len / PAGE)
             .map(|k| slice.section.shared.as_ref()?.tile((slice.index + k) * PAGE))
             .collect();
@@ -1754,9 +1861,13 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
+        map_count::add(map_count::UNMAPPED, size / PAGE);
         shown_mut().forget(at, size, &slice);
-        if victory_gpu::physical_tiles() {
+        if victory_gpu::physical_tiles() || victory_gpu::direct_memory() {
             victory_gpu::physical_retiled(at, size, &vec![None; size / PAGE]);
+        }
+        if victory_gpu::direct_memory() {
+            victory_gpu::direct_foreign(at, size, false);
         }
         let going = victory_gpu::title_memory_unmapping(at, size);
         // SAFETY: a view we mapped; it becomes a placeholder again.
@@ -1863,6 +1974,24 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         let len = if kind & MEM_RELEASE != 0 { 0 } else { size };
         victory_gpu::title_memory_unmapping(address as usize, len)
     });
+    let placeholder = kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0;
+    if !placeholder && kind & MEM_RELEASE != 0 {
+        // Direct title memory in it: no longer mirrored, its heaps let go
+        // once the work before them is done.
+        victory_gpu::direct_released(address as usize, 0);
+    } else if !placeholder && kind & MEM_DECOMMIT != 0 && victory_gpu::direct_memory() {
+        // Direct title memory keeps its pages (the heap's), zeroed; the
+        // rest is decommitted as asked.
+        let rest = victory_gpu::direct_decommitting(address as usize, size);
+        if rest != [(address as usize, size)] {
+            // SAFETY: parts of the title's own range, decommitted as asked.
+            let freed = rest
+                .iter()
+                .all(|&(at, len)| unsafe { VirtualFree(at as *mut c_void, len, kind) } != 0);
+            drop(going);
+            return freed.into();
+        }
+    }
     // SAFETY: the title's own arguments.
     let freed = unsafe { VirtualFree(address, size, kind) };
     drop(going);
