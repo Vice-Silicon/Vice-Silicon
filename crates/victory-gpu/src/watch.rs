@@ -39,8 +39,8 @@
 //! [`fault_tracking`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
 
 /// Whether title writes may fault into a tracker: the guards here and the
 /// write watch of the runtime's pools (`victory_hle`'s `XMemVirtualAlloc`,
@@ -366,6 +366,81 @@ static OPENING_CV: Condvar = Condvar::new();
 /// it. Never acquired while holding [`GUARDS`], and [`GUARDS`] is never
 /// acquired while holding this lock.
 static PROTECT_SYSCALL: Mutex<()> = Mutex::new(());
+
+/// Number of virtual pages currently recorded in [`ALIAS_MIRROR`] so unaliased
+/// reads can skip locking entirely.
+static ALIAS_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Chunk size for coarse alias prefiltering (`1 << 8 = 256` pages = 16 MiB).
+const ALIAS_CHUNK_SHIFT: u32 = 8;
+
+/// Read-mostly incremental mirror of [`Guards::alias_of`] with an O(log M)
+/// per-chunk reference count map (`chunks`). Lock ordering is strictly
+/// `GUARDS -> ALIAS_MIRROR`; readers acquire only `ALIAS_MIRROR.read()` and never
+/// touch [`GUARDS`].
+struct AliasMirror {
+    map: BTreeMap<usize, Vec<usize>>,
+    chunks: BTreeMap<usize, u32>,
+}
+
+impl AliasMirror {
+    fn insert_link(&mut self, x: usize, y: usize) {
+        let links = self.map.entry(x).or_default();
+        if links.is_empty() {
+            *self.chunks.entry(x >> ALIAS_CHUNK_SHIFT).or_insert(0) += 1;
+        }
+        if !links.contains(&y) {
+            links.push(y);
+        }
+    }
+
+    fn dec_chunk(&mut self, page: usize) {
+        let chunk = page >> ALIAS_CHUNK_SHIFT;
+        if let Some(count) = self.chunks.get_mut(&chunk) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.chunks.remove(&chunk);
+            }
+        }
+    }
+
+    fn remove_page(&mut self, page: usize) {
+        let Some(others) = self.map.remove(&page) else {
+            return;
+        };
+        self.dec_chunk(page);
+        for other in others {
+            let empty = if let Some(links) = self.map.get_mut(&other) {
+                links.retain(|&p| p != page);
+                links.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                self.map.remove(&other);
+                self.dec_chunk(other);
+            }
+        }
+    }
+
+    fn overlaps_chunks(&self, first: usize, last: usize) -> bool {
+        if first >= last {
+            return false;
+        }
+        let c0 = first >> ALIAS_CHUNK_SHIFT;
+        let c1 = (last - 1) >> ALIAS_CHUNK_SHIFT;
+        if c0 == c1 {
+            self.chunks.contains_key(&c0)
+        } else {
+            self.chunks.range(c0..=c1).next().is_some()
+        }
+    }
+}
+
+static ALIAS_MIRROR: RwLock<AliasMirror> = RwLock::new(AliasMirror {
+    map: BTreeMap::new(),
+    chunks: BTreeMap::new(),
+});
 
 thread_local! {
     /// Whether this thread holds the guard lock. A guarded block it faults
@@ -1815,15 +1890,22 @@ fn remapped(g: &mut Held, first: usize, last: usize) {
     mark_retaken(g, first, last);
     // What it showed is not what it shows now: its links go, both ways.
     let stale: Vec<usize> = g.alias_of.range(first..last).map(|(&p, _)| p).collect();
-    for page in stale {
-        for other in g.alias_of.remove(&page).unwrap_or_default() {
-            if let Some(links) = g.alias_of.get_mut(&other) {
-                links.retain(|&p| p != page);
-                if links.is_empty() {
-                    g.alias_of.remove(&other);
+    if !stale.is_empty() {
+        for &page in &stale {
+            for other in g.alias_of.remove(&page).unwrap_or_default() {
+                if let Some(links) = g.alias_of.get_mut(&other) {
+                    links.retain(|&p| p != page);
+                    if links.is_empty() {
+                        g.alias_of.remove(&other);
+                    }
                 }
             }
         }
+        let mut mirror = ALIAS_MIRROR.write().unwrap_or_else(|e| e.into_inner());
+        for page in stale {
+            mirror.remove_page(page);
+        }
+        ALIAS_COUNT.store(mirror.map.len(), Ordering::Release);
     }
 }
 
@@ -2022,13 +2104,18 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
     }
     let mut g = guards();
     let page = at / PAGE;
-    for &other in others {
-        for (x, y) in [(other / PAGE, page), (page, other / PAGE)] {
-            let links = g.alias_of.entry(x).or_default();
-            if !links.contains(&y) {
-                links.push(y);
+    {
+        let mut mirror = ALIAS_MIRROR.write().unwrap_or_else(|e| e.into_inner());
+        for &other in others {
+            for (x, y) in [(other / PAGE, page), (page, other / PAGE)] {
+                let links = g.alias_of.entry(x).or_default();
+                if !links.contains(&y) {
+                    links.push(y);
+                }
+                mirror.insert_link(x, y);
             }
         }
+        ALIAS_COUNT.store(mirror.map.len(), Ordering::Release);
     }
     // If the new mapping cannot be guarded (a write the guards do not see is
     // under way through it), the page is changed; its bytes now may hold that
@@ -2045,36 +2132,47 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
 /// Whether a page of `[at, at + len)` is shown elsewhere too, as the
 /// runtime told when it mapped it (tracked or not): a write here changes
 /// the bytes there. Asked at submission, by a batch of refreshes that
-/// keeps what a copy into title memory cannot have changed; it takes the
-/// guard lock for one lookup and allocates nothing under it.
+/// keeps what a copy into title memory cannot have changed; checks the
+/// incremental [`ALIAS_MIRROR`] without taking [`GUARDS`].
 pub(crate) fn aliased(at: usize, len: usize) -> bool {
+    if len == 0 || ALIAS_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
-    guards().alias_of.range(first..last).next().is_some()
+    let mirror = ALIAS_MIRROR.read().unwrap_or_else(|e| e.into_inner());
+    mirror.overlaps_chunks(first, last) && mirror.map.range(first..last).next().is_some()
 }
 
 /// Alias pages (page numbers) mapping the same physical memory as `[at, at + len)`.
 pub(crate) fn alias_pages(at: usize, len: usize) -> Vec<usize> {
-    if len == 0 {
+    if len == 0 || ALIAS_COUNT.load(Ordering::Acquire) == 0 {
         return Vec::new();
     }
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
-    guards()
-        .alias_of
+    let mirror = ALIAS_MIRROR.read().unwrap_or_else(|e| e.into_inner());
+    if !mirror.overlaps_chunks(first, last) {
+        return Vec::new();
+    }
+    mirror
+        .map
         .range(first..last)
         .flat_map(|(_, o)| o.iter().copied())
         .collect()
 }
 
 /// Alias links `(page, linked_pages)` for pages in `[at, at + len)` under
-/// one lock acquisition, used to enforce a single canonical GPU buffer per
-/// physical backing.
+/// one read lock on [`ALIAS_MIRROR`], without taking [`GUARDS`].
 pub(crate) fn alias_links(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
-    if len == 0 {
+    if len == 0 || ALIAS_COUNT.load(Ordering::Acquire) == 0 {
         return Vec::new();
     }
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
-    guards()
-        .alias_of
+    let mirror = ALIAS_MIRROR.read().unwrap_or_else(|e| e.into_inner());
+    if !mirror.overlaps_chunks(first, last) {
+        return Vec::new();
+    }
+    mirror
+        .map
         .range(first..last)
         .map(|(&p, o)| (p, o.clone()))
         .collect()
@@ -3615,6 +3713,59 @@ pub(crate) mod tests {
         drop(t);
         title_memory_remapped(a, 2 * PAGE);
         title_memory_remapped(b, 2 * PAGE);
+    }
+
+    #[test]
+    fn alias_mirror_chunks_track_insert_gap_and_remap() {
+        let mut m = AliasMirror {
+            map: BTreeMap::new(),
+            chunks: BTreeMap::new(),
+        };
+        let c0_p0 = 1usize << ALIAS_CHUNK_SHIFT;
+        let c0_p2 = c0_p0 + 2;
+        let c2_p0 = 3usize << ALIAS_CHUNK_SHIFT;
+        m.insert_link(c0_p0, c2_p0);
+        m.insert_link(c2_p0, c0_p0);
+        m.insert_link(c0_p2, c2_p0 + 2);
+        m.insert_link(c2_p0 + 2, c0_p2);
+        assert_eq!(m.chunks.get(&(c0_p0 >> ALIAS_CHUNK_SHIFT)), Some(&2));
+        assert_eq!(m.chunks.get(&(c2_p0 >> ALIAS_CHUNK_SHIFT)), Some(&2));
+        assert!(m.overlaps_chunks(c0_p0, c0_p0 + 1));
+        assert!(m.overlaps_chunks(c0_p0 + 1, c0_p2 + 1));
+        assert!(!m.overlaps_chunks(2usize << ALIAS_CHUNK_SHIFT, (2usize << ALIAS_CHUNK_SHIFT) + 4));
+
+        m.remove_page(c0_p0);
+        assert_eq!(m.chunks.get(&(c0_p0 >> ALIAS_CHUNK_SHIFT)), Some(&1));
+        assert_eq!(m.chunks.get(&(c2_p0 >> ALIAS_CHUNK_SHIFT)), Some(&1));
+        assert!(!m.map.contains_key(&c2_p0));
+
+        let a = pool(3);
+        let b = pool(3);
+        let unrelated = pool(2);
+        title_memory_aliased(a, &[b]);
+        title_memory_aliased(a + 2 * PAGE, &[b + 2 * PAGE]);
+
+        assert!(aliased(a, PAGE));
+        assert!(aliased(b, PAGE));
+        assert!(!aliased(a + PAGE, PAGE));
+        assert!(!aliased(unrelated, 2 * PAGE));
+        assert_eq!(alias_pages(a, PAGE), vec![b / PAGE]);
+        assert_eq!(alias_pages(b + 2 * PAGE, PAGE), vec![(a + 2 * PAGE) / PAGE]);
+        assert_eq!(alias_links(a, 3 * PAGE).len(), 2);
+
+        title_memory_remapped(a, PAGE);
+        assert!(!aliased(a, PAGE));
+        assert!(!aliased(b, PAGE));
+        assert!(aliased(a + 2 * PAGE, PAGE));
+
+        title_memory_remapped(a, 3 * PAGE);
+        title_memory_remapped(b, 3 * PAGE);
+        assert!(!aliased(a + 2 * PAGE, PAGE));
+        assert!(alias_pages(a, 3 * PAGE).is_empty());
+
+        free(a);
+        free(b);
+        free(unrelated);
     }
 }
 
