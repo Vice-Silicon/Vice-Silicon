@@ -87,19 +87,33 @@ pub(crate) fn barrier(kind: Kind) -> bool {
 /// the order asked, heaps in first-seen order.
 pub(crate) struct Groups<K> {
     heaps: Vec<(K, Vec<u32>)>,
+    spare: Vec<Vec<u32>>,
 }
 
 impl<K: PartialEq> Default for Groups<K> {
     fn default() -> Self {
-        Self { heaps: Vec::new() }
+        Self {
+            heaps: Vec::new(),
+            spare: Vec::new(),
+        }
     }
 }
 
 impl<K: PartialEq> Groups<K> {
     pub(crate) fn push(&mut self, heap: K, index: u32) {
+        if let Some((k, indices)) = self.heaps.last_mut()
+            && *k == heap
+        {
+            indices.push(index);
+            return;
+        }
         match self.heaps.iter_mut().find(|(k, _)| *k == heap) {
             Some((_, indices)) => indices.push(index),
-            None => self.heaps.push((heap, vec![index])),
+            None => {
+                let mut indices = self.spare.pop().unwrap_or_default();
+                indices.push(index);
+                self.heaps.push((heap, indices));
+            }
         }
     }
 
@@ -107,7 +121,18 @@ impl<K: PartialEq> Groups<K> {
         self.heaps.is_empty()
     }
 
+    /// Calls `f` with each `(heap, indices)` pair in first-seen order and
+    /// recycles cleared index vectors for later barriers in the same list.
+    pub(crate) fn drain_with(&mut self, mut f: impl FnMut(K, &[u32])) {
+        for (heap, mut indices) in self.heaps.drain(..) {
+            f(heap, &indices);
+            indices.clear();
+            self.spare.push(indices);
+        }
+    }
+
     /// The pending lookups, heaps in first-seen order; none are left.
+    #[cfg(test)]
     pub(crate) fn drain(&mut self) -> std::vec::Drain<'_, (K, Vec<u32>)> {
         self.heaps.drain(..)
     }
@@ -272,5 +297,25 @@ mod tests {
         assert_eq!(classify(true, then, [4, 2, 0]), Outcome::HostRace);
         assert_eq!(classify(true, then, [4, 1, 1]), Outcome::Released);
         assert_eq!(classify(true, then, then), Outcome::Error);
+    }
+
+    #[test]
+    fn drain_with_recycles_buffers_and_preserves_order() {
+        let mut groups = Groups::default();
+        groups.push('a', 1);
+        groups.push('a', 2);
+        groups.push('b', 7);
+        groups.push('a', 3);
+
+        let mut seen = Vec::new();
+        groups.drain_with(|k, idxs| seen.push((k, idxs.to_vec())));
+        assert_eq!(seen, vec![('a', vec![1, 2, 3]), ('b', vec![7])]);
+        assert!(groups.is_empty());
+        assert_eq!(groups.spare.len(), 2);
+
+        groups.push('c', 9);
+        groups.drain_with(|k, idxs| seen.push((k, idxs.to_vec())));
+        assert_eq!(seen.last(), Some(&('c', vec![9])));
+        assert_eq!(groups.spare.len(), 2);
     }
 }

@@ -6581,10 +6581,10 @@ impl HostList {
             batch: &mut Batch,
             locks_saved: &mut u64,
         ) {
-            for (SameHeap(viewed), indices) in groups.drain() {
-                crate::bindless::refresh_slots(viewed, &indices, |s, a, l| batch.add(s, a, l));
+            groups.drain_with(|SameHeap(viewed), indices| {
+                crate::bindless::refresh_slots(viewed, indices, |s, a, l| batch.add(s, a, l));
                 *locks_saved += (indices.len() - 1) as u64;
-            }
+            });
         }
         for step in steps {
             let kind = step_group_kind(step);
