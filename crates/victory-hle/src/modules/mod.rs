@@ -11,6 +11,8 @@
 pub mod apu;
 pub mod audio;
 pub mod bink;
+#[cfg(windows)]
+pub mod crt;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
@@ -87,6 +89,12 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::virtual_free_module());
     #[cfg(windows)]
     all.push(xsystem::module());
+    // `VICTORY_DESCRIPTOR_STORES`: the title's memcpy, memmove and memset
+    // mark the slots of the adopted descriptor heap they write.
+    #[cfg(windows)]
+    if crt::enabled() {
+        all.push(crt::module());
+    }
     #[cfg(windows)]
     if fidelityfx::serving() {
         all.push(fidelityfx::module());
