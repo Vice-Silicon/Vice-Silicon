@@ -728,6 +728,58 @@ fn cached(
     )
 }
 
+/// A [`Converter`] for [`kept`]: `make`'s bytes for a container.
+struct Keep<F> {
+    id: &'static str,
+    version: u32,
+    make: F,
+    made: Mutex<Option<Vec<u8>>>,
+}
+
+impl<F: Fn() -> Vec<u8> + Send + Sync> Converter for Keep<F> {
+    fn id(&self) -> &'static str {
+        self.id
+    }
+    fn version(&self) -> u32 {
+        self.version
+    }
+    fn convert(&self, _: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let bytes = (self.make)();
+        *self.made.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes.clone());
+        Ok(bytes)
+    }
+}
+
+/// What `make` works out about `container`, kept beside its translation
+/// (the translator's folder, so a changed translator starts again; `id`
+/// and `version` name the working-out, which the caller bumps when its
+/// answer changes), and whether it was read rather than made. Without a
+/// cache, or where an entry cannot be written or read, `make`'s answer.
+pub(crate) fn kept(
+    id: &'static str,
+    version: u32,
+    container: &[u8],
+    make: impl Fn() -> Vec<u8> + Send + Sync,
+) -> (Vec<u8>, bool) {
+    let keep = Keep {
+        id,
+        version,
+        make,
+        made: Mutex::new(None),
+    };
+    let Some(cache) = CACHE.get() else {
+        return ((keep.make)(), false);
+    };
+    let path = cache.get_or_convert(&keep, container);
+    if let Some(bytes) = keep.made.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        return (bytes, false);
+    }
+    match path.ok().and_then(|path| crate::read_file(&path).ok()) {
+        Some(bytes) => (bytes, true),
+        None => ((keep.make)(), false),
+    }
+}
+
 const MAGIC: &[u8; 4] = b"VSH3";
 /// A container that does not translate: the reason follows.
 const REFUSED: &[u8; 4] = b"VSHE";
