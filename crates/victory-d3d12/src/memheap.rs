@@ -347,6 +347,7 @@ pub(crate) fn placed(
         format: 0,
         wrapped: key,
         base,
+        tiles: None,
     })
 }
 

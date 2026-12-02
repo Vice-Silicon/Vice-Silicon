@@ -475,70 +475,80 @@ fn zero_tile() -> Option<Tile> {
 }
 
 /// Maps `buffer`'s tiles from `first` on to `tiles` (zeros where `None`), in
-/// runs of one heap's consecutive tiles.
+/// runs of one heap's consecutive tiles, one `UpdateTileMappings` a heap
+/// with a region and range a run (our D3D12 turns each call into a
+/// mapping of its own on the GPU).
 fn map(queue: &ID3D12CommandQueue, buffer: &ID3D12Resource, first: u32, tiles: &[Option<Tile>]) {
+    // D3DMetal leaves a tile mapped as it was when asked to map it null
+    // (`a_buffer_on_gpu_physical_pages_is_read_and_written_in_place`): each
+    // goes to a tile of zeros of our own instead, as D3D12 reads a null
+    // tile. Shaders writing there (a title bug, as the memory is unmapped)
+    // can leave other bytes in it.
+    let zero = if tiles.iter().any(Option::is_none) {
+        zero_tile()
+    } else {
+        None
+    };
+    // Per heap: its runs (buffer tile, heap tile, count).
+    type Runs = Vec<(u32, u32, u32)>;
+    let mut heaps: Vec<(ID3D12Heap, Runs)> = Vec::new();
     let mut k = 0;
     while k < tiles.len() {
+        let Some(tile) = tiles[k].as_ref().or(zero.as_ref()) else {
+            k += 1;
+            continue;
+        };
         let mut n = 1;
-        match &tiles[k] {
-            Some(tile) => {
-                while tiles.get(k + n).is_some_and(|next| {
-                    next.as_ref().is_some_and(|next| {
-                        next.heap == tile.heap && next.index == tile.index + n as u32
-                    })
-                }) {
-                    n += 1;
-                }
-                let start = D3D12_TILED_RESOURCE_COORDINATE { X: first + k as u32, ..Default::default() };
-                let size = D3D12_TILE_REGION_SIZE { NumTiles: n as u32, ..Default::default() };
-                let flags = D3D12_TILE_RANGE_FLAG_NONE;
-                let count = n as u32;
-                // SAFETY: one region of our reserved buffer onto a live heap's tiles.
-                unsafe {
-                    queue.UpdateTileMappings(
-                        buffer,
-                        1,
-                        Some(&start),
-                        Some(&size),
-                        &tile.heap,
-                        1,
-                        Some(&flags),
-                        Some(&tile.index),
-                        Some(&count),
-                        D3D12_TILE_MAPPING_FLAG_NONE,
-                    );
-                }
-            }
-            None => {
-                // D3DMetal leaves a tile mapped as it was when asked to map
-                // it null (`a_buffer_on_gpu_physical_pages_is_read_and_written_in_place`):
-                // each goes to a tile of zeros of our own instead, as D3D12
-                // reads a null tile. Shaders writing there (a title bug, as
-                // the memory is unmapped) can leave other bytes in it.
-                let Some(zero) = zero_tile() else {
-                    k += 1;
-                    continue;
-                };
-                let start = D3D12_TILED_RESOURCE_COORDINATE { X: first + k as u32, ..Default::default() };
-                let size = D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() };
-                let flags = D3D12_TILE_RANGE_FLAG_NONE;
-                // SAFETY: one tile of our reserved buffer onto the live zero heap.
-                unsafe {
-                    queue.UpdateTileMappings(
-                        buffer,
-                        1,
-                        Some(&start),
-                        Some(&size),
-                        &zero.heap,
-                        1,
-                        Some(&flags),
-                        Some(&zero.index),
-                        Some(&1),
-                        D3D12_TILE_MAPPING_FLAG_NONE,
-                    );
-                }
+        if tiles[k].is_some() {
+            while tiles.get(k + n).is_some_and(|next| {
+                next.as_ref().is_some_and(|next| {
+                    next.heap == tile.heap && next.index == tile.index + n as u32
+                })
+            }) {
+                n += 1;
             }
         }
+        let run = (first + k as u32, tile.index, n as u32);
+        match heaps.iter_mut().find(|(h, _)| *h == tile.heap) {
+            Some((_, runs)) => runs.push(run),
+            None => heaps.push((tile.heap.clone(), vec![run])),
+        }
         k += n;
+    }
+    for (heap, runs) in heaps {
+        let starts: Vec<D3D12_TILED_RESOURCE_COORDINATE> = runs
+            .iter()
+            .map(|r| D3D12_TILED_RESOURCE_COORDINATE {
+                X: r.0,
+                ..Default::default()
+            })
+            .collect();
+        let sizes: Vec<D3D12_TILE_REGION_SIZE> = runs
+            .iter()
+            .map(|r| D3D12_TILE_REGION_SIZE {
+                NumTiles: r.2,
+                ..Default::default()
+            })
+            .collect();
+        let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; runs.len()];
+        let offsets: Vec<u32> = runs.iter().map(|r| r.1).collect();
+        let counts: Vec<u32> = runs.iter().map(|r| r.2).collect();
+        let n = runs.len() as u32;
+        // SAFETY: regions of our reserved buffer onto a live heap's tiles,
+        // a range a region, the arrays `n` long.
+        unsafe {
+            queue.UpdateTileMappings(
+                buffer,
+                n,
+                Some(starts.as_ptr()),
+                Some(sizes.as_ptr()),
+                &heap,
+                n,
+                Some(flags.as_ptr()),
+                Some(offsets.as_ptr()),
+                Some(counts.as_ptr()),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        }
     }
 }

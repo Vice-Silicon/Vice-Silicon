@@ -28,6 +28,9 @@ mod pipeline;
 mod residency;
 mod sizes;
 mod source;
+mod tiles;
+#[cfg(test)]
+mod tiles_tests;
 
 /// One conversion, as both sides lay it out (`victorymsc::ConvertParams`).
 #[repr(C)]
@@ -397,13 +400,31 @@ unsafe extern "C" fn library_from_source(args: *mut c_void) -> u32 {
     }
 }
 
+/// Unix call 11: Metal 4 placement heaps, placement sparse buffers and
+/// their mappings (`tiles`).
+unsafe extern "C" fn tiles(args: *mut c_void) -> u32 {
+    // SAFETY: the DLL passes a `TilesParams` it owns for the call.
+    let p = unsafe { &mut *args.cast::<tiles::TilesParams>() };
+    // SAFETY: the caller's Metal objects and arrays, live for the call.
+    match unsafe { tiles::run(p) } {
+        Ok(()) => {
+            p.error[0] = 0;
+            OK
+        }
+        Err(why) => fail_with(&mut p.error, &why),
+    }
+}
+
 /// The pipeline archive's call numbers ([`archive::call`],
 /// [`archive::pipeline`]).
 pub const ARCHIVE_CALLS: [usize; 2] = [9, 10];
 
+/// The tiles call's number ([`tiles`]).
+pub const TILES_CALL: usize = 11;
+
 /// Wine's table of this library's calls, by number.
 #[unsafe(no_mangle)]
-pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 11] = [
+pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 12] = [
     convert,
     release,
     render_pipeline,
@@ -415,6 +436,8 @@ pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 11
     library_from_source,
     archive::call,
     archive::pipeline,
+    tiles,
 ];
 
-const _: () = assert!(ARCHIVE_CALLS[1] + 1 == __wine_unix_call_funcs.len());
+const _: () = assert!(ARCHIVE_CALLS[1] + 1 == TILES_CALL);
+const _: () = assert!(TILES_CALL + 1 == __wine_unix_call_funcs.len());
