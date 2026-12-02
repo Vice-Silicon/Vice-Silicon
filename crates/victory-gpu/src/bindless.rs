@@ -735,7 +735,7 @@ impl Walk {
     /// leaves the heap ([`Inner::forget`]) before its resource goes.
     fn collect(
         &mut self,
-        staged: &mut std::collections::HashSet<*const crate::texture::Staging>,
+        staged: &mut PtrSet<*const crate::texture::Staging>,
         work: &mut Vec<(
             Arc<crate::texture::Staging>,
             Arc<crate::resource::HostTexture>,
@@ -1502,6 +1502,13 @@ fn left_kind(view: &View) -> (usize, u64, u64) {
     }
 }
 
+/// A set of addresses or resource keys hashed with
+/// [`crate::list_copies::PtrHasher`]: [`uploads_for_slot`] makes three at each
+/// submission and fills them with up to thousands of a heap's textures, where
+/// the standard library's SipHash, and growing from empty, showed in a profile
+/// of the submitting thread (`Sip13Rounds`, `reserve`).
+type PtrSet<T> = std::collections::HashSet<T, std::hash::BuildHasherDefault<crate::list_copies::PtrHasher>>;
+
 /// At submission, after its leading title copies: the textures the heaps of its
 /// heap-indexing lists view, and `textures` (staging and host texture of
 /// those its lists read through tables, `crate::texture::upload`), are
@@ -1575,7 +1582,7 @@ pub(crate) fn uploads_for_slot(
     // thread in a new shot, and title threads setting views waited on the
     // lock meanwhile (run evict5).
     let mut work: Vec<(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)> = Vec::new();
-    let mut staged = std::collections::HashSet::new();
+    let mut staged = PtrSet::with_capacity_and_hasher(textures.len(), Default::default());
     for (staging, copy) in textures {
         // A host copy wrote it in a submission made before this one (it
         // was not when the list was recorded).
@@ -1587,8 +1594,8 @@ pub(crate) fn uploads_for_slot(
         }
     }
     let worker_on = crate::heap_worker::on();
-    let mut done = std::collections::HashSet::new();
-    let mut walked = std::collections::HashSet::new();
+    let mut done = PtrSet::default();
+    let mut walked = PtrSet::default();
     if !worker_on {
         for viewed in heaps {
             let mut inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
