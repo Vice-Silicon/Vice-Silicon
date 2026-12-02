@@ -9,6 +9,8 @@ mod descriptors;
 mod flight;
 mod pipelines;
 #[cfg(test)]
+mod direct_tests;
+#[cfg(test)]
 mod present_probe;
 pub(crate) mod same_copy;
 pub(crate) use flight::{async_submit_enabled, flight1_enabled, probe_marked};
