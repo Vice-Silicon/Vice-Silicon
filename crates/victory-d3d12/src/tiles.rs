@@ -205,6 +205,7 @@ pub(crate) fn create_heap(
         .unwrap_or_else(|e| e.into_inner())
         .insert(memory.gpu, memory.cpu);
     residency::add_tiles(memory.heap);
+    crate::keeper::start();
     static TOLD: std::sync::Once = std::sync::Once::new();
     TOLD.call_once(|| {
         tracing::info!("victory-d3d12: heaps are Metal placement heaps (VICTORY_D3D12_TILES=1)");
