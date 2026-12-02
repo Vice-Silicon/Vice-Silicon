@@ -717,19 +717,22 @@ impl Default for Walk {
 }
 
 /// A texture of a [`Walk`], and what the walk found of it: its host
-/// texture, its staging, and the staging's clean marks
-/// ([`crate::texture::Staging::clean_marks`]).
+/// texture, its staging, its clean marks
+/// ([`crate::texture::Staging::clean_marks`]), and its title memory range
+/// (`Staging::memory_range`, cached so [`Walk::collect_checked`] can verify
+/// clean entries without upgrading weak references).
 struct Walked {
     resource: usize,
     copy: Option<std::sync::Weak<crate::resource::HostTexture>>,
     staging: Option<std::sync::Weak<crate::texture::Staging>>,
     clean: Option<(u32, Arc<AtomicBool>)>,
+    range: Option<(usize, usize)>,
 }
 
 impl Walked {
     /// Its host texture went: found again when next asked.
     fn forget_made(&mut self) {
-        (self.copy, self.staging, self.clean) = (None, None, None);
+        (self.copy, self.staging, self.clean, self.range) = (None, None, None, None);
     }
 }
 
@@ -742,6 +745,7 @@ impl Walk {
                 copy: None,
                 staging: None,
                 clean: None,
+                range: None,
             });
         }
     }
@@ -815,6 +819,7 @@ impl Walk {
                     };
                     e.staging = Some(Arc::downgrade(&s));
                     e.clean = s.clean_marks();
+                    e.range = Some(s.memory_range());
                     s
                 }
             };
@@ -851,6 +856,26 @@ impl Walk {
             }
         }
         for e in &mut self.entries {
+            // Fast path for warm, currently-clean entries: verify their cached
+            // title range with zero Weak::upgrade / Arc refcount traffic when
+            // disjoint from the in-flight writes.
+            if let (Some((bit, force)), Some((address, len))) = (&e.clean, e.range)
+                && crate::watch::clean_bit(Some(*bit))
+                && !force.load(Acquire)
+            {
+                if !conflicts(address, len) {
+                    continue;
+                }
+                if let Some(t) = e.copy.as_ref().and_then(std::sync::Weak::upgrade)
+                    && !t.is_given_up()
+                {
+                    if t.used_recently() && !t.host_written.load(Relaxed) {
+                        return Err(());
+                    }
+                    continue;
+                }
+                e.forget_made();
+            }
             let texture = match e.copy.as_ref().and_then(std::sync::Weak::upgrade) {
                 Some(t) if !t.is_given_up() => t,
                 _ => {
@@ -874,6 +899,7 @@ impl Walk {
                     };
                     e.staging = Some(Arc::downgrade(&s));
                     e.clean = s.clean_marks();
+                    e.range = Some(s.memory_range());
                     s
                 }
             };
