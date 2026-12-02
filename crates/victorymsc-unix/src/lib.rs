@@ -21,6 +21,7 @@ use victory_shader::msc::{Converter, InputElement, Purpose};
 
 #[macro_use]
 mod objc;
+mod archive;
 mod debug;
 mod dxbc;
 mod pipeline;
@@ -289,17 +290,39 @@ unsafe extern "C" fn release(args: *mut c_void) -> u32 {
 unsafe extern "C" fn render_pipeline(args: *mut c_void) -> u32 {
     // SAFETY: the DLL passes a `PipelineParams` it owns for the call.
     let p = unsafe { &mut *args.cast::<pipeline::PipelineParams>() };
+    // SAFETY: as above.
+    if unsafe { render_pipeline_with(p, None) }.is_some() {
+        OK
+    } else {
+        FAILED
+    }
+}
+
+/// Makes the render pipeline `p` describes, with `archive` if given
+/// (`archive::pipeline`): whether it came from the archive, or `None` with
+/// why not in `p.error`.
+///
+/// # Safety
+/// `p`'s Metal objects are live for the call.
+unsafe fn render_pipeline_with(
+    p: &mut pipeline::PipelineParams,
+    archive: Option<&archive::Archive>,
+) -> Option<bool> {
     p.pso = 0;
     if p.device == 0 || (p.vertex == 0 && p.kind != 2) {
-        return fail_with(&mut p.error, "no device or no vertex (mesh) function");
+        fail_with(&mut p.error, "no device or no vertex (mesh) function");
+        return None;
     }
     // SAFETY: the caller's Metal objects, live for the call.
-    match unsafe { pipeline::make(p) } {
-        Ok(()) => {
+    match unsafe { pipeline::make(p, archive) } {
+        Ok(hit) => {
             p.error[0] = 0;
-            OK
+            Some(hit)
         }
-        Err(why) => fail_with(&mut p.error, &why),
+        Err(why) => {
+            fail_with(&mut p.error, &why);
+            None
+        }
     }
 }
 
@@ -374,9 +397,13 @@ unsafe extern "C" fn library_from_source(args: *mut c_void) -> u32 {
     }
 }
 
+/// The pipeline archive's call numbers ([`archive::call`],
+/// [`archive::pipeline`]).
+pub const ARCHIVE_CALLS: [usize; 2] = [9, 10];
+
 /// Wine's table of this library's calls, by number.
 #[unsafe(no_mangle)]
-pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 9] = [
+pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 11] = [
     convert,
     release,
     render_pipeline,
@@ -386,4 +413,8 @@ pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 9]
     release_ex,
     size_and_align,
     library_from_source,
+    archive::call,
+    archive::pipeline,
 ];
+
+const _: () = assert!(ARCHIVE_CALLS[1] + 1 == __wine_unix_call_funcs.len());

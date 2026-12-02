@@ -1592,6 +1592,28 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 pub fn save_pipeline_cache() {
     library::save(true);
     known::flush();
+    write_host_pipeline_archive();
+}
+
+/// Has VIctory's own D3D12 on Metal write its Metal pipeline archive now
+/// (`VictoryPipelineArchiveWrite`, which does nothing unless
+/// `VICTORY_D3D12_PIPELINE_ARCHIVE` is set): the run ends the process
+/// without releasing the device. Another host D3D12 has no such export.
+#[cfg(windows)]
+fn write_host_pipeline_archive() {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    // SAFETY: plain module queries with NUL-terminated names; the export
+    // takes nothing and returns nothing.
+    unsafe {
+        let module = GetModuleHandleA(c"d3d12.dll".as_ptr().cast());
+        if module.is_null() {
+            return;
+        }
+        if let Some(f) = GetProcAddress(module, c"VictoryPipelineArchiveWrite".as_ptr().cast()) {
+            let f = std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn()>(f);
+            f();
+        }
+    }
 }
 
 /// The pre-build: a title pipeline made ahead of a run into the pipeline
