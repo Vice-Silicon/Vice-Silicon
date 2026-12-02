@@ -24,8 +24,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{
-    HeldSource, element_size, in_buffer, raw_structured, record_count, srv_desc, view_kind, view_stride,
-    widened_format, widened_w,
+    HeldSource, element_size, in_buffer, raw_structured, raw_structured_srv_align, record_count,
+    srv_desc, view_kind, view_stride, widened_format, widened_w,
 };
 use crate::bindless::Seen;
 use crate::descriptor::View;
@@ -163,52 +163,56 @@ pub(super) fn resolve(view: &View) -> Option<ResolvedBuffer> {
     let start = address.checked_add(first_elem.checked_mul(element)?)?;
     let len = u64::from(count).checked_mul(element)?;
 
-    let (shadow, own) = match &constant {
-        Some(found) if found.offset(start).is_multiple_of(element) => (found.clone(), false),
-        _ => crate::shadow::for_view(start, len, element)?,
-    };
-    let first = shadow.offset(start) / element;
-    if !in_buffer(&shadow.buffer, first, count, element) {
+    let raw_struct = raw_structured_srv_align(struct_stride, count, desc.Format.0);
+    if struct_stride > 0 && raw_structured() && raw_struct.is_none() {
+        // Fall back to `buffer_srv` for unaligned structured views and their warning.
         return None;
     }
-
-    let widened = if crate::under_wine()
-        && matches!(desc.Format.0, 6..=8)
-        && let Some(w) = widened_w(desc.Format.0)
-    {
-        shadow.widened(start, u64::from(count) * 12, w)
-    } else {
-        None
+    let view_align = raw_struct.map_or(element, |(align, _)| align);
+    let (shadow, own) = match &constant {
+        Some(found) if found.offset(start).is_multiple_of(view_align) => (found.clone(), false),
+        _ => crate::shadow::for_view(start, len, view_align)?,
     };
 
-    let buffer = match &widened {
-        Some(widened) => {
-            desc.Format = widened_format(desc.Format.0)?;
-            desc.Anonymous.Buffer.FirstElement = 0;
-            desc.Anonymous.Buffer.NumElements = count;
-            widened.buffer.clone()
+    let (widened, buffer) = if let Some((align, dwords)) = raw_struct {
+        let byte = shadow.offset(start);
+        if !byte.is_multiple_of(align) || !in_buffer(&shadow.buffer, byte / 4, dwords, 4) {
+            return None;
         }
-        None => {
-            desc.Anonymous.Buffer.FirstElement = first;
-            if struct_stride > 0 && raw_structured() {
-                let (byte, dwords) = (first * struct_stride, u64::from(count) * struct_stride / 4);
-                let align = if crate::under_wine() { 4 } else { 16 };
-                match u32::try_from(dwords) {
-                    Ok(dwords) if byte.is_multiple_of(align) && struct_stride.is_multiple_of(4) => {
-                        desc.Format = DXGI_FORMAT_R32_TYPELESS;
-                        desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
-                            FirstElement: byte / 4,
-                            NumElements: dwords,
-                            StructureByteStride: 0,
-                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-                        };
-                    }
-                    // Fall back to `buffer_srv` for unaligned structured views and their warning.
-                    _ => return None,
-                }
+        desc.Format = DXGI_FORMAT_R32_TYPELESS;
+        desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
+            FirstElement: byte / 4,
+            NumElements: dwords,
+            StructureByteStride: 0,
+            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+        };
+        (None, shadow.buffer.clone())
+    } else {
+        let first = shadow.offset(start) / element;
+        if !in_buffer(&shadow.buffer, first, count, element) {
+            return None;
+        }
+        let widened = if crate::under_wine()
+            && matches!(desc.Format.0, 6..=8)
+            && let Some(w) = widened_w(desc.Format.0)
+        {
+            shadow.widened(start, u64::from(count) * 12, w)
+        } else {
+            None
+        };
+        let buffer = match &widened {
+            Some(widened) => {
+                desc.Format = widened_format(desc.Format.0)?;
+                desc.Anonymous.Buffer.FirstElement = 0;
+                desc.Anonymous.Buffer.NumElements = count;
+                widened.buffer.clone()
             }
-            shadow.buffer.clone()
-        }
+            None => {
+                desc.Anonymous.Buffer.FirstElement = first;
+                shadow.buffer.clone()
+            }
+        };
+        (widened, buffer)
     };
 
     let seen = match constant {
