@@ -3741,6 +3741,15 @@ fn image_words(resource: &[u32; 14], desc: Option<&[u32; 10]>, unordered: bool) 
 /// The title memory a buffer shader or unordered access view reads: its
 /// address and length.
 pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
+    let (address, len, _) = buffer_range_and_align(view)?;
+    Some((address, len))
+}
+
+/// The title memory a buffer shader or unordered access view covers (address,
+/// length) and the host-copy byte alignment required by [`buffer_srv`] /
+/// [`buffer_uav`] (dword/16-byte aligned when lowered via [`raw_structured`],
+/// else element stride).
+fn buffer_range_and_align(view: &View) -> Option<(u64, u64, u64)> {
     let (base, words): (u64, &[u32; 10]) = match view {
         View::Shader(r, Some(desc)) => (
             crate::resource::buffer_bytes(*r as crate::object::This)?.0 as u64,
@@ -3752,11 +3761,11 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
         ),
         View::Unordered(r, _, Some(desc)) => {
             let base = crate::resource::buffer_bytes(*r as crate::object::This)?.0 as u64;
-            return unordered_range(base, desc);
+            return unordered_range_and_align(base, desc);
         }
         View::Placed(true, resource, desc) if resource[0] == 1 => {
             let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-            return unordered_range(base, desc[..10].try_into().ok()?);
+            return unordered_range_and_align(base, desc[..10].try_into().ok()?);
         }
         _ => return None,
     };
@@ -3764,30 +3773,40 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { desc.Anonymous.Buffer };
+    let align = raw_structured_srv_align(
+        u64::from(buffer.StructureByteStride),
+        buffer.NumElements,
+        desc.Format.0,
+    )
+    .map_or_else(|| element.max(1), |(a, _)| a);
     Some((
         base + buffer.FirstElement * element,
         u64::from(buffer.NumElements) * element,
+        align,
     ))
 }
 
 /// The host copy a buffer view's bytes are in (the one its host view
 /// reads, [`crate::shadow::for_view`]) and the view's title range.
 pub(crate) fn view_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
-    let (address, len) = buffer_range(view)?;
-    let (shadow, _) = crate::shadow::for_view(address, len, u64::from(view_stride(view)))?;
+    let (address, len, align) = buffer_range_and_align(view)?;
+    let (shadow, _) = crate::shadow::for_view(address, len, align)?;
     Some((shadow, address, len))
 }
 
-/// [`buffer_range`] of an unordered access view of memory at `base`.
-fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
+/// [`buffer_range_and_align`] of an unordered access view of memory at `base`.
+fn unordered_range_and_align(base: u64, words: &[u32; 10]) -> Option<(u64, u64, u64)> {
     let desc = uav_desc(words);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { desc.Anonymous.Buffer };
     let raw = buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
     let element = buffer_element(buffer.StructureByteStride, raw, desc.Format.0)?;
+    let align = raw_structured_uav_align(u64::from(buffer.StructureByteStride), buffer.NumElements)
+        .map_or_else(|| element.max(1), |(a, _)| a);
     Some((
         base + buffer.FirstElement * element,
         u64::from(buffer.NumElements) * element,
+        align,
     ))
 }
 
@@ -4141,65 +4160,71 @@ fn buffer_srv(
         once!(len, "buffer view of elements without a size");
         return None;
     }
+    let stride = u64::from(buffer.StructureByteStride);
+    let raw_struct = raw_structured_srv_align(stride, buffer.NumElements, desc.Format.0);
     // The copy its own bytes are in, its first element counted from there.
+    // When `raw_structured` lowers this structured SRV to a raw `R32_TYPELESS`
+    // view, only dword (Wine) or 16-byte (native) offset alignment is needed,
+    // letting views inside an enclosing zero-copy aliased heap avoid creating
+    // separate `exact()` shadow copies.
     let start = address + buffer.FirstElement * element;
-    let Some((shadow, own)) =
-        crate::shadow::for_view(start, u64::from(buffer.NumElements) * element, element)
-    else {
+    let bytes = u64::from(buffer.NumElements) * element;
+    let view_align = raw_struct.map_or(element, |(align, _)| align);
+    let Some((shadow, own)) = crate::shadow::for_view(start, bytes, view_align) else {
         #[cfg(feature = "diagnostics")]
         if REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
             tracing::info!(start = format_args!("{start:#x}"), len, element, count = buffer.NumElements, "refused buffer view: no host copy");
         }
         return None;
     };
-    buffer.FirstElement = shadow.offset(start) / element;
-    let (first, count) = (buffer.FirstElement, buffer.NumElements);
-    if !in_buffer(&shadow.buffer, first, count, element) {
-        #[cfg(feature = "diagnostics")]
-        if REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
-            tracing::info!(start = format_args!("{start:#x}"), first, count, element, "refused buffer view: empty or past its copy");
-        }
-        once!(first, count, element, "buffer view empty or past its host copy");
-        return None;
-    }
     let host = host()?;
-    if crate::under_wine()
-        && matches!(desc.Format.0, 6..=8)
-        && let Some(w) = widened_w(desc.Format.0)
-        && let Some(widened) = shadow.widened(start, u64::from(count) * 12, w)
-    {
-        desc.Format = widened_format(desc.Format.0).expect("a three-channel format");
-        buffer.FirstElement = 0;
-        buffer.NumElements = count;
-        let backend_desc = backend_srv(&desc)?;
-        host.create_srv(Some(&widened.buffer), Some(&backend_desc), at);
-        return Some(Some((
-            widened.buffer.clone(),
-            Some(HeldSource::Widened(widened, shadow.clone())),
-        )));
-    }
-    let stride = u64::from(buffer.StructureByteStride);
-    if stride > 0 && raw_structured() {
-        // Scalar and offset-only buffer reads emit `rawBufferLoad` on a raw
-        // handle (`victory_shader::emit`), which D3D12 leaves undefined on a
-        // structured SRV (NVIDIA treats the byte offset as an element index,
-        // hanging `WindNew` loops). NVIDIA, WARP and D3DMetal all read both
-        // raw handles and structured handles accurately from a raw view of the
-        // same bytes; under Wine/D3DMetal any dword-aligned start (`+8B` or
-        // `+680B`) works too, while native D3D12 requires 16-byte alignment.
-        let (byte, dwords) = (first * stride, u64::from(count) * stride / 4);
-        let align = if crate::shader_cache::under_wine() { 4 } else { 16 };
-        match u32::try_from(dwords) {
-            Ok(dwords) if byte.is_multiple_of(align) && stride.is_multiple_of(4) => {
-                desc.Format = DXGI_FORMAT_R32_TYPELESS;
-                desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
-                    FirstElement: byte / 4,
-                    NumElements: dwords,
-                    StructureByteStride: 0,
-                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-                };
+    if let Some((align, dwords)) = raw_struct {
+        let byte = shadow.offset(start);
+        if !byte.is_multiple_of(align) || !in_buffer(&shadow.buffer, byte / 4, dwords, 4) {
+            let (first, count, element) = (byte / 4, dwords, 4u64);
+            #[cfg(feature = "diagnostics")]
+            if REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+                tracing::info!(start = format_args!("{start:#x}"), first, count, element, "refused buffer view: empty or past its copy");
             }
-            _ => once!(byte, stride, "structured buffer view not made raw: unaligned"),
+            once!(first, count, element, "buffer view empty or past its host copy");
+            return None;
+        }
+        desc.Format = DXGI_FORMAT_R32_TYPELESS;
+        desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
+            FirstElement: byte / 4,
+            NumElements: dwords,
+            StructureByteStride: 0,
+            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+        };
+    } else {
+        buffer.FirstElement = shadow.offset(start) / element;
+        let (first, count) = (buffer.FirstElement, buffer.NumElements);
+        if !in_buffer(&shadow.buffer, first, count, element) {
+            #[cfg(feature = "diagnostics")]
+            if REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+                tracing::info!(start = format_args!("{start:#x}"), first, count, element, "refused buffer view: empty or past its copy");
+            }
+            once!(first, count, element, "buffer view empty or past its host copy");
+            return None;
+        }
+        if crate::under_wine()
+            && matches!(desc.Format.0, 6..=8)
+            && let Some(w) = widened_w(desc.Format.0)
+            && let Some(widened) = shadow.widened(start, u64::from(count) * 12, w)
+        {
+            desc.Format = widened_format(desc.Format.0).expect("a three-channel format");
+            buffer.FirstElement = 0;
+            buffer.NumElements = count;
+            let backend_desc = backend_srv(&desc)?;
+            host.create_srv(Some(&widened.buffer), Some(&backend_desc), at);
+            return Some(Some((
+                widened.buffer.clone(),
+                Some(HeldSource::Widened(widened, shadow.clone())),
+            )));
+        }
+        if stride > 0 && raw_structured() {
+            let byte = first * stride;
+            once!(byte, stride, "structured buffer view not made raw: unaligned");
         }
     }
     let backend_desc = backend_srv(&desc)?;
@@ -4210,10 +4235,51 @@ fn buffer_srv(
     )))
 }
 
-/// Whether structured buffer views are made raw ([`buffer_srv`]): under Wine
-/// (D3DMetal) and on NVIDIA hosts, both of which serve structured-handle and
-/// raw-handle `rawBufferLoad`s from a raw view of the same bytes.
-/// `VICTORY_RAW_STRUCTURED=0` or `=1` overrides.
+/// Alignment and dword count when a structured SRV will be lowered to a raw
+/// `R32_TYPELESS` view ([`raw_structured`]): scalar and offset-only buffer
+/// reads emit `rawBufferLoad` on a raw handle (`victory_shader::emit`), which
+/// D3D12 leaves undefined on a structured SRV (NVIDIA treats the byte offset as
+/// an element index, hanging `WindNew` loops). NVIDIA, WARP and D3DMetal/Metal
+/// all read both raw handles and structured handles accurately from a raw view
+/// of the same bytes; under Wine any dword-aligned start (`+8B` or `+680B`)
+/// works, while native D3D12 requires 16-byte alignment.
+fn raw_structured_srv_align(stride: u64, count: u32, format: i32) -> Option<(u64, u32)> {
+    if stride == 0
+        || !raw_structured()
+        || !stride.is_multiple_of(4)
+        || (crate::under_wine() && matches!(format, 6..=8))
+    {
+        return None;
+    }
+    let bytes = u64::from(count).checked_mul(stride)?;
+    let dwords = u32::try_from(bytes / 4).ok()?;
+    let align = if crate::shader_cache::under_wine() { 4 } else { 16 };
+    Some((align, dwords))
+}
+
+/// Alignment and dword count when a structured UAV will be lowered to a raw
+/// `R32_TYPELESS` view under Wine (`victory-d3d12` / D3DMetal both serve
+/// structured-handle and raw-handle loads, stores, and atomics from a raw UAV
+/// of the same bytes, with 4-byte offset alignment, avoiding `exact()` shadow
+/// copies and marked copy-backs inside zero-copy aliased heaps).
+fn raw_structured_uav_align(stride: u64, count: u32) -> Option<(u64, u32)> {
+    if stride == 0
+        || !crate::shader_cache::under_wine()
+        || !raw_structured()
+        || !stride.is_multiple_of(4)
+    {
+        return None;
+    }
+    let bytes = u64::from(count).checked_mul(stride)?;
+    let dwords = u32::try_from(bytes / 4).ok()?;
+    Some((4, dwords))
+}
+
+/// Whether structured buffer views are made raw ([`buffer_srv`], and under
+/// Wine [`buffer_uav`]): under Wine (D3DMetal / native Metal) and on NVIDIA
+/// hosts, both of which serve structured-handle and raw-handle `rawBufferLoad`s
+/// from a raw view of the same bytes. `VICTORY_RAW_STRUCTURED=0` or `=1`
+/// overrides.
 fn raw_structured() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -4270,20 +4336,41 @@ fn buffer_uav(
         once!(format, "three-channel typed unordered buffer view under Wine");
         return None;
     }
+    let stride = u64::from(buffer.StructureByteStride);
+    let raw_struct = raw_structured_uav_align(stride, buffer.NumElements);
     let start = address + buffer.FirstElement * element;
-    let (shadow, own) = crate::shadow::for_view(start, u64::from(buffer.NumElements) * element, element)?;
+    let bytes = u64::from(buffer.NumElements) * element;
+    let view_align = raw_struct.map_or(element, |(align, _)| align);
+    let (shadow, own) = crate::shadow::for_view(start, bytes, view_align)?;
     // SAFETY: a live buffer.
     let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
         once!("unordered access to a buffer whose host copy shaders cannot write");
         return None;
     }
-    buffer.FirstElement = shadow.offset(start) / element;
-    buffer.CounterOffsetInBytes = 0;
-    let (first, count) = (buffer.FirstElement, buffer.NumElements);
-    if !in_buffer(&shadow.buffer, first, count, element) {
-        once!(first, count, element, "unordered buffer view empty or past its host copy");
-        return None;
+    if let Some((align, dwords)) = raw_struct {
+        let byte = shadow.offset(start);
+        if !byte.is_multiple_of(align) || !in_buffer(&shadow.buffer, byte / 4, dwords, 4) {
+            let (first, count, element) = (byte / 4, dwords, 4u64);
+            once!(first, count, element, "unordered buffer view empty or past its host copy");
+            return None;
+        }
+        desc.Format = DXGI_FORMAT_R32_TYPELESS;
+        desc.Anonymous.Buffer = D3D12_BUFFER_UAV {
+            FirstElement: byte / 4,
+            NumElements: dwords,
+            StructureByteStride: 0,
+            CounterOffsetInBytes: 0,
+            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+        };
+    } else {
+        buffer.FirstElement = shadow.offset(start) / element;
+        buffer.CounterOffsetInBytes = 0;
+        let (first, count) = (buffer.FirstElement, buffer.NumElements);
+        if !in_buffer(&shadow.buffer, first, count, element) {
+            once!(first, count, element, "unordered buffer view empty or past its host copy");
+            return None;
+        }
     }
     let host = host()?;
     if typed_three_channel {
@@ -7782,5 +7869,380 @@ void main(uint3 id : SV_DispatchThreadID) {
             0x2000_0000 + 170 + 343, // MUBUF structured [2] + 12
         ];
         assert_eq!(got, expected);
+    }
+
+    /// End-to-end test that structured SRVs and (under Wine) structured UAVs
+    /// placed at a 256-byte-aligned offset that is NOT a multiple of their
+    /// `StructureByteStride` (`680`) reuse the parent buffer's host shadow
+    /// without allocating an `exact()` copy (`buffer_srv`, `buffer_uav`,
+    /// `quick::resolve_buffer`, and `view_copy` all agree), and that raw loads,
+    /// structured loads, raw stores, structured stores, and structured atomics
+    /// all read and write the exact expected offsets inside the parent buffer.
+    #[test]
+    fn structured_srv_and_uav_at_unaligned_stride_offset_reuse_parent_shadow() {
+        use crate::pipeline::{Shader, Translated, host::HostPipeline};
+        use victory_shader::native::{ComputeIo, StageIo};
+        use victory_shader::{
+            Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource,
+            emit, io, ir, resource, structure,
+        };
+        use windows::core::Interface;
+
+        let Some(host) = host() else {
+            return;
+        };
+        let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL_6_6,
+        };
+        // SAFETY: valid feature support query.
+        let ok = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_SHADER_MODEL,
+                (&raw mut sm).cast(),
+                size_of_val(&sm) as u32,
+            )
+        };
+        if ok.is_err() || sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
+            return;
+        }
+
+        // Shader: reads SRV (stride 680) via raw MUBUF @ 0xC4, SMEM @ 0xC4,
+        // and structured [2]+12; writes UAV (stride 680) via raw MUBUF @ 0xC4,
+        // raw MUBUF @ 0xC8 (SMEM value), structured [2]+12, and structured
+        // buffer_atomic_add(+7) at [1]+8.
+        let code_words: &[u32] = &[
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (SRV slot 0)
+            0xBE86_0301, // s_mov_b32 s6, s1
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0xF408_0303,
+            0xFA00_0000, // s_load_dwordx4 s[12:15], s[6:7], 0x0 (UAV slot 1)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF420_0404,
+            0xFA00_00C4, // s_buffer_load_dword s16, s[8:11], 0xC4
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E08_0210, // v_mov_b32 v4, s16
+            0xE030_00C4,
+            0x8002_0100, // buffer_load_dword v1, off, s[8:11], 0 offset:0xC4
+            0x7E04_0282, // v_mov_b32 v2, 2
+            0xE030_200C,
+            0x8002_0302, // buffer_load_dword v3, v2, s[8:11], 0 idxen offset:12
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xE070_00C4,
+            0x8003_0100, // buffer_store_dword v1, off, s[12:15], 0 offset:0xC4
+            0xE070_00C8,
+            0x8003_0400, // buffer_store_dword v4, off, s[12:15], 0 offset:0xC8
+            0xE070_200C,
+            0x8003_0302, // buffer_store_dword v3, v2, s[12:15], 0 idxen offset:12
+            0x7E0A_0287, // v_mov_b32 v5, 7
+            0x7E0C_0281, // v_mov_b32 v6, 1
+            0xE0C8_2008,
+            0x8003_0506, // buffer_atomic_add v5, v6, s[12:15], 0 idxen offset:8
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: (0..2)
+                .map(|slot| RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: slot,
+                    slot,
+                })
+                .collect(),
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 680,
+                    dwords: 4,
+                    user_data: 0,
+                    slot: 0,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 680,
+                    dwords: 4,
+                    user_data: 1,
+                    slot: 1,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 2 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: code_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let mut container = vec![0; 32];
+        container[..4].copy_from_slice(b"DXBC");
+        container[20..24].copy_from_slice(&1u32.to_le_bytes());
+        container[24..28].copy_from_slice(&32u32.to_le_bytes());
+        let c = Container::parse(&container).unwrap();
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let hs = emit::emit(&c, &native, &p, &st, &io, &res).unwrap();
+        let ud_spec = hs.user_data.clone();
+        let shader = Shader::for_test(
+            "compute",
+            Translated {
+                host: hs,
+                used: native.used,
+                used_written: Vec::new(),
+                write_unknown: true,
+                threads: None,
+            },
+        );
+        let Some(hp) = HostPipeline::new(&[shader], None, |_, _| {}) else {
+            panic!("synthetic structured-SRV/UAV pipeline");
+        };
+
+        // 16 KiB parent buffer; SRV starts at +256B and UAV starts at +4352B
+        // (both 256-byte aligned, neither a multiple of stride 680).
+        const BYTES_LEN: usize = 16384;
+        const SRV_OFF: usize = 256;
+        const UAV_OFF: usize = 4352;
+        const STRIDE: u32 = 680;
+        const COUNT: u32 = 4;
+        let mut backing: Vec<u32> = (0..(BYTES_LEN / 4) as u32)
+            .map(|i| 0x3000_0000 + i)
+            .collect();
+        let mem = backing.as_mut_ptr();
+        crate::shadow::register(mem as usize, mem as u64, BYTES_LEN as u64);
+        let parent_shadow =
+            crate::shadow::find(mem as u64, BYTES_LEN as u64).expect("registered parent shadow");
+
+        // Verify `view_copy` and `quick::resolve` agree with `buffer_srv`
+        // and `buffer_uav` on reusing `parent_shadow` (no `exact()` copy).
+        let srv_addr = mem as u64 + SRV_OFF as u64;
+        let uav_addr = mem as u64 + UAV_OFF as u64;
+        let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: COUNT,
+                    StructureByteStride: STRIDE,
+                    Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                },
+            },
+        };
+        let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: COUNT,
+                    StructureByteStride: STRIDE,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                },
+            },
+        };
+        let mut placed_srv_words = [0u32; 16];
+        // SAFETY: `D3D12_SHADER_RESOURCE_VIEW_DESC` is 40 bytes (10 `u32`s) of POD.
+        placed_srv_words[..10].copy_from_slice(&unsafe {
+            std::ptr::from_ref(&srv_desc).cast::<[u32; 10]>().read_unaligned()
+        });
+        placed_srv_words[10] = srv_addr as u32;
+        placed_srv_words[11] = (srv_addr >> 32) as u32;
+        let mut buf_res = [0u32; 14];
+        buf_res[0] = 1;
+        let srv_view = View::Placed(false, buf_res, placed_srv_words);
+
+        let mut placed_uav_words = [0u32; 16];
+        // SAFETY: `D3D12_UNORDERED_ACCESS_VIEW_DESC` is 40 bytes (10 `u32`s) of POD.
+        placed_uav_words[..10].copy_from_slice(&unsafe {
+            std::ptr::from_ref(&uav_desc).cast::<[u32; 10]>().read_unaligned()
+        });
+        placed_uav_words[10] = uav_addr as u32;
+        placed_uav_words[11] = (uav_addr >> 32) as u32;
+        let uav_view = View::Placed(true, buf_res, placed_uav_words);
+
+        if raw_structured_srv_align(u64::from(STRIDE), COUNT, 0).is_some() {
+            let (vc_srv, addr, len) = view_copy(&srv_view).expect("view_copy srv");
+            assert_eq!((addr, len), (srv_addr, u64::from(COUNT) * u64::from(STRIDE)));
+            assert!(
+                std::sync::Arc::ptr_eq(&vc_srv, &parent_shadow),
+                "raw-lowered structured SRV view_copy must reuse parent shadow"
+            );
+            let quick_srv = quick::resolve(&srv_view).expect("quick::resolve");
+            assert!(quick_srv.held().is_none(), "quick::resolve must not allocate exact() copy");
+            assert_eq!(
+                quick_srv.buffer.as_raw(),
+                parent_shadow.buffer.as_raw(),
+                "quick::resolve must reuse parent shadow buffer"
+            );
+        }
+        if raw_structured_uav_align(u64::from(STRIDE), COUNT).is_some() {
+            let (vc_uav, addr, len) = view_copy(&uav_view).expect("view_copy uav");
+            assert_eq!((addr, len), (uav_addr, u64::from(COUNT) * u64::from(STRIDE)));
+            assert!(
+                std::sync::Arc::ptr_eq(&vc_uav, &parent_shadow),
+                "raw-lowered structured UAV view_copy must reuse parent shadow"
+            );
+        }
+
+        // SAFETY: shader-visible heap with 2 slots.
+        let d3d_heap: ID3D12DescriptorHeap = unsafe {
+            host.device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        // SAFETY: live descriptor heap.
+        let cpu = unsafe { d3d_heap.GetCPUDescriptorHandleForHeapStart() };
+        // SAFETY: plain device query.
+        let step = unsafe {
+            host.device
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        } as usize;
+
+        let srv_kept = buffer_srv(srv_addr, u64::from(COUNT) * u64::from(STRIDE), srv_desc, cpu)
+            .expect("buffer_srv succeeds")
+            .expect("holds shadow buffer");
+        if raw_structured_srv_align(u64::from(STRIDE), COUNT, 0).is_some() {
+            assert!(srv_kept.1.is_none(), "buffer_srv must not allocate exact() copy");
+            assert_eq!(srv_kept.0.as_raw(), parent_shadow.buffer.as_raw());
+        }
+
+        let uav_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: cpu.ptr + step,
+        };
+        let uav_kept = buffer_uav(uav_addr, u64::from(COUNT) * u64::from(STRIDE), uav_desc, uav_cpu)
+            .expect("buffer_uav succeeds")
+            .expect("holds uav buffer");
+        let uav_resource = uav_kept.0.clone();
+        let uav_reused_parent = raw_structured_uav_align(u64::from(STRIDE), COUNT).is_some();
+        if uav_reused_parent {
+            assert!(uav_kept.1.is_none(), "buffer_uav must not allocate exact() copy");
+            assert_eq!(uav_kept.0.as_raw(), parent_shadow.buffer.as_raw());
+        }
+
+        let list = host.new_list().unwrap();
+        parent_shadow.refresh(&list, mem as u64, BYTES_LEN as u64);
+        if let Some(HeldSource::Shadow(own_srv)) = &srv_kept.1 {
+            own_srv.refresh(&list, srv_addr, u64::from(COUNT) * u64::from(STRIDE));
+        }
+        if let Some(HeldSource::Shadow(own_uav)) = &uav_kept.1 {
+            own_uav.refresh(&list, uav_addr, u64::from(COUNT) * u64::from(STRIDE));
+        }
+
+        let mut ud = vec![0u32; hp.stages[0].user_data.map_or(1, |(_, n)| n as usize)];
+        for u in &ud_spec {
+            ud[u.index as usize] = 32 * u32::from(u.slot);
+        }
+        let (readback_src_off, readback_len) = match &uav_kept.1 {
+            Some(HeldSource::Shadow(own_uav)) => {
+                (own_uav.offset(uav_addr), u64::from(COUNT) * u64::from(STRIDE))
+            }
+            _ => (0, BYTES_LEN as u64),
+        };
+        let (readback, rb_ptr) = list.readback(host, readback_len).unwrap();
+        // SAFETY: open list with heap, root signature, constants, and PSO bound.
+        unsafe {
+            list.list.SetDescriptorHeaps(&[Some(d3d_heap.clone())]);
+            list.list.SetComputeRootSignature(&hp.root);
+            list.list
+                .SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+            list.list.SetPipelineState(&hp.pso);
+            list.list.Dispatch(1, 1, 1);
+            crate::backend::HostCommands::buffer_barrier(
+                &list,
+                &uav_resource,
+                crate::backend::BufferState::UnorderedAccess,
+                crate::backend::BufferState::CopySource,
+            );
+            list.list.CopyBufferRegion(
+                &readback,
+                0,
+                &uav_resource,
+                readback_src_off,
+                readback_len,
+            );
+        }
+        list.close();
+        host.execute(&[&list]);
+
+        // SAFETY: plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        // SAFETY: GPU execution finished; readback holds `readback_len / 4` dwords.
+        let got = unsafe { std::slice::from_raw_parts(rb_ptr.cast::<u32>(), (readback_len / 4) as usize) };
+        let base_dword = if uav_reused_parent { UAV_OFF / 4 } else { 0 };
+        let srv_base_dword = (SRV_OFF / 4) as u32;
+        let expect_raw_c4 = 0x3000_0000 + srv_base_dword + (0xC4 / 4);
+        let expect_struct_2_12 = 0x3000_0000 + srv_base_dword + (2 * STRIDE + 12) / 4;
+        let atomic_initial = 0x3000_0000 + (UAV_OFF as u32 + STRIDE + 8) / 4;
+
+        if uav_reused_parent {
+            // Raw-handle stores onto a structured UAV are only defined when
+            // `buffer_uav` lowered the structured UAV to a raw view (Wine).
+            assert_eq!(got[base_dword + (0xC4 / 4)], expect_raw_c4, "MUBUF raw store @ +0xC4");
+            assert_eq!(got[base_dword + (0xC8 / 4)], expect_raw_c4, "SMEM raw value stored @ +0xC8");
+        }
+        assert_eq!(
+            got[base_dword + ((2 * STRIDE + 12) / 4) as usize],
+            expect_struct_2_12,
+            "MUBUF structured store @ [2]+12"
+        );
+        assert_eq!(
+            got[base_dword + ((STRIDE + 8) / 4) as usize],
+            atomic_initial + 7,
+            "MUBUF structured atomic_add @ [1]+8"
+        );
+        if uav_reused_parent {
+            // Confirm untouched sentinel before UAV range was not corrupted.
+            assert_eq!(got[base_dword - 1], 0x3000_0000 + (base_dword - 1) as u32);
+        }
+
+        drop((srv_kept, uav_kept, uav_resource, parent_shadow));
+        crate::shadow::unregister(mem as usize, mem as u64);
+        drop(backing);
+    }
+
+    #[test]
+    fn raw_structured_alignment_rejects_unaligned_stride_overflow_and_three_channel_format() {
+        assert_eq!(raw_structured_srv_align(0, 4, 0), None);
+        assert_eq!(raw_structured_srv_align(6, 4, 0), None);
+        assert_eq!(raw_structured_srv_align(680, u32::MAX, 0), None);
+        assert_eq!(raw_structured_uav_align(0, 4), None);
+        assert_eq!(raw_structured_uav_align(6, 4), None);
+        assert_eq!(raw_structured_uav_align(680, u32::MAX), None);
+        if crate::under_wine() {
+            assert_eq!(raw_structured_srv_align(12, 4, 6), None);
+            assert_eq!(raw_structured_srv_align(12, 4, 7), None);
+            assert_eq!(raw_structured_srv_align(12, 4, 8), None);
+        }
+        if raw_structured() {
+            let expected_align = if crate::shader_cache::under_wine() { 4 } else { 16 };
+            assert_eq!(raw_structured_srv_align(680, 4, 0), Some((expected_align, 680)));
+            if crate::shader_cache::under_wine() {
+                assert_eq!(raw_structured_uav_align(680, 4), Some((4, 680)));
+            } else {
+                assert_eq!(raw_structured_uav_align(680, 4), None);
+            }
+        } else {
+            assert_eq!(raw_structured_srv_align(680, 4, 0), None);
+            assert_eq!(raw_structured_uav_align(680, 4), None);
+        }
     }
 }
