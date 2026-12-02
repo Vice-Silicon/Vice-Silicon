@@ -1,9 +1,10 @@
 //! Compiles the tests' Metal kernel and frame generation's kernels
 //! (`src/framegen_msl.rs`) where Apple's Metal compiler is (a Mac with
-//! Xcode). Elsewhere the GPU test is left out (`victory_test_metallib`) and
-//! frame generation is unavailable (`victory_framegen_kernel`). The sources
-//! live in Rust strings, so that the repository holds only file types its
-//! asset policy allows.
+//! Xcode). Without `xcrun metal`, `framegen.metal` is compiled at run time
+//! through `victorymsc` (`newLibraryWithSource:`, as in `victory-d3d12`),
+//! while the GPU test `no_copy` stays behind `victory_test_metallib`. The
+//! sources live in Rust strings, so that the repository holds only file
+//! types its asset policy allows.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -69,9 +70,5 @@ fn main() {
     }
     if metallib(&out, "framegen", FRAMEGEN_MSL) {
         println!("cargo::rustc-cfg=victory_framegen_kernel");
-    } else {
-        println!(
-            "cargo::warning=no Metal compiler (xcrun metal) or framegen_msl.rs did not compile: no frame generation"
-        );
     }
 }

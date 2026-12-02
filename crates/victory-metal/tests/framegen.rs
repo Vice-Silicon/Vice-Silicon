@@ -16,7 +16,7 @@
 //! without). Run with `tools/macos/test-wine.sh -p victory-metal --test
 //! framegen --release -- --nocapture`.
 
-#![cfg(all(windows, victory_framegen_kernel))]
+#![cfg(windows)]
 
 use std::sync::Mutex;
 

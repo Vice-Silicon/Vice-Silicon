@@ -33,6 +33,12 @@ use crate::{
     STORAGE_PRIVATE, Size, TextureInfo, Winemetal, compute, scope, texture_type, texture_usage,
 };
 
+/// The kernels' MSL source, as `build.rs` wrote it.
+static SOURCE: &str = concat!(
+    include_str!(concat!(env!("OUT_DIR"), "/framegen.metal")),
+    "\0"
+);
+
 #[cfg(victory_framegen_kernel)]
 static KERNELS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/framegen.metallib"));
 
@@ -167,29 +173,44 @@ impl Kernels {
             .map_err(Clone::clone)
     }
 
-    #[cfg(victory_framegen_kernel)]
-    fn make(wm: &Winemetal, device: Handle) -> Result<Kernels, String> {
-        let pso = |name: &std::ffi::CStr| {
-            wm.compute_pipeline(device, KERNELS, name)
-                .map_err(|e| format!("{}: {e}", name.to_string_lossy()))
-        };
-        Ok(Kernels {
-            pack_depth: pso(c"fg_pack_depth")?,
-            pack_float: pso(c"fg_pack_float")?,
-            clear: pso(c"fg_clear")?,
-            scatter_depth: pso(c"fg_scatter_depth")?,
-            scatter_motion: pso(c"fg_scatter_motion")?,
-            fill: pso(c"fg_fill")?,
-            mask: pso(c"fg_mask")?,
-            resolve: pso(c"fg_resolve")?,
-            split: pso(c"fg_split")?,
-            ui_over: pso(c"fg_ui_over")?,
-        })
+    fn library(wm: &Winemetal, device: Handle) -> Result<Handle, String> {
+        let from_source = std::env::var("VICTORY_D3D12_KERNELS").is_ok_and(|v| v == "source");
+        #[cfg(victory_framegen_kernel)]
+        if !from_source {
+            return wm.library(device, KERNELS).map_err(str::to_owned);
+        }
+        let _ = (wm, from_source);
+        let msc = crate::Msc::get()
+            .ok_or_else(|| "no victorymsc to compile frame generation's Metal kernels".to_owned())?;
+        let source = std::ffi::CStr::from_bytes_with_nul(SOURCE.as_bytes())
+            .map_err(|_| "a NUL inside frame generation's Metal source".to_owned())?;
+        msc.library_from_source(device, source)
     }
 
-    #[cfg(not(victory_framegen_kernel))]
-    fn make(_: &Winemetal, _: Handle) -> Result<Kernels, String> {
-        Err("frame generation's kernels were not built (no Metal compiler at build time)".into())
+    fn make(wm: &Winemetal, device: Handle) -> Result<Kernels, String> {
+        let library = Self::library(wm, device)?;
+        let pso = |name: &std::ffi::CStr| {
+            wm.compute_pipeline_in(device, library, name)
+                .map_err(|e| format!("{}: {e}", name.to_string_lossy()))
+        };
+        let made = (|| {
+            Ok(Kernels {
+                pack_depth: pso(c"fg_pack_depth")?,
+                pack_float: pso(c"fg_pack_float")?,
+                clear: pso(c"fg_clear")?,
+                scatter_depth: pso(c"fg_scatter_depth")?,
+                scatter_motion: pso(c"fg_scatter_motion")?,
+                fill: pso(c"fg_fill")?,
+                mask: pso(c"fg_mask")?,
+                resolve: pso(c"fg_resolve")?,
+                split: pso(c"fg_split")?,
+                ui_over: pso(c"fg_ui_over")?,
+            })
+        })();
+        // SAFETY: `library` was retained by `Winemetal::library` or
+        // `Msc::library_from_source`; each created pipeline keeps what it needs.
+        unsafe { (wm.NSObject_release)(library) };
+        made
     }
 }
 
