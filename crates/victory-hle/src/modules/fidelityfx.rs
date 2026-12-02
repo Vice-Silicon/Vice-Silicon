@@ -920,6 +920,7 @@ fn dispatch_metalfx(ctx_ptr: *mut *mut c_void, desc: *mut Header) -> u32 {
                     };
                     fg_pack = Some((kernels, snap_owned.clone(), pack));
                     fg_handoff = Some(victory_gpu::external::FrameGenSnapshot {
+                        generation: 0,
                         snapshot: snap_owned,
                         render,
                         motion_scale,
@@ -996,7 +997,7 @@ fn dispatch_metalfx(ctx_ptr: *mut *mut c_void, desc: *mut Header) -> u32 {
         return PARAMETER;
     }
     if let Some(snap) = fg_handoff {
-        victory_gpu::external::push_framegen_snapshot(snap);
+        victory_gpu::external::attach_framegen_snapshot(list, snap);
     }
     OK
 }

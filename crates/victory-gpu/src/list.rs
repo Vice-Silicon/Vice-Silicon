@@ -151,9 +151,36 @@ struct List {
     /// The calls written down for a later translation (`defer`).
     #[cfg(windows)]
     defer: defer::Deferred,
+    /// FrameGen depth+motion snapshot recorded on this list, published in
+    /// submission order on `ExecuteCommandLists` and cleared on `Reset`.
+    #[cfg(windows)]
+    framegen_snapshot: std::sync::Mutex<Option<crate::external::FrameGenSnapshot>>,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
+
+/// Attaches a FrameGen depth+motion snapshot to a title command list until it
+/// is reset or released.
+#[cfg(windows)]
+pub(crate) fn set_framegen_snapshot(this: This, snap: crate::external::FrameGenSnapshot) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the caller passes one of our title command lists.
+    let slot = unsafe { &(*this.cast::<List>()).framegen_snapshot };
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+}
+
+/// Clones any FrameGen snapshot recorded on `this` when the list is submitted.
+#[cfg(windows)]
+pub(crate) fn clone_framegen_snapshot(this: This) -> Option<crate::external::FrameGenSnapshot> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the caller passes one of our title command lists.
+    let slot = unsafe { &(*this.cast::<List>()).framegen_snapshot };
+    slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
@@ -764,6 +791,8 @@ fn new_list(
         },
         #[cfg(windows)]
         defer: Default::default(),
+        #[cfg(windows)]
+        framegen_snapshot: Default::default(),
     });
     let hr = object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     if hr == S_OK {
@@ -865,6 +894,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let old = std::mem::take(&mut *state);
         state.reset(pipeline);
         drop(state);
+        // SAFETY: the title passes one of our lists.
+        let fg_slot = unsafe { &(*this.cast::<List>()).framegen_snapshot };
+        let _ = fg_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         leave(held, uploads, old);
         defer::pin(this, pipeline);
     }

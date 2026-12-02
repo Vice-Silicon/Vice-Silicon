@@ -9959,6 +9959,23 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        self.present_with_framegen(
+            texture,
+            state,
+            overlay,
+            frame,
+            crate::external::take_latest_framegen_snapshot(),
+        )
+    }
+
+    pub(crate) fn present_with_framegen(
+        &self,
+        texture: &ID3D12Resource,
+        state: u32,
+        overlay: Option<(&ID3D12Resource, u32)>,
+        frame: u64,
+        fg_snap: Option<crate::external::FrameGenSnapshot>,
+    ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let Some(picture_format) = swap_format(desc.Format) else {
@@ -10164,7 +10181,7 @@ impl Host {
                     && let Some((prev_pic, interp_out)) =
                         fg.ensure_surfaces(&self.device, width, height, format)
                 {
-                    let snap = crate::external::take_latest_framegen_snapshot();
+                    let snap = fg_snap;
                     let can_interp = fg.has_prev()
                         && snap.as_ref().is_some_and(|s| !s.reset)
                         && p.copy_real.is_some();
