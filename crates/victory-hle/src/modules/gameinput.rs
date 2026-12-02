@@ -2302,6 +2302,10 @@ mod tests {
         }
     }
 
+    fn forward_key() -> KeyState {
+        key(if is_azerty_layout() { b'Z' } else { b'W' })
+    }
+
     #[test]
     fn keys_feed_the_keyboard_and_the_stand_in_pad() {
         let (hub, host) = fake();
@@ -2309,7 +2313,7 @@ mod tests {
         register(hub, KEYBOARD_KIND, 2, &log);
         assert_eq!(*log.lock().unwrap(), [(KEYBOARD, STATUS_CONNECTED, 0)]);
 
-        let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(b'C')];
+        let keys = vec![forward_key(), key(0x0D), key(b'L'), key(b'C')];
         host.lock().unwrap().keys = keys.clone();
         hub.poll();
         let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
@@ -2471,7 +2475,7 @@ mod tests {
         {
             let mut h = host.lock().unwrap();
             h.pads[1] = Some(physical);
-            h.scripted = vec![key(0x0D), key(b'W'), key(b'C')];
+            h.scripted = vec![key(0x0D), forward_key(), key(b'C')];
         }
         hub.poll();
 
@@ -2513,7 +2517,7 @@ mod tests {
         assert_eq!(log.lock().unwrap().len(), 1);
         assert_eq!(current(hub, GAMEPAD_KIND, 0), Err(DEVICE_DISCONNECTED));
 
-        host.lock().unwrap().keys = vec![key(0x0D), key(b'W')];
+        host.lock().unwrap().keys = vec![key(0x0D), forward_key()];
         hub.poll();
         let stand_in = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(
