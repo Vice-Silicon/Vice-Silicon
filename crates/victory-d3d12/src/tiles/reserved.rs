@@ -252,6 +252,39 @@ fn reserved_of(r: Option<&ID3D12Resource>) -> Option<&Reserved> {
     resource::of(r)?.tiles.as_ref()?.downcast_ref::<Reserved>()
 }
 
+/// Whether `r` is a reserved buffer.
+pub(crate) fn is(r: &Resource) -> bool {
+    r.tiles.as_ref().is_some_and(|t| t.is::<Reserved>())
+}
+
+/// A typed view (`Buffer<T>`, `RWBuffer<T>`) was asked of a reserved
+/// buffer. Shaders read typed views through a Metal texture buffer, and
+/// Metal makes none over a placement sparse buffer
+/// (`newTextureWithDescriptor:offset:bytesPerRow:` gives nil for shared,
+/// private and untracked descriptors alike): the view is the one a refused
+/// texture-buffer view gets, as it was when Metal was asked for each.
+/// Asking cost a Metal call and a line on stderr a view (in a game with
+/// 17,000 such views a frame, 8.4 us each against 0.44 us without tiles,
+/// and a million lines), so it is told the first time and every 100,000th.
+/// A caller that needs typed views of such memory makes them of a buffer
+/// placed in the heap (`super::placed`), whose Metal buffer is the heap's
+/// own, or of a copy.
+pub(crate) fn refused_typed(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) {
+    static REFUSED: AtomicU64 = AtomicU64::new(0);
+    let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 {
+        tracing::warn!(
+            ?format,
+            "victory-d3d12: a typed view of a reserved buffer reads nothing (Metal makes no texture buffer over a sparse buffer); view a buffer placed in the heap, or a copy"
+        );
+    }
+    if n == 1 || n.is_multiple_of(100_000) {
+        eprintln!(
+            "victory-d3d12: no texture-buffer view of a reserved buffer as {format:?} ({n} so far): Metal makes none over a sparse buffer, typed shaders read nothing through it"
+        );
+    }
+}
+
 /// A tiles heap's Metal heap and its tiles.
 fn heap_info(heap: &ID3D12Heap) -> Option<(Handle, u32)> {
     #[cfg(test)]

@@ -473,6 +473,22 @@ pub(crate) fn typed_buffer(
         return (DescriptorEntry::buffer(r.gpu + offset, count * 4), r.buffer);
     };
     let elem = u64::from(f.bytes).max(1);
+    // A reserved buffer (`tiles::reserved`) is a Metal placement sparse
+    // buffer, and Metal makes no texture over one, whatever storage the
+    // descriptor names: not asked for, view by view (`refused_typed`), and
+    // the view is the one a refused texture-buffer view gets.
+    if tiles::reserved::is(r) {
+        tiles::reserved::refused_typed(format);
+        let (dummy_tex, dummy_id) = dummy_typed_buffer(gpu, f.metal);
+        return (
+            DescriptorEntry {
+                gpu_va: r.gpu + offset,
+                texture_view_id: dummy_id,
+                metadata: 1 << 63,
+            },
+            if dummy_tex != 0 { dummy_tex } else { r.buffer },
+        );
+    }
     // Backing buffers are at least a 256-byte multiple (`Winemetal::new_buffer`
     // rounds shared buffers to 16 KiB, and `memheap` rounds to 4 KiB pages).
     let buf_end = (r.base + r.desc.Width).next_multiple_of(256);

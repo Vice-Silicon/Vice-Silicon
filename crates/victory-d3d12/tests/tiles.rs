@@ -1738,9 +1738,28 @@ RWByteAddressBuffer dst : register(u0);
 void main(uint3 id : SV_DispatchThreadID) { dst.Store(id.x * 4, src.Load(id.x * 4) + 1); }
 "#;
 
+/// [`ADD`] through typed views (`Buffer<uint>`, `RWBuffer<uint>`), which
+/// our D3D12 hands the shader as Metal texture buffers over the buffer.
+const ADD_TYPED: &str = r#"
+Buffer<uint> src : register(t0);
+RWBuffer<uint> dst : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) { dst[id.x] = src[id.x] + 1; }
+"#;
+
 /// [`ADD`] over a table of a raw view and a raw unordered view (`table`),
 /// or over a root view and a root unordered view.
 fn add_pipeline(device: &ID3D12Device, table: bool) -> (ID3D12RootSignature, ID3D12PipelineState) {
+    pipeline(device, table, ADD)
+}
+
+/// `source`'s `main` as a compute pipeline over a table of a view and an
+/// unordered view (`table`), or over a root view and a root unordered view.
+fn pipeline(
+    device: &ID3D12Device,
+    table: bool,
+    source: &str,
+) -> (ID3D12RootSignature, ID3D12PipelineState) {
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
     let ranges = [
@@ -1797,8 +1816,8 @@ fn add_pipeline(device: &ID3D12Device, table: bool) -> (ID3D12RootSignature, ID3
     unsafe {
         let mut code: Option<ID3DBlob> = None;
         D3DCompile(
-            ADD.as_ptr().cast(),
-            ADD.len(),
+            source.as_ptr().cast(),
+            source.len(),
             windows::core::s!("tiles"),
             None,
             None,
@@ -1987,4 +2006,199 @@ fn a_large_reserved_buffer_maps_tiles_far_in() {
         "an unmapped tile"
     );
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+/// Typed views (`Buffer<uint>`, `RWBuffer<uint>`: Metal texture buffers
+/// over the buffer's memory) of a buffer placed in a heap read and write
+/// the heap's tiles, as raw views do, off the 256-byte boundary too, and so
+/// the tiles a reserved buffer maps from that heap. A reserved buffer
+/// itself has none: Metal makes no texture over a placement sparse buffer,
+/// so its typed views are made without asking Metal for each (the view a
+/// refused texture-buffer view gets, which reads nothing of the buffer) and
+/// a caller views the heap's placed buffer or a copy instead.
+#[test]
+fn typed_views_reach_placed_buffers() {
+    let Some(k) = Kit::new() else { return };
+    let heap = k.heap(2);
+    let (whole, cpu) = k.whole(&heap, 2);
+    fill(cpu, 0, tag(0, 0));
+    fill(cpu, 1, tag(0, 1));
+    let r = k.reserved(2 * T);
+    // Buffer tile 0 shows heap tile 1, buffer tile 1 heap tile 0.
+    k.map_tiles(&r, 0, &heap, &[1, 0]);
+    // SAFETY: plain D3D12 calls on live objects; every view lies inside its
+    // buffer, and the dispatches are one group with no loop.
+    unsafe {
+        let step = k
+            .device
+            .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            as usize;
+        // A table reading 64 words of `from` from word `first` and writing
+        // them from word `to_first` of `to`.
+        let table = |from: &ID3D12Resource, first: u64, to: &ID3D12Resource, to_first: u64| {
+            let views: ID3D12DescriptorHeap = k
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .expect("a view heap");
+            let at = views.GetCPUDescriptorHandleForHeapStart().ptr;
+            k.device.CreateShaderResourceView(
+                from,
+                Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_UINT,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: first,
+                            NumElements: 64,
+                            ..Default::default()
+                        },
+                    },
+                }),
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at },
+            );
+            k.device.CreateUnorderedAccessView(
+                to,
+                None,
+                Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_UINT,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            FirstElement: to_first,
+                            NumElements: 64,
+                            ..Default::default()
+                        },
+                    },
+                }),
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at + step },
+            );
+            views
+        };
+        let (root, pso) = pipeline(&k.device, true, ADD_TYPED);
+        let dispatch = |views: &ID3D12DescriptorHeap| {
+            k.run(|l| {
+                l.SetPipelineState(&pso);
+                l.SetComputeRootSignature(&root);
+                l.SetDescriptorHeaps(&[Some(views.clone())]);
+                l.SetComputeRootDescriptorTable(0, views.GetGPUDescriptorHandleForHeapStart());
+                l.Dispatch(1, 1, 1);
+            });
+        };
+        let at = |byte: usize| words(std::slice::from_raw_parts(cpu.add(byte), 256));
+        let want = |tag: u32, from: usize| -> Vec<u32> {
+            (0..64).map(|n| word(tag, from + n) + 1).collect()
+        };
+
+        // Heap tile 0, word 64 read, heap tile 1, word 128 written.
+        let placed = table(&whole, 64, &whole, T / 4 + 128);
+        dispatch(&placed);
+        assert_eq!(
+            at(TILE + 512),
+            want(tag(0, 0), 64),
+            "typed views of a placed buffer"
+        );
+        // Off the 256-byte boundary: word 65 read, word 1025 written.
+        let odd = table(&whole, 65, &whole, T / 4 + 1025);
+        dispatch(&odd);
+        assert_eq!(
+            at(TILE + 4100),
+            want(tag(0, 0), 65),
+            "typed views of a placed buffer off the 256-byte boundary"
+        );
+        // What the GPU wrote through them, the reserved buffer shows at its
+        // tile 0 (heap tile 1).
+        assert_eq!(
+            k.gpu_words(&r, 512, 64),
+            want(tag(0, 0), 64),
+            "the reserved buffer shows the typed views' writes"
+        );
+
+        // Typed views of the reserved buffer are made (as refused ones) and
+        // bound; a dispatch through them neither fails nor hangs.
+        let reserved = table(&r, T / 4 + 256, &r, 2048);
+        let started = Instant::now();
+        dispatch(&reserved);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+}
+
+/// What a view costs to make over a committed, a placed and a reserved
+/// buffer: 4,096 typed views at offsets of their own (each a Metal texture
+/// buffer made), the same again (each found), and as many raw ones. Run
+/// by name: `-- --ignored --nocapture bench_view_creation`.
+#[test]
+#[ignore = "a measurement: run by name"]
+fn bench_view_creation() {
+    let Some(k) = Kit::new() else { return };
+    const N: usize = 4096;
+    let heap = k.heap(16);
+    let (placed, _) = k.whole(&heap, 16);
+    let reserved = k.reserved(16 * T);
+    k.map_tiles(&reserved, 0, &heap, &(0..16).collect::<Vec<u32>>());
+    let (committed, _) = k.committed(D3D12_HEAP_TYPE_UPLOAD, 16 * T);
+    // SAFETY: plain D3D12 calls on live objects; every view lies inside its
+    // buffer.
+    unsafe {
+        let views: ID3D12DescriptorHeap = k
+            .device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: N as u32,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+            .expect("a view heap");
+        let at = views.GetCPUDescriptorHandleForHeapStart().ptr;
+        let step = k
+            .device
+            .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            as usize;
+        let make = |r: &ID3D12Resource, raw: bool| {
+            let started = Instant::now();
+            for n in 0..N {
+                k.device.CreateShaderResourceView(
+                    r,
+                    Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: if raw {
+                            DXGI_FORMAT_R32_TYPELESS
+                        } else {
+                            DXGI_FORMAT_R32_UINT
+                        },
+                        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_SRV {
+                                FirstElement: (n * 64) as u64,
+                                NumElements: 64,
+                                StructureByteStride: 0,
+                                Flags: if raw {
+                                    D3D12_BUFFER_SRV_FLAG_RAW
+                                } else {
+                                    D3D12_BUFFER_SRV_FLAG_NONE
+                                },
+                            },
+                        },
+                    }),
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at + n * step },
+                );
+            }
+            started.elapsed().as_secs_f64() * 1e6 / N as f64
+        };
+        for (name, r) in [
+            ("committed", &committed),
+            ("placed", &placed),
+            ("reserved", &reserved),
+        ] {
+            let (first, again, raw) = (make(r, false), make(r, false), make(r, true));
+            println!(
+                "views of a {name} buffer, us each: typed, first made {first:.2}, made again {again:.2}; raw {raw:.2}"
+            );
+        }
+    }
 }
