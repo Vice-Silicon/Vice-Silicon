@@ -142,6 +142,10 @@ pub(crate) struct Book<H> {
     piece: usize,
     /// Buffers are title-address windows ([`Book::set_windowed`]).
     windowed: bool,
+    /// With windows: first pages of the spans mirrored by buffers of their
+    /// own, one a piece from their start, as without windows
+    /// ([`Book::set_own`], [`whole_commits`]). No window maps their pages.
+    own: std::collections::BTreeSet<usize>,
     /// The lowest page showing a tile is its first showing
     /// ([`canon_lowest`]), and pages that stopped being first because a
     /// lower one showed their tile (taken by `retiled`).
@@ -192,6 +196,7 @@ impl<H> Default for Book<H> {
             seq: 0,
             piece: usize::MAX,
             windowed: false,
+            own: std::collections::BTreeSet::new(),
             lowest: false,
             moved: Vec::new(),
             lazy: false,
@@ -243,21 +248,91 @@ impl<H: Clone + Eq + std::hash::Hash> Book<H> {
     /// Stops mirroring every span over pages `[first, first + n)`: their
     /// pages map zeros at the next batch (what they mapped goes with it).
     /// Returns the spans removed.
+    #[cfg(test)]
     pub(crate) fn remove_spans(&mut self, first: usize, n: usize) -> Vec<(usize, usize)> {
+        self.remove_spans_own(first, n)
+            .into_iter()
+            .map(|(s, len, _)| (s, len))
+            .collect()
+    }
+
+    /// [`Book::remove_spans`], each span with whether it had buffers of
+    /// its own ([`Book::set_own`]).
+    pub(crate) fn remove_spans_own(&mut self, first: usize, n: usize) -> Vec<(usize, usize, bool)> {
         let gone: Vec<(usize, usize)> = self
             .spans
             .range(..first + n.max(1))
             .filter(|&(&s, &len)| s + len > first)
             .map(|(&s, &len)| (s, len))
             .collect();
+        let mut out = Vec::with_capacity(gone.len());
         for &(s, len) in &gone {
             self.spans.remove(&s);
+            let own = self.own.remove(&s);
             self.dirty |= PART_SPANS;
             for page in s..s + len {
                 self.set(page, None);
             }
+            out.push((s, len, own));
         }
-        gone
+        out
+    }
+
+    /// With windows: span `first` is mirrored by buffers of its own, one a
+    /// piece from its start, as without windows, and no window maps its
+    /// pages ([`whole_commits`]). Set right after the span is added, before
+    /// any batch takes its pages, and only where [`Book::windows_clear`].
+    pub(crate) fn set_own(&mut self, first: usize) {
+        if self.windowed && self.spans.contains_key(&first) && self.own.insert(first) {
+            self.dirty |= PART_SPANS;
+        }
+    }
+
+    /// The span with buffers of its own ([`Book::set_own`]) that holds page
+    /// `page`: its first page and length.
+    fn own_span(&self, page: usize) -> Option<(usize, usize)> {
+        if self.own.is_empty() {
+            return None;
+        }
+        self.span_of(page, 1).filter(|(f, _)| self.own.contains(f))
+    }
+
+    /// Whether page `page` is read through buffers of its span's own
+    /// ([`Book::set_own`]), not through a window.
+    pub(crate) fn owns(&self, page: usize) -> bool {
+        self.own_span(page).is_some()
+    }
+
+    /// Whether a span with buffers of its own lies over any of pages
+    /// `[first, last)`.
+    fn own_over(&self, first: usize, last: usize) -> bool {
+        !self.own.is_empty()
+            && self.own.iter().any(|f| {
+                self.spans
+                    .get(f)
+                    .is_some_and(|&n| *f < last && first < f + n)
+            })
+    }
+
+    /// Whether no window maps a tile at pages `[first, first + n)` as of
+    /// the last batch (nor keeps one there, unmapped lazily): a span there
+    /// can take buffers of its own ([`Book::set_own`]) without a tile left
+    /// in a window that the next batch would not unmap (the window's zeros
+    /// for a span let go just before are still pending until a batch).
+    pub(crate) fn windows_clear(&self, first: usize, n: usize) -> bool {
+        (first..first + n)
+            .all(|p| !matches!(self.shown.get(&p), Some(Some(_))) && !self.stale.contains_key(&p))
+    }
+
+    /// With windows: whether a run of a batch stops before page `page`: at
+    /// a window's start, or for a span with buffers of its own
+    /// ([`Book::set_own`]), at its start, at each of its pieces and past
+    /// its end.
+    fn window_edge(&self, page: usize) -> bool {
+        if let Some((f, _)) = self.own_span(page) {
+            return (page - f).is_multiple_of(self.piece);
+        }
+        page.is_multiple_of(self.piece) || (page > 0 && self.own_span(page - 1).is_some())
     }
 
     /// Pages from `first` on show `tiles` (`None`: nothing) from now on,
@@ -469,8 +544,12 @@ impl<H: Clone + Eq + std::hash::Hash> Book<H> {
     /// windows, of its window).
     pub(crate) fn piece_of(&self, page: usize) -> Option<usize> {
         // A window holds its pages whether a span is there or not (pages
-        // of a span let go map zeros through it: their heaps go).
+        // of a span let go map zeros through it: their heaps go), but for
+        // those of a span with buffers of its own while it lives.
         if self.windowed {
+            if let Some((f, _)) = self.own_span(page) {
+                return Some(f + (page - f) / self.piece * self.piece);
+            }
             return Some(page / self.piece * self.piece);
         }
         let (first, _) = self.span_of(page, 1)?;
@@ -479,7 +558,6 @@ impl<H: Clone + Eq + std::hash::Hash> Book<H> {
 
     /// Whether every page of `[first, last)` lies in a span (spans side by
     /// side included).
-    #[cfg(test)]
     pub(crate) fn all_in_spans(&self, first: usize, last: usize) -> bool {
         let mut at = first;
         while at < last {
@@ -495,11 +573,17 @@ impl<H: Clone + Eq + std::hash::Hash> Book<H> {
     }
 
     /// Whether pages `[first, last)` read through one buffer: one piece of
-    /// one span, or with windows, one window with every page in a span.
+    /// one span, or with windows, one window with every page in a span
+    /// (one piece of a span with buffers of its own, [`Book::set_own`]).
     #[cfg(test)]
     pub(crate) fn one_buffer(&self, first: usize, last: usize) -> bool {
         if self.windowed {
-            return first / self.piece == (last - 1) / self.piece && self.all_in_spans(first, last);
+            if let Some((f, n)) = self.own_span(first) {
+                return last <= f + n && (first - f) / self.piece == (last - 1 - f) / self.piece;
+            }
+            return first / self.piece == (last - 1) / self.piece
+                && self.all_in_spans(first, last)
+                && !self.own_over(first, last);
         }
         self.span_of(first, last - first)
             .is_some_and(|(f, _)| (first - f) / self.piece == (last - 1 - f) / self.piece)
@@ -578,7 +662,7 @@ impl<H: Clone + Eq + std::hash::Hash> Book<H> {
                 gone.push(old);
             }
             let boundary = if self.windowed {
-                page.is_multiple_of(self.piece)
+                self.window_edge(page)
             } else {
                 self.spans.contains_key(&page)
                     || self
@@ -761,6 +845,10 @@ struct State {
     book: Book<Heap>,
     /// Each span's reserved buffer and its GPU address, by first page.
     buffers: BTreeMap<usize, (ID3D12Resource, u64)>,
+    /// With windows, the buffers of spans with buffers of their own
+    /// ([`Book::set_own`]), by first page: apart from the windows', which
+    /// stay when their spans go and may start at the same page.
+    own_buffers: BTreeMap<usize, (ID3D12Resource, u64)>,
     /// Buffers of spans let go since the last batch.
     let_go_buffers: Vec<ID3D12Resource>,
     /// Heaps backing committed allocations, by the allocation's address.
@@ -773,21 +861,30 @@ struct State {
 
 impl State {
     /// Stops mirroring the spans over pages `[first, first + n)`: their
-    /// buffers go once the work before the next batch is done.
-    fn unspan(&mut self, first: usize, n: usize) -> Vec<(usize, usize)> {
-        let gone = self.book.remove_spans(first, n);
-        for &(f, pages) in &gone {
-            if self.book.windowed {
+    /// buffers go once the work before the next batch is done. Each span
+    /// with whether it had buffers of its own ([`Book::set_own`]).
+    fn unspan(&mut self, first: usize, n: usize) -> Vec<(usize, usize, bool)> {
+        let gone = self.book.remove_spans_own(first, n);
+        for &(f, pages, own) in &gone {
+            if self.book.windowed && !own {
                 // Windows stay; the span's pages map zeros at the next batch.
                 DIRECT_BYTES.fetch_sub((pages * PAGE) as u64, Ordering::Relaxed);
                 continue;
             }
-            let pieces: Vec<usize> = self.buffers.range(f..f + pages).map(|(&k, _)| k).collect();
+            // Buffers of its own go (with windows, its pages map zeros
+            // through the windows at the next batch, which never mapped
+            // anything else there).
+            let buffers = if own {
+                &mut self.own_buffers
+            } else {
+                &mut self.buffers
+            };
+            let pieces: Vec<usize> = buffers.range(f..f + pages).map(|(&k, _)| k).collect();
             if !pieces.is_empty() {
                 DIRECT_BYTES.fetch_sub((pages * PAGE) as u64, Ordering::Relaxed);
             }
             for k in pieces {
-                if let Some((buffer, _)) = self.buffers.remove(&k) {
+                if let Some((buffer, _)) = buffers.remove(&k) {
                     self.let_go_buffers.push(buffer);
                 }
             }
@@ -798,7 +895,12 @@ impl State {
     /// The buffer of the span holding page `page`, and the page it starts at.
     fn buffer_of(&self, page: usize) -> Option<(ID3D12Resource, usize)> {
         let first = self.book.piece_of(page)?;
-        self.buffers.get(&first).map(|(b, _)| (b.clone(), first))
+        let buffers = if self.book.owns(page) {
+            &self.own_buffers
+        } else {
+            &self.buffers
+        };
+        buffers.get(&first).map(|(b, _)| (b.clone(), first))
     }
 }
 
@@ -823,9 +925,12 @@ struct Snapshot {
     /// [`TYPED`]: start -> end (bytes), disjoint.
     typed: std::sync::Arc<BTreeMap<usize, usize>>,
     /// With [`windows`]: the spans merged where they lie side by side, and
-    /// the pages a window holds (0 without).
+    /// the pages a window holds (0 without). Spans with buffers of their own
+    /// are not in the runs: no window reads them ([`Book::set_own`]).
     runs: std::sync::Arc<BTreeMap<usize, usize>>,
     window_pages: usize,
+    /// With [`windows`]: first pages of the spans with buffers of their own.
+    own: std::sync::Arc<std::collections::BTreeSet<usize>>,
 }
 
 /// The parts of the [`Snapshot`] (bits of [`Book::dirty`] and [`PARTS`]).
@@ -1023,8 +1128,13 @@ impl Snapshot {
         {
             c |= IN_WINDOW;
         }
-        // In one span (and, with windows, in one of its parts).
-        if last <= f + n && (self.window_pages == 0 || one_window) {
+        // In one span (and, with windows, in one of its parts, unless it
+        // has buffers of its own: then as without windows).
+        if last <= f + n
+            && (self.window_pages == 0
+                || one_window
+                || (!self.own.is_empty() && self.own.contains(&f)))
+        {
             c |= WHOLE;
         }
         if self.backed.contains(&f) {
@@ -1122,10 +1232,13 @@ fn rebuild() {
                     if st.book.windowed {
                         let mut runs = BTreeMap::new();
                         for (&f, &n) in st.book.spans.iter() {
-                            runs_add(&mut runs, f, f + n);
+                            if !st.book.own.contains(&f) {
+                                runs_add(&mut runs, f, f + n);
+                            }
                         }
                         snap.runs = std::sync::Arc::new(runs);
                         snap.window_pages = st.book.piece;
+                        snap.own = std::sync::Arc::new(st.book.own.clone());
                     }
                 }
                 if take(PART_BACKED) {
@@ -1261,6 +1374,7 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
             b
         },
         buffers: BTreeMap::new(),
+        own_buffers: BTreeMap::new(),
         let_go_buffers: Vec::new(),
         backs: BTreeMap::new(),
         let_go: Vec::new(),
@@ -1317,6 +1431,11 @@ pub(crate) fn reset_for_tests() {
         .is_some_and(|s| s.book.spans.is_empty() && s.backs.is_empty())
     {
         *guard = None;
+        // The windows' buffers went with the state.
+        WINDOW_VIEWS
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         TYPED.write().unwrap_or_else(|e| e.into_inner()).clear();
         TYPED_ANY.store(false, Ordering::Release);
         parts_changed(PART_ALL);
@@ -1610,8 +1729,147 @@ fn piece_bytes() -> usize {
 /// writes, 1.9 GB a frame). Windows do not overlap: one page in two buffers
 /// would be one tile at two sparse offsets (spike B4).
 pub(crate) fn windows() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WINDOWS.with(std::cell::Cell::get) {
+        return on;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_DIRECT_WINDOWS"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`windows`] on this thread (for the arena state made on it).
+    pub(crate) static TEST_WINDOWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Tests: [`whole_commits`] on this thread.
+    pub(crate) static TEST_WHOLE_COMMITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: the bytes a window holds ([`piece_bytes`]), and whether the arena
+/// state on this thread is windowed (made after [`TEST_WINDOWS`] was set).
+#[cfg(test)]
+pub(crate) fn window_bytes_for_tests() -> usize {
+    piece_bytes()
+}
+
+#[cfg(test)]
+pub(crate) fn windowed_for_tests() -> bool {
+    with_state(|s| s.book.windowed)
+}
+
+/// With [`windows`]: whether title memory `XMemVirtualAlloc` commits across
+/// a window line is mirrored whole, by reserved buffers of its own, one per
+/// [`piece_bytes`] from its start as without windows, its pages in no
+/// window (`VICTORY_DIRECT_WHOLE_COMMITS=1`; off by default). Off, the line
+/// cuts it: its parts on either side are read through two windows, and a
+/// title buffer across the line can be read in place through neither, so
+/// its first lookup gives it a host copy for the run. Where the line falls
+/// depends on where the title's commit lands, which varies from run to run:
+/// Grand Theft Auto VI's 2.2 GB commit took the line 1,368 MB in, in most
+/// runs, and 540 MB in, in one, cutting a 90 MB buffer
+/// 506-596 MB in, which table and heap views read: 284 MB of refreshes and
+/// 18 MB of copy-backs a frame, the world's median 120 ms against 89. With
+/// the switch the cuts lie at the commit's own 2 GiB marks, the same in
+/// every run (as before windows: no large copy). Lookups
+/// across the commit's own edges into memory beside it keep copies, as
+/// without windows. Only memory committed where no window maps a tile yet
+/// ([`Book::windows_clear`]); reservations for physical pages stay in the
+/// windows.
+pub(crate) fn whole_commits() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WHOLE_COMMITS.with(std::cell::Cell::get) {
+        return on && windows();
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = windows() && crate::switch::on("VICTORY_DIRECT_WHOLE_COMMITS");
+        if on {
+            tracing::info!(
+                "direct title memory: commits across a window line are mirrored whole by buffers of their own (VICTORY_DIRECT_WHOLE_COMMITS=1)"
+            );
+        }
+        on
+    })
+}
+
+/// With [`windows`]: the window lines inside `[at, at + len)`, as offsets
+/// from `at`.
+fn lines_in(at: usize, len: usize) -> Vec<usize> {
+    if !windows() || len == 0 {
+        return Vec::new();
+    }
+    let window = piece_bytes();
+    (at / window + 1..=(at + len - 1) / window)
+        .map(|w| w * window - at)
+        .collect()
+}
+
+/// Committed memory (`committed`) or a reservation for physical pages
+/// `[at, at + len)` that window lines cut: said in the log (the first 64),
+/// with where the lines fall in it and whether it got buffers of its own
+/// ([`whole_commits`]), so that a run shows where its title buffers can be
+/// cut.
+fn tell_lines(at: usize, len: usize, lines: &[usize], committed: bool, own: bool) {
+    static TOLD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    if lines.is_empty() || TOLD[usize::from(committed)].fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    let lines: Vec<String> = lines.iter().map(|l| format!("+{} MB", l >> 20)).collect();
+    let what = if committed {
+        "committed memory"
+    } else {
+        "a reservation for physical pages"
+    };
+    let then = if own {
+        "mirrored whole by buffers of its own, cut at its own 2 GiB marks (VICTORY_DIRECT_WHOLE_COMMITS=1)"
+    } else if committed && whole_commits() {
+        "cut by the lines: a window still maps tiles over it"
+    } else if committed {
+        "cut by the lines: a title buffer across one keeps a host copy (VICTORY_DIRECT_WHOLE_COMMITS=1 mirrors such memory whole)"
+    } else {
+        "cut by the lines: a title buffer across one keeps a host copy"
+    };
+    tracing::info!(
+        at = format_args!("{at:#x}"),
+        mb = len >> 20,
+        lines = %lines.join(", "),
+        "direct memory: {what} across window lines, {then}"
+    );
+}
+
+/// A host copy was made of title buffer `[start, start + len)`: where all
+/// of it lies in direct memory, said in the log (the first 64 of a MiB or
+/// more), with the window lines it crosses, so that a run shows why.
+pub(crate) fn copied_over_spans(start: u64, len: u64) {
+    if !started() || len < 1 << 20 {
+        return;
+    }
+    let (at, len) = (start as usize, len as usize);
+    let (first, last) = (at / PAGE, (at + len).div_ceil(PAGE));
+    let Some(own) = with_state_read(|s| {
+        s.book
+            .all_in_spans(first, last)
+            .then(|| s.book.own_over(first, last))
+    })
+    .flatten() else {
+        return;
+    };
+    static TOLD: AtomicU64 = AtomicU64::new(0);
+    if TOLD.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    let lines: Vec<String> = lines_in(at, len)
+        .iter()
+        .map(|l| format!("+{} MB", l >> 20))
+        .collect();
+    tracing::info!(
+        start = format_args!("{start:#x}"),
+        mb = len >> 20,
+        lines = %lines.join(", "),
+        own,
+        "direct memory: a title buffer all in direct memory copied to the host: no one buffer holds it (across window lines, a piece, or spans side by side{})",
+        if whole_commits() { "" } else { "; VICTORY_DIRECT_WHOLE_COMMITS=1 mirrors commits across window lines whole" }
+    );
 }
 
 /// The windows' buffers over `[at, at + len)` that are not made yet, made
@@ -1781,14 +2039,30 @@ fn register_span(at: usize, len: usize) -> bool {
         DIRECT_BYTES.fetch_add(len as u64, Ordering::Relaxed);
         return true;
     }
+    let Some(made) = piece_buffers(at, len) else {
+        return false;
+    };
+    with_state(|s| {
+        for (start, _, buffer, gpu) in &made {
+            s.buffers.insert(start / PAGE, (buffer.clone(), *gpu));
+        }
+    });
+    register_pieces(made, len);
+    true
+}
+
+/// A span's piece buffers: (start, length, buffer, GPU address).
+type Pieces = Vec<(usize, usize, ID3D12Resource, u64)>;
+
+/// Reserved buffers over title memory `[at, at + len)`, one a piece
+/// ([`piece_bytes`]); none if the host makes none.
+fn piece_buffers(at: usize, len: usize) -> Option<Pieces> {
     let piece = piece_bytes();
     let mut made = Vec::new();
     let mut off = 0;
     while off < len {
         let part = (len - off).min(piece);
-        let Some(buffer) = reserved_buffer(part) else {
-            return false;
-        };
+        let buffer = reserved_buffer(part)?;
         let start = at + off;
         crate::host::name(&buffer, || {
             format!("direct title memory {start:#x}+{part:#x}")
@@ -1798,11 +2072,12 @@ fn register_span(at: usize, len: usize) -> bool {
         made.push((start, part, buffer, gpu));
         off += part;
     }
-    with_state(|s| {
-        for (start, _, buffer, gpu) in &made {
-            s.buffers.insert(start / PAGE, (buffer.clone(), *gpu));
-        }
-    });
+    Some(made)
+}
+
+/// The host copy over each of a span's piece buffers (`len` bytes in all),
+/// registered with the in-place buffers, once the state holds the buffers.
+fn register_pieces(made: Pieces, len: usize) {
     for (start, part, buffer, gpu) in made {
         let shadow = crate::shadow::Shadow::new_aliased(
             buffer,
@@ -1820,7 +2095,6 @@ fn register_span(at: usize, len: usize) -> bool {
         crate::shadow::register_aliased(shadow);
     }
     DIRECT_BYTES.fetch_add(len as u64, Ordering::Relaxed);
-    true
 }
 
 /// Title memory `[at, at + len)` (whole pages, in the title window, in one
@@ -1841,6 +2115,7 @@ pub fn span(at: usize, len: usize) -> bool {
         with_state(|s| s.unspan(at / PAGE, len / PAGE));
         return false;
     }
+    tell_lines(at, len, &lines_in(at, len), false, false);
     true
 }
 
@@ -1928,20 +2203,44 @@ pub fn back(at: usize, len: usize) -> bool {
         .iter()
         .flat_map(|h| (0..(h.len() / PAGE) as u32).map(move |t| Some((Heap(h._heap.clone()), t))))
         .collect();
+    // Across a window line: mirrored whole by buffers of its own, with the
+    // switch, where no window maps a tile over it yet. Decided with the
+    // span, its buffers in the state with it, before any batch takes its
+    // pages (a batch maps runs only where their buffer is there).
+    let lines = lines_in(at, len);
+    let pieces = if !lines.is_empty() && whole_commits() {
+        piece_buffers(at, len)
+    } else {
+        None
+    };
     let added = with_state(|s| {
+        let own = pieces.is_some() && s.book.windows_clear(first, n);
         if !s.book.add_span(first, n) {
-            return false;
+            return None;
+        }
+        if own {
+            s.book.set_own(first);
+            for (start, _, buffer, gpu) in pieces.iter().flatten() {
+                s.own_buffers.insert(start / PAGE, (buffer.clone(), *gpu));
+            }
         }
         s.book.show(first, &tiles);
         s.backs.insert(at, heaps);
         s.book.dirty |= PART_BACKED;
-        true
+        Some(own)
     });
-    if !added {
+    let Some(own) = added else {
         restore_anonymous(at, len);
         return false;
-    }
-    if !register_span(at, len) {
+    };
+    let registered = match pieces {
+        Some(pieces) if own => {
+            register_pieces(pieces, len);
+            true
+        }
+        _ => register_span(at, len),
+    };
+    if !registered {
         with_state(|s| {
             s.unspan(first, n);
             if let Some(h) = s.backs.remove(&at) {
@@ -1951,6 +2250,7 @@ pub fn back(at: usize, len: usize) -> bool {
         restore_anonymous(at, len);
         return false;
     }
+    tell_lines(at, len, &lines, true, own);
     true
 }
 
@@ -1979,10 +2279,11 @@ pub fn released(at: usize, len: usize) {
         gone
     });
     let piece = piece_bytes();
-    for (first, pages) in gone {
+    for (first, pages, own) in gone {
         let (start, end) = (first * PAGE, (first + pages) * PAGE);
-        // With windows, the span's parts in its windows (the windows stay).
-        let parts: Vec<usize> = if windows() {
+        // With windows, the span's parts in its windows (the windows stay),
+        // unless it had buffers of its own ([`Book::set_own`]).
+        let parts: Vec<usize> = if windows() && !own {
             span_parts(start, end - start)
         } else {
             (start..end).step_by(piece).collect()
@@ -2867,6 +3168,113 @@ mod tests {
             "in one window, all in spans"
         );
         assert!(b.all_in_spans(2, 7) && !b.all_in_spans(1, 3));
+    }
+
+    /// A span across a window line with buffers of its own
+    /// (`VICTORY_DIRECT_WHOLE_COMMITS=1`): its pages are one buffer from its
+    /// start, whatever the line; the windows hold the spans beside it; a
+    /// batch's runs stop at its edges; let go, its pages map zeros through
+    /// the windows again.
+    #[test]
+    fn a_span_with_buffers_of_its_own_is_not_cut_by_a_window_line() {
+        let mut b: Book<u32> = Book::default();
+        b.set_piece(4);
+        b.set_windowed(true);
+        // Pages 2..6 across the line at 4; page 6 beside it, in the window at 4.
+        assert!(b.windows_clear(2, 4));
+        b.add_span(2, 4);
+        b.set_own(2);
+        b.add_span(6, 1);
+        b.show(2, &tiles(1, 0, 5));
+        assert!(b.owns(2) && b.owns(5) && !b.owns(6));
+        assert_eq!(
+            (b.piece_of(3), b.piece_of(4), b.piece_of(5)),
+            (Some(2), Some(2), Some(2)),
+            "its own buffer from its start"
+        );
+        assert_eq!(b.piece_of(6), Some(4), "the window beside it");
+        assert!(b.one_buffer(3, 6), "across the line: one buffer, its own");
+        assert!(
+            !b.one_buffer(5, 7) && !b.one_buffer(4, 7),
+            "into the span beside it: two buffers"
+        );
+        assert!(b.one_buffer(6, 7));
+        // Without windows' runs over its pages: one run in its own buffer,
+        // one in the window beside it, though the heap's tiles go on.
+        assert_eq!(
+            b.take(None).0,
+            vec![
+                Run::Tiles {
+                    page: 2,
+                    heap: 1,
+                    tile: 0,
+                    count: 4,
+                    fresh: true
+                },
+                Run::Tiles {
+                    page: 6,
+                    heap: 1,
+                    tile: 4,
+                    count: 1,
+                    fresh: true
+                }
+            ]
+        );
+        // Its own pieces from its start (2 pages each now).
+        b.set_piece(2);
+        assert_eq!((b.piece_of(3), b.piece_of(4)), (Some(2), Some(4)));
+        assert!(!b.one_buffer(3, 5));
+        b.set_piece(4);
+        // Let go: no longer its own, and the window takes its zeros.
+        assert_eq!(b.remove_spans_own(2, 1), vec![(2, 4, true)]);
+        assert!(!b.owns(3));
+        assert_eq!(b.piece_of(3), Some(0));
+        assert!(!b.windows_clear(2, 4), "its tiles until a batch maps zeros");
+        let (runs, gone) = b.take(None);
+        assert_eq!(
+            runs,
+            vec![
+                Run::Zeros { page: 2, count: 2 },
+                Run::Zeros { page: 4, count: 2 }
+            ]
+        );
+        assert_eq!(gone.len(), 4);
+        assert!(b.windows_clear(2, 4), "zeros there now");
+        // Not set without windows, nor over no span.
+        let mut plain: Book<u32> = Book::default();
+        plain.set_piece(4);
+        plain.add_span(2, 4);
+        plain.set_own(2);
+        b.set_own(9);
+        assert!(!plain.owns(2) && !b.owns(9));
+    }
+
+    /// What lookups ask of a span with buffers of its own: all of it in
+    /// one span (as without windows), none of it in a window.
+    #[test]
+    fn a_span_with_buffers_of_its_own_is_whole_and_in_no_window() {
+        let snap = Snapshot {
+            spans: std::sync::Arc::new([(2, 4), (6, 1)].into_iter().collect()),
+            runs: std::sync::Arc::new([(6, 7)].into_iter().collect()),
+            window_pages: 4,
+            own: std::sync::Arc::new([2].into_iter().collect()),
+            ..Snapshot::default()
+        };
+        let c = snap.classify(3 * PAGE, 5 * PAGE);
+        assert!(
+            c & WHOLE != 0 && c & IN_WINDOW == 0,
+            "across the line in its own buffer"
+        );
+        let c = snap.classify(5 * PAGE, 7 * PAGE);
+        assert!(
+            c & WHOLE == 0 && c & IN_WINDOW == 0,
+            "into the span beside it"
+        );
+        let c = snap.classify(6 * PAGE, 6 * PAGE + 16);
+        assert!(
+            c & WHOLE != 0 && c & IN_WINDOW != 0,
+            "the span beside it, in its window"
+        );
     }
 
     #[test]

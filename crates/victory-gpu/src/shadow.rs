@@ -3175,6 +3175,9 @@ fn find_uncached(address: u64, end: u64) -> Option<Arc<Shadow>> {
         entry.shadow = Some(Shadow::new(buffer, data, gpu, key.0, len));
         released().remade(key.0);
         changed();
+        // All of it in direct title memory, yet no one buffer of the arena
+        // holds it (a window line across it): said in the log.
+        crate::direct::copied_over_spans(key.0, len);
     }
     entry.shadow.clone()
 }
