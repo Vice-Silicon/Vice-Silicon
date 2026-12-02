@@ -312,6 +312,7 @@ fn wake_submit() {
 
 #[cfg(windows)]
 fn submit_worker() {
+    crate::cores::started(crate::cores::Role::Submit);
     loop {
         {
             let mut work = SUBMIT_WORK.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1938,6 +1939,7 @@ extern "system" fn present(
     // The title's own time starts when this returns (`TitleGap`).
     #[cfg(windows)]
     let _returning = PresentReturning;
+    crate::cores::presenting();
     crate::title_split::presented();
     #[cfg(feature = "diagnostics")]
     crate::frame::presented();

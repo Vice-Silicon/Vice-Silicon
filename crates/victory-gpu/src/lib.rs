@@ -149,6 +149,12 @@ mod timing_cuts;
 // Counting only (VICTORY_TITLE_SPLIT=1); its hooks are in Windows-only code.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod title_split;
+// Which kinds of core our busy threads run on, from the Mac's kernel, and
+// the submit worker raised onto the fastest (`VICTORY_CORES`).
+pub mod cores;
+// The Mac's kernel asked from inside the process: its cores by perf level
+// and each thread's time on them (`VICTORY_CORES`).
+pub mod darwin;
 #[cfg(windows)]
 mod census;
 #[cfg(windows)]
