@@ -207,6 +207,23 @@ pub fn run(
             println!("wide stores    {n} split into 128-bit halves ({refused} refused)");
         }
     }
+    // The console CPU's own instructions made plain code, where asked
+    // (`VICTORY_PATCH_AMD=1`, or kinds by name: insertq, clzero, wait): each
+    // is an exception under Rosetta, tens of microseconds on its one
+    // exception thread. Off unless asked for. Behind the masked and wide
+    // stores' patches, which copy the image's code as it is then.
+    #[cfg(windows)]
+    {
+        let wanted =
+            victory_loader::amd::wanted(std::env::var("VICTORY_PATCH_AMD").ok().as_deref());
+        if wanted != [false; 3] {
+            let [inserts, zeros, waits] =
+                victory_loader::amd::patch(image.base() as u64, image.info(), wanted);
+            println!(
+                "AMD-only code  {inserts} insertq, {zeros} clzero loops and {waits} fence waits made plain code"
+            );
+        }
+    }
     // A way out of a title lookup that can loop forever on a Mac
     // (victory_loader::probe_guard); off unless asked for.
     let guard_lookup = std::env::var("VICTORY_GUARD_LOOKUP").as_deref() == Ok("1");
