@@ -992,15 +992,23 @@ impl Shadow {
     }
 
     /// Arms the pages of `[address, address + len)` (tracked memory only)
+    pub(crate) fn is_tracked(&self) -> bool {
+        self.tracked.is_some()
+    }
+
+    /// Arms pages of `[address, address + len)` (clamped to this copy's span)
     /// for shaders that may write them through views no list declared (a
     /// flight's heaps and title-memory programs, `crate::host::flight`): a
     /// title write there before the copy-back saves the page's bytes from
     /// before it, so that [`Shadow::copy_back_marked`] keeps both writers'
     /// bytes, as for a declared marked write ([`Shadow::writing`]), instead
-    /// of the title's page whole.
-    pub(crate) fn arm_undeclared(&self, address: usize, len: usize) {
+    /// of the title's page whole. Returns `true` when tracked pages were armed.
+    pub(crate) fn arm_undeclared(&self, address: usize, len: usize) -> bool {
         if let Some(t) = &self.tracked {
             t.arm(address, address.saturating_add(len));
+            true
+        } else {
+            false
         }
     }
 
@@ -1228,34 +1236,42 @@ impl Shadow {
     // shortcut: a page the title wrote that was not armed (a write through
     // the heap's views no list declared) keeps the title's bytes, losing
     // the shaders' there (counted).
+    fn collect_aliased_marked_runs(&self, pages: &[usize], runs: &mut Vec<(usize, usize)>) {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let start_len = runs.len();
+        let mut run: Option<(usize, usize)> = None;
+        for &page in pages {
+            let (from, to) = (page.max(start), (page + PAGE).min(end));
+            if from >= to {
+                continue;
+            }
+            match run {
+                Some((r_from, r_to)) if r_to == from => run = Some((r_from, to)),
+                Some((r_from, r_to)) => {
+                    runs.push((r_from, r_to - r_from));
+                    run = Some((from, to));
+                }
+                None => run = Some((from, to)),
+            }
+        }
+        if let Some((from, to)) = run {
+            runs.push((from, to - from));
+        }
+        if runs.len() > start_len && self.has_widened.load(Ordering::Acquire) {
+            let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
+            for &(from, len) in &runs[start_len..] {
+                self.refresh_widened(from, from + len);
+            }
+        }
+    }
+
     pub(crate) fn copy_back_marked(&self, pages: &[usize]) -> usize {
         if self.aliased {
-            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-            let mut run: Option<(usize, usize)> = None;
-            let flush = |from: usize, to: usize| {
-                if self.has_widened.load(Ordering::Acquire) {
-                    let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
-                    self.refresh_widened(from, to);
-                }
+            let mut runs = Vec::new();
+            self.collect_aliased_marked_runs(pages, &mut runs);
+            if !runs.is_empty() {
                 let _own = crate::watch::own_write(crate::watch::Own::CopyBack);
-                crate::watch::notify_written(from, to - from);
-            };
-            for &page in pages {
-                let (from, to) = (page.max(start), (page + PAGE).min(end));
-                if from >= to {
-                    continue;
-                }
-                match run {
-                    Some((r_from, r_to)) if r_to == from => run = Some((r_from, to)),
-                    Some((r_from, r_to)) => {
-                        flush(r_from, r_to);
-                        run = Some((from, to));
-                    }
-                    None => run = Some((from, to)),
-                }
-            }
-            if let Some((from, to)) = run {
-                flush(from, to);
+                crate::watch::notify_written_runs(&runs);
             }
             return 0;
         }
@@ -2029,46 +2045,161 @@ fn take_count(words: &mut [u32]) -> u64 {
     ))
 }
 
+/// Returns an already-initialized bitmap without lazily allocating one.
+fn existing_bitmap(memory: bool) -> Option<&'static Bitmap> {
+    BITMAPS[usize::from(memory)].get()?.as_ref()
+}
+
 /// Heap slots whose texture views shaders read: the marks seen so far (a
 /// slot's stays set in the bitmap until [`forget_read`]), and the slots to
 /// clear at the next [`take_reads`].
-static READS: Mutex<(Vec<u32>, Vec<u32>)> = Mutex::new((Vec::new(), Vec::new()));
+static READS: Mutex<(Vec<u64>, Vec<u32>)> = Mutex::new((Vec::new(), Vec::new()));
+
+/// Extracts set bits from `fresh` starting at bit `base` into `out`.
+#[inline]
+fn push_set_bits64(mut fresh: u64, base: u32, out: &mut Vec<u32>) {
+    while fresh != 0 {
+        out.push(base + fresh.trailing_zeros());
+        fresh &= fresh - 1;
+    }
+}
 
 /// After a submission: the heap slots its shaders first read texture views
 /// at (`victory_shader::emit`, "Read marks"), each once until
 /// [`forget_read`]. Clears the slots forgotten since first.
+#[cfg(test)]
 pub(crate) fn take_reads() -> Vec<u32> {
-    let words = (victory_shader::emit::HEAP_VIEWS / 32) as usize;
-    let first = (victory_shader::emit::VIEW_READS / 32) as usize;
-    // Both bitmaps: shaders that use title memory mark their reads in theirs.
-    let mut maps: Vec<&mut [u32]> = [false, true]
-        .into_iter()
-        .filter_map(bitmap)
-        // SAFETY: the mapped bitmap's read marks; the GPU is done with them
-        // (one submission runs at a time).
-        .map(|b| unsafe { std::slice::from_raw_parts_mut((b.data as *mut u32).add(first), words) })
-        .collect();
-    if maps.is_empty() {
+    take_reads_for(victory_shader::emit::HEAP_VIEWS, true)
+}
+
+/// Like [`take_reads`], bounded to `[0, max_slots)` and scanning the
+/// title-memory bitmap only when `scan_memory` is set (forgotten slots are
+/// always cleared from both bitmaps).
+pub(crate) fn take_reads_for(max_slots: u32, scan_memory: bool) -> Vec<u32> {
+    const {
+        assert!(cfg!(target_endian = "little"));
+        assert!(victory_shader::emit::HEAP_VIEWS.is_multiple_of(64));
+        assert!(victory_shader::emit::VIEW_READS.is_multiple_of(64));
+    }
+    let total_words64 = (victory_shader::emit::HEAP_VIEWS / 64) as usize;
+    let first64 = (victory_shader::emit::VIEW_READS / 64) as usize;
+    let b0 = existing_bitmap(false);
+    let b1 = existing_bitmap(true);
+    if b0.is_none() && b1.is_none() {
         return Vec::new();
     }
+    let mut slice0 = b0.map(|b| {
+        debug_assert_eq!(b.data % align_of::<u64>(), 0);
+        // SAFETY: `b.data` is page-aligned (`shared_buffer`), `VIEW_READS` and
+        // `HEAP_VIEWS` are multiples of 64 bits, and the GPU is idle between
+        // submissions while `Host::submitted` is held.
+        unsafe { std::slice::from_raw_parts_mut((b.data as *mut u64).add(first64), total_words64) }
+    });
+    let mut slice1 = b1.map(|b| {
+        debug_assert_eq!(b.data % align_of::<u64>(), 0);
+        // SAFETY: as above for the title-memory bitmap.
+        unsafe { std::slice::from_raw_parts_mut((b.data as *mut u64).add(first64), total_words64) }
+    });
+    let clamped_slots = max_slots.min(victory_shader::emit::HEAP_VIEWS);
+    let scan_words = (clamped_slots as usize).div_ceil(64);
     let mut reads = READS.lock().unwrap_or_else(|e| e.into_inner());
     let (seen, forgotten) = &mut *reads;
-    seen.resize(words, 0);
+    if seen.len() < scan_words {
+        seen.resize(scan_words, 0);
+    }
     for slot in forgotten.drain(..) {
-        let (w, bit) = ((slot / 32) as usize, 1u32 << (slot % 32));
-        if w < words {
-            maps.iter_mut().for_each(|bits| bits[w] &= !bit);
-            seen[w] &= !bit;
+        let w = (slot / 64) as usize;
+        let bit = 1u64 << (slot % 64);
+        if w < total_words64 {
+            if let Some(m) = slice0.as_deref_mut() {
+                m[w] &= !bit;
+            }
+            if let Some(m) = slice1.as_deref_mut() {
+                m[w] &= !bit;
+            }
+            if w < seen.len() {
+                seen[w] &= !bit;
+            }
         }
     }
+    if scan_words == 0 {
+        return Vec::new();
+    }
+    let tail_rem = clamped_slots % 64;
+    let last_mask = if tail_rem == 0 { u64::MAX } else { (1u64 << tail_rem) - 1 };
+    let seen_scan = &mut seen[..scan_words];
     let mut new = Vec::new();
-    for (w, s) in seen.iter_mut().enumerate() {
-        let mut fresh = maps.iter().fold(0, |x, bits| x | bits[w]) & !*s;
-        *s |= fresh;
-        while fresh != 0 {
-            new.push(w as u32 * 32 + fresh.trailing_zeros());
-            fresh &= fresh - 1;
+    match (slice0.as_deref(), if scan_memory { slice1.as_deref() } else { None }) {
+        (Some(m0), Some(m1)) => {
+            let full_words = if tail_rem == 0 { scan_words } else { scan_words - 1 };
+            let (s_chunks, s_rem) = seen_scan[..full_words].as_chunks_mut::<4>();
+            let (m0_chunks, m0_rem) = m0[..full_words].as_chunks::<4>();
+            let (m1_chunks, m1_rem) = m1[..full_words].as_chunks::<4>();
+            for (ci, ((sc, c0), c1)) in s_chunks.iter_mut().zip(m0_chunks).zip(m1_chunks).enumerate() {
+                let d0 = (c0[0] | c1[0]) & !sc[0];
+                let d1 = (c0[1] | c1[1]) & !sc[1];
+                let d2 = (c0[2] | c1[2]) & !sc[2];
+                let d3 = (c0[3] | c1[3]) & !sc[3];
+                if (d0 | d1 | d2 | d3) != 0 {
+                    let base = (ci * 4) as u32 * 64;
+                    if d0 != 0 { sc[0] |= d0; push_set_bits64(d0, base, &mut new); }
+                    if d1 != 0 { sc[1] |= d1; push_set_bits64(d1, base + 64, &mut new); }
+                    if d2 != 0 { sc[2] |= d2; push_set_bits64(d2, base + 128, &mut new); }
+                    if d3 != 0 { sc[3] |= d3; push_set_bits64(d3, base + 192, &mut new); }
+                }
+            }
+            let rem_base = s_chunks.len() * 4;
+            for (i, ((s, &a), &b)) in s_rem.iter_mut().zip(m0_rem).zip(m1_rem).enumerate() {
+                let d = (a | b) & !*s;
+                if d != 0 {
+                    *s |= d;
+                    push_set_bits64(d, (rem_base + i) as u32 * 64, &mut new);
+                }
+            }
+            if tail_rem != 0 {
+                let w = scan_words - 1;
+                let d = (m0[w] | m1[w]) & last_mask & !seen_scan[w];
+                if d != 0 {
+                    seen_scan[w] |= d;
+                    push_set_bits64(d, w as u32 * 64, &mut new);
+                }
+            }
         }
+        (Some(m), None) | (None, Some(m)) => {
+            let full_words = if tail_rem == 0 { scan_words } else { scan_words - 1 };
+            let (s_chunks, s_rem) = seen_scan[..full_words].as_chunks_mut::<4>();
+            let (m_chunks, m_rem) = m[..full_words].as_chunks::<4>();
+            for (ci, (sc, cm)) in s_chunks.iter_mut().zip(m_chunks).enumerate() {
+                let d0 = cm[0] & !sc[0];
+                let d1 = cm[1] & !sc[1];
+                let d2 = cm[2] & !sc[2];
+                let d3 = cm[3] & !sc[3];
+                if (d0 | d1 | d2 | d3) != 0 {
+                    let base = (ci * 4) as u32 * 64;
+                    if d0 != 0 { sc[0] |= d0; push_set_bits64(d0, base, &mut new); }
+                    if d1 != 0 { sc[1] |= d1; push_set_bits64(d1, base + 64, &mut new); }
+                    if d2 != 0 { sc[2] |= d2; push_set_bits64(d2, base + 128, &mut new); }
+                    if d3 != 0 { sc[3] |= d3; push_set_bits64(d3, base + 192, &mut new); }
+                }
+            }
+            let rem_base = s_chunks.len() * 4;
+            for (i, (s, &a)) in s_rem.iter_mut().zip(m_rem).enumerate() {
+                let d = a & !*s;
+                if d != 0 {
+                    *s |= d;
+                    push_set_bits64(d, (rem_base + i) as u32 * 64, &mut new);
+                }
+            }
+            if tail_rem != 0 {
+                let w = scan_words - 1;
+                let d = m[w] & last_mask & !seen_scan[w];
+                if d != 0 {
+                    seen_scan[w] |= d;
+                    push_set_bits64(d, w as u32 * 64, &mut new);
+                }
+            }
+        }
+        (None, None) => {}
     }
     new
 }
@@ -2079,17 +2210,36 @@ pub(crate) fn take_reads() -> Vec<u32> {
 /// has seen every mark: its own record of slots seen keeps a slot read
 /// again from being reported as new.
 pub(crate) fn reads_since() -> Vec<u32> {
-    let words = (victory_shader::emit::HEAP_VIEWS / 32) as usize;
-    let first = (victory_shader::emit::VIEW_READS / 32) as usize;
+    const {
+        assert!(cfg!(target_endian = "little"));
+        assert!(victory_shader::emit::HEAP_VIEWS.is_multiple_of(64));
+        assert!(victory_shader::emit::VIEW_READS.is_multiple_of(64));
+    }
+    let words64 = (victory_shader::emit::HEAP_VIEWS / 64) as usize;
+    let first64 = (victory_shader::emit::VIEW_READS / 64) as usize;
     let mut slots = Vec::new();
-    for b in [false, true].into_iter().filter_map(bitmap) {
-        // SAFETY: the mapped bitmap's read marks; no submission runs.
-        let bits = unsafe { std::slice::from_raw_parts_mut((b.data as *mut u32).add(first), words) };
-        for (w, word) in bits.iter_mut().enumerate() {
-            let mut x = std::mem::take(word);
-            while x != 0 {
-                slots.push(w as u32 * 32 + x.trailing_zeros());
-                x &= x - 1;
+    for b in [false, true].into_iter().filter_map(existing_bitmap) {
+        debug_assert_eq!(b.data % align_of::<u64>(), 0);
+        // SAFETY: the mapped bitmap's read marks (8-byte aligned); no submission runs.
+        let bits = unsafe { std::slice::from_raw_parts_mut((b.data as *mut u64).add(first64), words64) };
+        let (chunks, rem) = bits.as_chunks_mut::<4>();
+        for (ci, chunk) in chunks.iter_mut().enumerate() {
+            if (chunk[0] | chunk[1] | chunk[2] | chunk[3]) == 0 {
+                continue;
+            }
+            let base = (ci * 4) as u32 * 64;
+            for (off, word) in chunk.iter_mut().enumerate() {
+                if *word != 0 {
+                    let x = std::mem::take(word);
+                    push_set_bits64(x, base + off as u32 * 64, &mut slots);
+                }
+            }
+        }
+        let rem_base = chunks.len() * 4;
+        for (off, word) in rem.iter_mut().enumerate() {
+            if *word != 0 {
+                let x = std::mem::take(word);
+                push_set_bits64(x, (rem_base + off) as u32 * 64, &mut slots);
             }
         }
     }
@@ -2187,32 +2337,62 @@ pub(crate) fn mark_written_for_test(copy: &Shadow, address: u64) -> bool {
     true
 }
 
+#[cfg(test)]
 pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_withheld: bool) {
+    copy_back_marks_for(withheld, memory_withheld, true);
+}
+
+pub(crate) fn copy_back_marks_for(
+    withheld: &[(Arc<Shadow>, usize, usize)],
+    memory_withheld: bool,
+    scan_memory: bool,
+) {
+    const {
+        assert!(cfg!(target_endian = "little"));
+        assert!(victory_shader::emit::VIEW_WRITE_BITS.is_multiple_of(64));
+    }
     let (mut marked, mut held) = (Vec::new(), Vec::new());
+    let words64 = (victory_shader::emit::VIEW_WRITE_BITS / 64) as usize;
+    let used64 = (marks().end as usize).div_ceil(64).min(words64);
     for memory in [false, true] {
-        let Some(b) = bitmap(memory) else {
+        if memory && !scan_memory {
+            continue;
+        }
+        let Some(b) = existing_bitmap(memory) else {
             continue;
         };
-        let words = (victory_shader::emit::VIEW_WRITE_BITS / 32) as usize;
-        // SAFETY: the mapped bitmap; the GPU is done with it (one submission
-        // runs at a time).
-        let bits = unsafe { std::slice::from_raw_parts_mut(b.data as *mut u32, words) };
+        debug_assert_eq!(b.data % align_of::<u64>(), 0);
+        // SAFETY: the mapped bitmap (8-byte aligned); the GPU is done with it
+        // (one submission runs at a time).
+        let bits = unsafe { std::slice::from_raw_parts_mut(b.data as *mut u64, words64) };
         // Marks of offsets past the bitmap land in its last bit, no copy's.
-        bits[words - 1] = 0;
-        let used = (marks().end as usize).div_ceil(32).min(words);
-        for (w, word) in bits[..used].iter_mut().enumerate() {
-            let mut x = std::mem::take(word);
-            let into = if memory && memory_withheld { &mut held } else { &mut marked };
-            while x != 0 {
-                into.push((w * 32) as u32 + x.trailing_zeros());
-                x &= x - 1;
+        if (bits[words64 - 1] & (1u64 << 63)) != 0 {
+            bits[words64 - 1] &= !(1u64 << 63);
+        }
+        let into = if memory && memory_withheld { &mut held } else { &mut marked };
+        let (chunks, rem) = bits[..used64].as_chunks_mut::<4>();
+        for (ci, chunk) in chunks.iter_mut().enumerate() {
+            if (chunk[0] | chunk[1] | chunk[2] | chunk[3]) == 0 {
+                continue;
+            }
+            let base = (ci * 4) as u32 * 64;
+            for (off, word) in chunk.iter_mut().enumerate() {
+                if *word != 0 {
+                    let x = std::mem::take(word);
+                    push_set_bits64(x, base + off as u32 * 64, into);
+                }
+            }
+        }
+        let rem_base = chunks.len() * 4;
+        for (off, word) in rem.iter_mut().enumerate() {
+            if *word != 0 {
+                let x = std::mem::take(word);
+                push_set_bits64(x, (rem_base + off) as u32 * 64, into);
             }
         }
     }
     #[cfg(feature = "diagnostics")]
     let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::MarkedUs);
-    marked.sort_unstable();
-    marked.dedup();
     let page_of = |m: &Marks, n: u32| {
         let (&base, copy) = m.owners.range(..=n).next_back()?;
         let copy = copy.upgrade()?;
@@ -2232,68 +2412,124 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_w
     if marked.is_empty() {
         return;
     }
-    let pages: Vec<(Arc<Shadow>, usize)> = {
+    if scan_memory {
+        marked.sort_unstable();
+        marked.dedup();
+    }
+    // Group strictly-ascending mark bits by owner with a single `BTreeMap`
+    // lookup and `Weak::upgrade` per shadow copy instead of per page, splitting
+    // non-aliased copies from aliased ones so non-aliased write-backs can run
+    // in parallel without being serialized by an enclosing aliased heap and
+    // aliased notifications coalesce into one `watch::GUARDS` batch.
+    let mut shadow_by_copy: Vec<(Arc<Shadow>, Vec<usize>)> = Vec::new();
+    let mut aliased_by_copy: Vec<(Arc<Shadow>, Vec<usize>)> = Vec::new();
+    {
         let m = marks();
-        marked.iter().filter_map(|&n| page_of(&m, n)).collect()
-    };
-    for (_, page) in &pages {
-        crate::host::probe_marked(*page, PAGE);
-    }
-    // Per copy, in page order, so its pages go back together.
-    let mut by_copy: Vec<(Arc<Shadow>, Vec<usize>)> = Vec::new();
-    for (copy, page) in pages {
-        if withheld
-            .iter()
-            .any(|(c, a, n)| Arc::ptr_eq(c, &copy) && *a < page + PAGE && page < a + n)
-        {
-            continue;
+        let mut cursor: Option<(u32, u32, Arc<Shadow>, u64)> = None;
+        for &n in &marked {
+            let resolved = match &cursor {
+                Some((base, end_bit, copy, start_page)) if n >= *base && n < *end_bit => {
+                    Some((copy, (*start_page + u64::from(n - *base)) as usize * PAGE))
+                }
+                _ => {
+                    cursor = m.owners.range(..=n).next_back().and_then(|(&base, weak)| {
+                        let copy = weak.upgrade()?;
+                        let count = pages(copy.start, copy.len);
+                        let start_page = copy.start >> 16;
+                        (n - base < count).then(|| (base, base + count, copy, start_page))
+                    });
+                    cursor
+                        .as_ref()
+                        .map(|(base, _, copy, start_page)| (copy, (*start_page + u64::from(n - *base)) as usize * PAGE))
+                }
+            };
+            let Some((copy, page)) = resolved else {
+                continue;
+            };
+            crate::host::probe_marked(page, PAGE);
+            if withheld
+                .iter()
+                .any(|(c, a, len)| Arc::ptr_eq(c, copy) && *a < page + PAGE && page < a + len)
+            {
+                continue;
+            }
+            let target = if copy.aliased {
+                &mut aliased_by_copy
+            } else {
+                &mut shadow_by_copy
+            };
+            match target.last_mut() {
+                Some((last, list)) if Arc::ptr_eq(last, copy) => list.push(page),
+                _ => target.push((copy.clone(), vec![page])),
+            }
         }
-        match by_copy.iter_mut().find(|(c, _)| Arc::ptr_eq(c, &copy)) {
-            Some((_, list)) => list.push(page),
-            None => by_copy.push((copy, vec![page])),
-        }
     }
-    for (_, list) in &mut by_copy {
-        list.sort_unstable();
-        list.dedup();
-    }
-    let total_bytes: usize = by_copy.iter().map(|(_, list)| list.len() * PAGE).sum();
-    let shadow_ranges: Vec<(u64, u64)> = by_copy.iter().map(|(copy, _)| copy.range()).collect();
-    let parallel = parallel_copies_enabled()
-        && by_copy.len() >= 2
-        && total_bytes >= PARALLEL_COPY_BACK_MIN_BYTES
-        && copy_back_ranges_disjoint(&shadow_ranges);
-    #[cfg(test)]
-    MARKED_COPY_BACK_PARALLEL.with(|taken| taken.set(Some(parallel)));
-    if parallel {
-        let total_pages: usize = by_copy.iter().map(|(_, list)| list.len()).sum();
-        let total_written = std::sync::atomic::AtomicUsize::new(0);
-        crate::texture::in_parallel(by_copy.len(), |i| {
-            let (copy, list) = &by_copy[i];
-            let written = copy.copy_back_marked(list);
-            total_written.fetch_add(written, Ordering::Relaxed);
-        });
+    // Notify trackers for aliased copies first (matching startup mark-bit order
+    // where enclosing aliased heaps precede enclosed exact shadow copies): any
+    // non-aliased shadow page also written through an enclosing aliased heap is
+    // marked changed before `copy_back_marked` runs, so stale shadow bytes do
+    // not overwrite aliased GPU writes or get dirtied immediately after `taken`.
+    if !aliased_by_copy.is_empty() {
+        let mut aliased_runs = Vec::new();
         #[cfg(feature = "diagnostics")]
-        {
-            crate::copystat::add(crate::copystat::C::MarkedPages, total_pages as u64);
-            crate::copystat::add(
-                crate::copystat::C::MarkedBytes,
-                total_written.into_inner() as u64,
-            );
+        let mut aliased_pages = 0usize;
+        for (copy, list) in aliased_by_copy {
+            #[cfg(feature = "diagnostics")]
+            {
+                aliased_pages += list.len();
+            }
+            copy.collect_aliased_marked_runs(&list, &mut aliased_runs);
         }
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = (total_pages, total_written);
-        return;
-    }
-    for (copy, list) in by_copy {
-        let written = copy.copy_back_marked(&list);
+        if !aliased_runs.is_empty() {
+            let _own = crate::watch::own_write(crate::watch::Own::CopyBack);
+            crate::watch::notify_written_runs(&aliased_runs);
+        }
         #[cfg(feature = "diagnostics")]
-        {
-            crate::copystat::add(crate::copystat::C::MarkedPages, list.len() as u64);
-            crate::copystat::add(crate::copystat::C::MarkedBytes, written as u64);
+        crate::copystat::add(crate::copystat::C::MarkedPages, aliased_pages as u64);
+    }
+    if !shadow_by_copy.is_empty() {
+        let total_bytes: usize = shadow_by_copy.iter().map(|(_, list)| list.len() * PAGE).sum();
+        let shadow_ranges: Vec<(u64, u64)> =
+            shadow_by_copy.iter().map(|(copy, _)| copy.range()).collect();
+        let parallel = parallel_copies_enabled()
+            && shadow_by_copy.len() >= 2
+            && total_bytes >= PARALLEL_COPY_BACK_MIN_BYTES
+            && copy_back_ranges_disjoint(&shadow_ranges);
+        #[cfg(test)]
+        MARKED_COPY_BACK_PARALLEL.with(|taken| taken.set(Some(parallel)));
+        if parallel {
+            let total_pages: usize = shadow_by_copy.iter().map(|(_, list)| list.len()).sum();
+            let total_written = std::sync::atomic::AtomicUsize::new(0);
+            crate::texture::in_parallel(shadow_by_copy.len(), |i| {
+                let (copy, list) = &shadow_by_copy[i];
+                let written = copy.copy_back_marked(list);
+                total_written.fetch_add(written, Ordering::Relaxed);
+            });
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::copystat::add(crate::copystat::C::MarkedPages, total_pages as u64);
+                crate::copystat::add(
+                    crate::copystat::C::MarkedBytes,
+                    total_written.into_inner() as u64,
+                );
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = (total_pages, total_written);
+        } else {
+            for (copy, list) in shadow_by_copy {
+                let written = copy.copy_back_marked(&list);
+                #[cfg(feature = "diagnostics")]
+                {
+                    crate::copystat::add(crate::copystat::C::MarkedPages, list.len() as u64);
+                    crate::copystat::add(crate::copystat::C::MarkedBytes, written as u64);
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                let _ = written;
+            }
         }
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = written;
+    } else {
+        #[cfg(test)]
+        MARKED_COPY_BACK_PARALLEL.with(|taken| taken.set(Some(false)));
     }
 }
 
@@ -5999,5 +6235,165 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert_eq!(inner.read_host(p as u64, 1), [1]);
         unregister(p + 1, p as u64);
         unregister(p, p as u64);
+    }
+
+    /// `take_reads_for` bounds scanning to `max_slots` (including partial tail
+    /// words across 256-bit chunks), skips the title-memory bitmap when
+    /// `scan_memory` is false, and still clears forgotten slots from both
+    /// bitmaps.
+    #[test]
+    fn take_reads_for_respects_slot_bound_and_memory_flag() {
+        let Some(_host) = host() else { return };
+        let (s_plain, s_mem, s_tail, s_beyond) = (13u32, 275u32, 299u32, 305u32);
+        forget_reads(&[s_plain, s_mem, s_tail, s_beyond]);
+        let _ = take_reads_for(0, false);
+
+        mark_read(false, s_plain);
+        mark_read(true, s_mem);
+        mark_read(false, s_tail);
+        mark_read(false, s_beyond);
+
+        // Bounded at 300 with scan_memory=false: returns s_plain and s_tail,
+        // skips s_mem (memory bitmap) and s_beyond (>= 300).
+        let got = take_reads_for(300, false);
+        assert!(got.contains(&s_plain), "plain slot in range: {got:?}");
+        assert!(got.contains(&s_tail), "tail slot < 300: {got:?}");
+        assert!(!got.contains(&s_mem), "memory slot skipped when scan_memory=false");
+        assert!(!got.contains(&s_beyond), "slot >= max_slots skipped");
+
+        // Growing max_slots to 320 and enabling scan_memory picks up both.
+        let got2 = take_reads_for(320, true);
+        assert!(!got2.contains(&s_plain) && !got2.contains(&s_tail), "reported once");
+        assert!(got2.contains(&s_mem), "memory slot picked up when scan_memory=true");
+        assert!(got2.contains(&s_beyond), "slot picked up once max_slots grows");
+
+        // Forgotten memory slot is cleared even when scan_memory=false.
+        forget_read(s_mem);
+        let _ = take_reads_for(0, false);
+        assert!(!take_reads_for(320, true).contains(&s_mem));
+
+        // Clean up test bits.
+        forget_reads(&[s_plain, s_mem, s_tail, s_beyond]);
+        let _ = take_reads_for(0, false);
+    }
+
+    /// `copy_back_marks_for` notifies trackers for aliased copies and writes
+    /// back non-aliased copies, and skips the title-memory bitmap when
+    /// `scan_memory` is false.
+    #[test]
+    fn copy_back_marks_for_separates_aliased_from_shadow_and_skips_unused_memory_bitmap() {
+        let Some(host) = host() else { return };
+        let p_shadow = crate::watch::tests::pool(1);
+        let p_mem = crate::watch::tests::pool(1);
+        let p_alias = crate::watch::tests::pool(1);
+        // SAFETY: committed pool pages.
+        unsafe {
+            (p_shadow as *mut u32).write_volatile(0x1111_1111);
+            (p_mem as *mut u32).write_volatile(0x2222_2222);
+            (p_alias as *mut u32).write_volatile(0x3333_3333);
+        }
+        let (buf_s, data_s) = host.shared_buffer(PAGE as u64).expect("shadow buffer");
+        // SAFETY: live buffer.
+        let gpu_s = unsafe { buf_s.GetGPUVirtualAddress() };
+        let shadow = Shadow::new(buf_s, data_s, gpu_s, p_shadow as u64, PAGE as u64);
+        assert_eq!(shadow.update(p_shadow, PAGE), PAGE);
+        shadow.write_host(p_shadow as u64, &0xAAAA_BBBBu32.to_le_bytes());
+
+        let (buf_m, data_m) = host.shared_buffer(PAGE as u64).expect("mem shadow buffer");
+        // SAFETY: live buffer.
+        let gpu_m = unsafe { buf_m.GetGPUVirtualAddress() };
+        let mem_shadow = Shadow::new(buf_m, data_m, gpu_m, p_mem as u64, PAGE as u64);
+        assert_eq!(mem_shadow.update(p_mem, PAGE), PAGE);
+        mem_shadow.write_host(p_mem as u64, &0xCCCC_DDDDu32.to_le_bytes());
+
+        let (buf_a, data_a) = host.shared_buffer(PAGE as u64).expect("aliased test buffer");
+        // SAFETY: live buffer.
+        let gpu_a = unsafe { buf_a.GetGPUVirtualAddress() };
+        let aliased = Shadow::new_aliased(buf_a, data_a, gpu_a, p_alias as u64, PAGE as u64, 0);
+        let tracker = crate::watch::track_copy(p_alias, PAGE, true).expect("tracked");
+        assert_eq!(tracker.take(p_alias, p_alias + PAGE), [(p_alias, p_alias + PAGE)]);
+
+        assert!(mark_written_for_test(&shadow, p_shadow as u64));
+        assert!(mark_written_for_test(&aliased, p_alias as u64));
+        let (mem_bit, _) = mem_shadow.mark_entry(p_mem as u64).expect("mem mark bit");
+        let mem_bm = bitmap(true).expect("memory bitmap");
+        // SAFETY: mapped bitmap word inside `VIEW_WRITE_BITS`.
+        unsafe { *(mem_bm.data as *mut u32).add(mem_bit as usize / 32) |= 1 << (mem_bit % 32) };
+
+        // scan_memory = false: processes plain bitmap (shadow + aliased), leaves
+        // memory bitmap untouched.
+        copy_back_marks_for(&[], false, false);
+        // SAFETY: committed pool pages.
+        assert_eq!(unsafe { (p_shadow as *const u32).read_volatile() }, 0xAAAA_BBBB);
+        assert!(tracker.changed(p_alias / PAGE), "aliased mark notified tracker");
+        assert_eq!(
+            // SAFETY: committed pool page.
+            unsafe { (p_mem as *const u32).read_volatile() },
+            0x2222_2222,
+            "memory bitmap skipped when scan_memory=false"
+        );
+
+        // scan_memory = true: picks up the pending memory bitmap write-back.
+        copy_back_marks_for(&[], false, true);
+        // SAFETY: committed pool page.
+        assert_eq!(unsafe { (p_mem as *const u32).read_volatile() }, 0xCCCC_DDDD);
+    }
+
+    /// When an aliased copy and an overlapping non-aliased shadow both mark
+    /// the same page in one submission, the aliased notification runs first so
+    /// the non-aliased copy sees the page as changed (keeping the aliased GPU
+    /// write in title memory instead of clobbering it with stale shadow bytes,
+    /// and staying dirty for the next submission's refresh).
+    #[test]
+    fn copy_back_marks_for_notifies_aliased_before_overlapping_shadow() {
+        let Some(host) = host() else { return };
+        let page = crate::watch::tests::pool(1);
+        // SAFETY: committed pool page.
+        unsafe { (page as *mut u32).write_volatile(0x1111_1111) };
+
+        let (buf_s, data_s) = host.shared_buffer(PAGE as u64).expect("shadow buffer");
+        // SAFETY: live buffer.
+        let gpu_s = unsafe { buf_s.GetGPUVirtualAddress() };
+        // Create the non-aliased shadow BEFORE the aliased copy so it gets a
+        // lower mark bit; aliased-first ordering must still hold.
+        let shadow = Shadow::new(buf_s, data_s, gpu_s, page as u64, PAGE as u64);
+        assert_eq!(shadow.update(page, PAGE), PAGE);
+
+        let (buf_a, data_a) = host.shared_buffer(PAGE as u64).expect("aliased test buffer");
+        // SAFETY: live buffer.
+        let gpu_a = unsafe { buf_a.GetGPUVirtualAddress() };
+        let aliased = Shadow::new_aliased(buf_a, data_a, gpu_a, page as u64, PAGE as u64, 0);
+
+        // Simulate an aliased GPU write directly into title memory (without
+        // triggering a title write fault on the shadow's tracker).
+        {
+            let _own = crate::watch::own_write(crate::watch::Own::CopyBack);
+            let _w = crate::watch::writing(page, 4);
+            let new_val = 0x2222_3333u32.to_le_bytes();
+            crate::host::write_mapped(page as *mut u8, new_val.as_ptr(), new_val.len());
+        }
+        // Reset shadow tracker clean as if the GPU wrote through the aliased
+        // heap directly into physical memory (no CPU write fault).
+        shadow.tracked.as_ref().expect("tracked").taken(&[page / PAGE]);
+        assert!(shadow.clean(), "shadow starts clean before copy_back_marks_for");
+
+        assert!(mark_written_for_test(&shadow, page as u64));
+        assert!(mark_written_for_test(&aliased, page as u64));
+
+        copy_back_marks_for(&[], false, false);
+
+        // Aliased write in title memory must survive intact, and the
+        // overlapping shadow must remain dirty so the next submission refreshes it.
+        // SAFETY: committed pool page.
+        let word = unsafe { (page as *const u32).read_volatile() };
+        assert_eq!(
+            word,
+            0x2222_3333,
+            "stale non-aliased shadow bytes must not clobber aliased GPU write"
+        );
+        assert!(
+            !shadow.clean(),
+            "overlapping shadow must stay dirty for the next submission's refresh"
+        );
     }
 }

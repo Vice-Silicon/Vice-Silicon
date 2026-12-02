@@ -176,6 +176,29 @@ const SHADER_VISIBLE: u32 = 1;
 #[cfg(windows)]
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
+/// Maximum descriptor count across currently registered shader-visible
+/// `VIEWS_KIND` heaps (bounds `shadow::take_reads_for` scans).
+#[cfg(windows)]
+static MAX_VIEWS_HEAP_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(windows)]
+fn refresh_max_views_heap_count(heaps: &[Registration]) {
+    let mut max = 0u32;
+    for &(_, _, at) in heaps {
+        // SAFETY: registered heaps are live while `SHADER_HEAPS` is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        if heap.desc.kind == VIEWS_KIND {
+            max = max.max(heap.desc.count);
+        }
+    }
+    MAX_VIEWS_HEAP_COUNT.store(max, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(windows)]
+pub(crate) fn max_views_heap_count() -> u32 {
+    MAX_VIEWS_HEAP_COUNT.load(std::sync::atomic::Ordering::Acquire)
+}
+
 #[cfg(any(windows, test))]
 type Registration = (u64, u64, usize);
 
@@ -706,9 +729,10 @@ pub(crate) fn make_read(slots: &[u32]) {
             for (at, i) in sync_uavs {
                 // SAFETY: registered heaps are live under `SHADER_HEAPS`.
                 let heap = unsafe { &*(at as *const Heap) };
-                if let (Some(host), Some(handle)) = (heap.made_host(), heap.handle(i)) {
-                    host.mirror(i, handle, true);
-                    host.stamp_read(i);
+                if let (Some(host), Some(handle)) = (heap.made_host(), heap.handle(i))
+                    && let Some(view) = host.mirror(i, handle, true)
+                {
+                    host.stamp_read_view(&view);
                 }
             }
             // Kick while holding `SHADER_HEAPS.read()` so each heap stays live
@@ -740,9 +764,11 @@ pub(crate) fn make_read(slots: &[u32]) {
     tests::while_making(slots);
     // Several at a time (each a committed texture; hundreds in a new shot,
     // 7 % of the submitting thread when made one by one, run evict5).
-    crate::texture::in_parallel(placed.len(), |i| {
-        let _ = host::placed_texture(&placed[i]);
-    });
+    if !placed.is_empty() {
+        crate::texture::in_parallel(placed.len(), |i| {
+            let _ = host::placed_texture(&placed[i]);
+        });
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, _, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
@@ -754,8 +780,9 @@ pub(crate) fn make_read(slots: &[u32]) {
             continue;
         }
         for &i in slots.iter().filter(|&&i| i < heap.desc.count) {
-            host.mirror(i, start + u64::from(i) * u64::from(step), true);
-            host.stamp_read(i);
+            if let Some(view) = host.mirror(i, start + u64::from(i) * u64::from(step), true) {
+                host.stamp_read_view(&view);
+            }
         }
     }
 }
@@ -887,6 +914,7 @@ impl Drop for Heap {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         unregister_heap(&mut heaps, at);
+        refresh_max_views_heap_count(&heaps);
         crate::title_split::set_heaps(&heaps);
         // Nothing can find the heap by now. The table's lock is taken
         // inside the heaps' lock (`memory::bind`), never the other way
@@ -1998,6 +2026,7 @@ pub(crate) extern "system" fn create_heap(
     if visible && result == crate::object::S_OK {
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         register_heap(&mut heaps, (start, start + size), at);
+        refresh_max_views_heap_count(&heaps);
         crate::title_split::set_heaps(&heaps);
     }
     result

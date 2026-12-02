@@ -1923,34 +1923,119 @@ pub(crate) fn notify_written(at: usize, len: usize) {
     if len == 0 {
         return;
     }
-    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
-    let mut g = guards();
-    if g.holders.range(first..last).next().is_none()
-        && g.alias_of.range(first..last).next().is_none()
-    {
+    notify_written_runs(&[(at, len)]);
+}
+
+/// Batched [`notify_written`] across multiple `(at, len)` runs under a single
+/// [`GUARDS`] lock hold and a single [`open_sorted_pages`] pass.
+pub(crate) fn notify_written_runs(runs: &[(usize, usize)]) {
+    if runs.is_empty() {
         return;
     }
-    causes::own_bytes(len);
+    let mut g = guards();
+    if g.holders.is_empty() && g.alias_of.is_empty() {
+        return;
+    }
     let why = Open::Own(causes::own());
-    if gpu_writes_guarded_at(first) {
-        // Pages the title's stores opened this frame or the last are
-        // opened as before: the title is likely to write them again before
-        // the next take, and a fault would cost its thread more than the
-        // opening costs here.
-        let now = FRAME.load(Ordering::Relaxed);
-        let stored: Vec<usize> = g
-            .protected
-            .range(first..last)
-            .copied()
-            .filter(|p| {
-                g.stored_in
-                    .get(p)
-                    .is_some_and(|f| f.saturating_add(1) >= now)
-            })
-            .collect();
-        mark_written_guarded(&mut g, first, last, &stored, why);
-    } else {
-        changed(&mut g, first, last, false, why);
+    let now = FRAME.load(Ordering::Relaxed);
+    let mut to_open: Vec<usize> = Vec::new();
+    let mut others: Vec<usize> = Vec::new();
+    for &(at, len) in runs {
+        if len == 0 {
+            continue;
+        }
+        let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+        if g.holders.range(first..last).next().is_none()
+            && (g.alias_of.is_empty() || g.alias_of.range(first..last).next().is_none())
+        {
+            continue;
+        }
+        causes::own_bytes(len);
+        let open_start = to_open.len();
+        if gpu_writes_guarded_at(first) {
+            if !g.guarding.is_empty() {
+                for (_, op) in g.guarding.range_mut(first..last) {
+                    op.skip_commit = true;
+                }
+            }
+            // Pages the title's stores opened this frame or the last are
+            // opened as before: the title is likely to write them again before
+            // the next take, and a fault would cost its thread more than the
+            // opening costs here.
+            if !g.protected.is_empty() && !g.stored_in.is_empty() {
+                to_open.extend(
+                    g.protected
+                        .range(first..last)
+                        .copied()
+                        .filter(|p| {
+                            g.stored_in
+                                .get(p)
+                                .is_some_and(|f| f.saturating_add(1) >= now)
+                        }),
+                );
+                for &page in &to_open[open_start..] {
+                    g.protected.remove(&page);
+                }
+            }
+            causes::opened(why, to_open.len() - open_start);
+            if !g.protected.is_empty() {
+                causes::kept_guarded(g.protected.range(first..last).count());
+            }
+            if !g.alias_of.is_empty() {
+                others.extend(
+                    g.alias_of
+                        .range(first..last)
+                        .flat_map(|(_, o)| o.iter().copied()),
+                );
+                if !others.is_empty() {
+                    cancel_guarding_aliases(&mut g, &others);
+                }
+            }
+            mark_changed(&mut g, first, last, false);
+            for &page in &others {
+                mark_changed(&mut g, page, page + 1, false);
+            }
+            others.clear();
+        } else {
+            if !g.protected.is_empty() {
+                to_open.extend(g.protected.range(first..last).copied());
+                for &page in &to_open[open_start..] {
+                    g.protected.remove(&page);
+                }
+            }
+            causes::opened(why, to_open.len() - open_start);
+            if !g.guarding.is_empty() {
+                for (_, op) in g.guarding.range_mut(first..last) {
+                    op.reopen = true;
+                    op.skip_commit = true;
+                }
+            }
+            if !g.alias_of.is_empty() {
+                others.extend(
+                    g.alias_of
+                        .range(first..last)
+                        .flat_map(|(_, o)| o.iter().copied()),
+                );
+                if !others.is_empty() {
+                    cancel_guarding_aliases(&mut g, &others);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let held = others.iter().filter(|p| g.holders.contains_key(p)).count();
+                        crate::copystat::add(crate::copystat::C::AliasMarks, held as u64);
+                    }
+                }
+            }
+            mark_changed(&mut g, first, last, false);
+            for &page in &others {
+                mark_changed(&mut g, page, page + 1, false);
+            }
+            others.clear();
+        }
+    }
+    if !to_open.is_empty() {
+        to_open.sort_unstable();
+        to_open.dedup();
+        open_sorted_pages(&mut g, &to_open);
     }
 }
 
@@ -1962,6 +2047,7 @@ pub(crate) fn notify_written(at: usize, len: usize) {
 /// and the next take copies it with no protection call (its guard is there
 /// already); except the guarded pages `open` (sorted), which are opened, as
 /// [`changed`] opens them.
+#[cfg(test)]
 fn mark_written_guarded(g: &mut Held, first: usize, last: usize, open: &[usize], why: Open) {
     for (_, op) in g.guarding.range_mut(first..last) {
         op.skip_commit = true;

@@ -486,11 +486,94 @@ pub(crate) fn spare_scratch() -> (usize, u64) {
 static AGING: std::sync::Mutex<std::collections::VecDeque<(u64, crate::host::HostList)>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 
+#[cfg(windows)]
+const SPARE_KEPT: usize = 64;
+
+/// Overflow lists dropped on `victory-release` only after their synchronous
+/// `holds` have already been dropped on the landing thread. Drops the unreset
+/// command lists before returning any pooled clamp-group or texture-readback
+/// buffers so no live command list still references them.
+#[cfg(windows)]
+struct DropOverflow {
+    lists: Vec<crate::host::HostList>,
+    clamps: Vec<crate::host::GroupChunk>,
+    backs: Vec<crate::texback::Back>,
+}
+
+#[cfg(windows)]
+impl Drop for DropOverflow {
+    fn drop(&mut self) {
+        self.lists.clear();
+        for back in std::mem::take(&mut self.backs) {
+            back.recycle();
+        }
+        crate::host::recycle_clamp_group_buffers(std::mem::take(&mut self.clamps));
+    }
+}
+
+/// Resets `ready` lists that fit in [`SPARE`] synchronously and offloads
+/// overflow list teardown to `host::release_later` without resetting their
+/// command allocators/lists (dropping synchronous title-memory holds first so
+/// `shadow::unregister` never races with submission prep).
+#[cfg(windows)]
+fn finish_recycle(mut ready: Vec<crate::host::HostList>) {
+    if ready.is_empty() {
+        return;
+    }
+    let need = {
+        let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        SPARE_KEPT.saturating_sub(spare.len())
+    };
+    if ready.len() > need {
+        let overflow = ready.split_off(need);
+        let mut clamps = Vec::new();
+        let mut backs = Vec::new();
+        let mut holds = Vec::new();
+        for l in &overflow {
+            let cleanup = l.take_overflow_cleanup();
+            clamps.extend(cleanup.clamps);
+            backs.extend(cleanup.backs);
+            holds.extend(cleanup.holds);
+        }
+        drop(holds);
+        crate::host::release_later(Box::new(DropOverflow {
+            lists: overflow,
+            clamps,
+            backs,
+        }));
+    }
+    if ready.is_empty() {
+        return;
+    }
+    for l in &ready {
+        l.reset();
+    }
+    let now = std::time::Instant::now();
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut overflow = Vec::new();
+    for l in ready {
+        if spare.len() < SPARE_KEPT {
+            let bytes = l.scratch_bytes();
+            spare.push(Idle {
+                list: l,
+                at: now,
+                bytes,
+            });
+        } else {
+            overflow.push(l);
+        }
+    }
+    shed(&mut spare, now);
+    drop(spare);
+    if !overflow.is_empty() {
+        crate::host::release_later(Box::new(overflow));
+    }
+}
+
 /// A host list a queue has run: one no title list holds any more is reset
 /// and kept for [`restart`] (after [`crate::host::bury_lag`] submissions).
 #[cfg(windows)]
 pub(crate) fn recycle(list: std::sync::Arc<crate::host::HostList>) {
-    const KEPT: usize = 64;
     let Ok(list) = std::sync::Arc::try_unwrap(list) else {
         return;
     };
@@ -507,25 +590,36 @@ pub(crate) fn recycle(list: std::sync::Arc<crate::host::HostList>) {
             .count();
         aging.drain(..n).map(|(_, l)| l).collect()
     };
-    if ready.is_empty() {
+    finish_recycle(ready);
+}
+
+/// Batched [`recycle`] for a landed submission's segments: takes [`AGING`]
+/// once, resets matured lists that fit in [`SPARE`] synchronously so
+/// [`restart`] finds warm spares immediately, and offloads overflow COM
+/// teardown to `host::release_later`.
+#[cfg(windows)]
+pub(crate) fn recycle_batch(lists: Vec<std::sync::Arc<crate::host::HostList>>) {
+    let unwrapped: Vec<crate::host::HostList> = lists
+        .into_iter()
+        .filter_map(|l| std::sync::Arc::try_unwrap(l).ok())
+        .collect();
+    if unwrapped.is_empty() {
         return;
     }
-    for l in &ready {
-        l.reset();
-    }
-    let now = std::time::Instant::now();
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    for l in ready {
-        if spare.len() < KEPT {
-            let bytes = l.scratch_bytes();
-            spare.push(Idle {
-                list: l,
-                at: now,
-                bytes,
-            });
-        }
-    }
-    shed(&mut spare, now);
+    let lag = crate::host::bury_lag();
+    let done = crate::host::submissions_done();
+    let ready: Vec<crate::host::HostList> = if lag == 0 {
+        unwrapped
+    } else {
+        let mut aging = AGING.lock().unwrap_or_else(|e| e.into_inner());
+        aging.extend(unwrapped.into_iter().map(|l| (done, l)));
+        let n = aging
+            .iter()
+            .take_while(|(at, _)| at.saturating_add(lag) <= done)
+            .count();
+        aging.drain(..n).map(|(_, l)| l).collect()
+    };
+    finish_recycle(ready);
 }
 
 /// At each submission: the scratch of spare lists idle past

@@ -316,6 +316,55 @@ fn gpu_frames(name: &str, guarded: bool) {
 }
 
 #[test]
+fn notify_written_runs_batches_multiple_runs_in_guarded_and_open_modes() {
+    for guarded in [false, true] {
+        let (base, other_at) = twin_views(4);
+        let _allowed = guarded.then(|| {
+            [
+                Guarded::allow(base, 4 * PAGE),
+                Guarded::allow(other_at, 4 * PAGE),
+            ]
+        });
+        let copy = track_copy(base, 4 * PAGE, true).expect("tracked");
+        let other = track_copy(other_at, 4 * PAGE, true).expect("tracked");
+        assert_eq!(copy.take(base, base + 4 * PAGE), [(base, base + 4 * PAGE)]);
+        assert_eq!(
+            other.take(other_at, other_at + 4 * PAGE),
+            [(other_at, other_at + 4 * PAGE)]
+        );
+        // Page 2 had a recent CPU store so guarded mode still opens page 2,
+        // while page 0 stays guarded.
+        write(base + 2 * PAGE + 16, 42);
+        assert_eq!(
+            copy.take(base, base + 4 * PAGE),
+            [(base + 2 * PAGE, base + 3 * PAGE)]
+        );
+        assert!(read_only(base) && read_only(base + 2 * PAGE));
+
+        let _own = own_write(Own::CopyBack);
+        // Batch: page 0 (guarded), empty run, page 2 (recently stored), page 3 (adjacent).
+        notify_written_runs(&[
+            (base, PAGE),
+            (base + PAGE, 0),
+            (base + 2 * PAGE, PAGE),
+            (base + 3 * PAGE, PAGE),
+        ]);
+        let (p, q) = (base / PAGE, other_at / PAGE);
+        assert!(copy.changed(p) && !copy.changed(p + 1) && copy.changed(p + 2) && copy.changed(p + 3));
+        assert!(other.changed(q) && !other.changed(q + 1) && other.changed(q + 2) && other.changed(q + 3));
+        assert_eq!(read_only(base), guarded, "page 0 guard matches mode");
+        assert!(read_only(base + PAGE), "untouched page 1 stays guarded");
+        assert!(!read_only(base + 2 * PAGE), "recently stored page 2 is opened");
+        assert_eq!(read_only(base + 3 * PAGE), guarded, "page 3 guard matches mode");
+
+        drop(copy);
+        drop(other);
+        free(base);
+        free(other_at);
+    }
+}
+
+#[test]
 #[ignore = "times shaders' writes marking guarded pages over frames"]
 fn bench_gpu_marks() {
     eprintln!(
