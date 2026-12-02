@@ -542,6 +542,23 @@ impl Shared {
                 ranges.push((start, len));
             }
         }
+        // A copy at or above 2^40 is past the table's reach: shaders read
+        // its memory as missing, marking block 0's bit 0 (the frame line's
+        // `0x10000000000`).
+        static BEYOND: std::sync::Once = std::sync::Once::new();
+        if !BEYOND.is_completed()
+            && let Some(&(start, len)) = ranges
+                .iter()
+                .find(|&&(start, len)| start.saturating_add(len) > 1 << 40)
+        {
+            BEYOND.call_once(|| {
+                tracing::warn!(
+                    start = format_args!("{start:#x}"),
+                    len,
+                    "title memory copy at or above 2^40, past the page table's reach: shaders read it by address as missing"
+                );
+            });
+        }
         // The last table's blocks and owners, built back into if no list
         // still reads them (a reader clones the layout, under the lock
         // this holds); their buffers are kept between rewrites.
@@ -692,8 +709,10 @@ fn scan_missed(marks: &[u32], l: &Layout) -> (bool, bool) {
 /// with no copy). Shaders of the world read it in three lists a frame,
 /// which kept every list using title memory withheld
 /// ([`withholding`]) and its writes, ~80 MB a frame, taken again from title
-/// memory. Only told where the first 256 MiB region has a block: entries of
-/// block 0 stand for every region with none.
+/// memory. The first 256 MiB region has a block in every table
+/// ([`pagetable::FIRST_REGION`]), copies there or not: block 0's entries
+/// stand for every region with none, so with no block there the null
+/// page's reads counted as a region with no copy (#1076).
 fn null_page(l: &Layout, entry: usize) -> bool {
     null_page_reads_zeros() && is_null_page(l, entry)
 }
@@ -798,10 +817,17 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
                     let entry = w * 32 + bits.trailing_zeros() as usize;
                     bits &= bits - 1;
                     let (block, page) = (entry / BLOCK, entry % BLOCK);
-                    // Block 0's bits are 256 MiB regions with no block.
+                    // Block 0's bits are 256 MiB regions with no block. Its
+                    // bit 0 is an address at or above 2^40, which shaders
+                    // look up as level-1 index 0: the first region has a
+                    // block of its own ([`pagetable::FIRST_REGION`]).
                     let Some(&l1) = blocks.get(block).filter(|_| block != 0) else {
                         regions += 1;
-                        missed.push((entry as u64) << 28);
+                        missed.push(if entry == 0 {
+                            1 << 40
+                        } else {
+                            (entry as u64) << 28
+                        });
                         continue;
                     };
                     let at = (l1 << 28 | page << 16) as u64;
@@ -929,7 +955,8 @@ pub(crate) mod tests {
     }
 
     /// Copies in more regions than a table has room for: the largest are
-    /// named, the rest read as missing; the table fits its buffer.
+    /// named, the rest read as missing; the table fits its buffer. The
+    /// first region keeps its block ([`pagetable::FIRST_REGION`]).
     #[test]
     fn a_full_table_names_the_largest_copies() {
         let copies: Vec<(u64, u64)> = (0..CAPACITY as u64 + 2).map(|k| (k << 28, 0x1_0000 + k)).collect();
@@ -938,7 +965,67 @@ pub(crate) mod tests {
         assert_eq!(blocks.len(), CAPACITY + 1);
         assert_eq!(dwords.len(), LEVEL1 + (CAPACITY + 1) * BLOCK * 2);
         assert_eq!(look_up(&dwords, (CAPACITY as u64 + 1) << 28).0, pairs[CAPACITY + 1]);
-        assert_eq!(look_up(&dwords, 0).0, 4, "the smallest copy is left out");
+        assert_eq!(look_up(&dwords, 3 << 28).0, pairs[3]);
+        assert_eq!(
+            look_up(&dwords, 1 << 28).0,
+            4,
+            "the smallest copies elsewhere are left out"
+        );
+        assert_eq!(look_up(&dwords, 2 << 28).0, 4);
+        assert_eq!(
+            look_up(&dwords, 0).0,
+            pairs[0],
+            "the first region's copy, in its own block"
+        );
+    }
+
+    /// The bitmap bit a translated shader marks reading `address` through
+    /// table `dwords` (`victory_shader`'s lowering, and [`WRITE`]'s): none
+    /// where a copy holds it, else its page's entry, or with no block for
+    /// its 256 MiB region the region's level-1 index (block 0's bits).
+    fn read_mark(dwords: &[u32], address: u64) -> Option<usize> {
+        let (lo, hi) = (address as u32, (address >> 32) as u32);
+        let inside = hi < 256;
+        let l1 = if inside { hi << 4 | lo >> 28 } else { 0 };
+        let block = if inside { dwords[l1 as usize] } else { 0 };
+        let entry = block << 12 | (lo >> 16 & 0xFFF);
+        let miss = dwords[LEVEL1 + 2 * entry as usize] == dwords[LEVEL1];
+        let n = if block == 0 { l1 } else { entry };
+        miss.then_some(n as usize)
+    }
+
+    /// The null page reads zeros and is no miss also when no copy lies
+    /// below 256 MiB (#1076). The runtime places title memory above 4 GiB;
+    /// what lay below 256 MiB were heaps of the title in Windows heap
+    /// blocks, which Wine places bottom up, and mimalloc reserves that
+    /// space for its own first arena. With no block for the first region,
+    /// a null page read marked that region as one with no copy, and every
+    /// list using title memory was withheld (`withholding`): ~80 MB of the
+    /// world's writes a frame, and black rooms.
+    #[test]
+    fn the_null_page_is_no_miss_with_no_copy_below_256_mib() {
+        let copies = [(0x5_0000_0000, 0x2_0000), (0x5_1000_0000, 0x1_0000)];
+        let (dwords, blocks, owner) = table(&copies, &[102, 104], 100);
+        let l = Layout {
+            copies: Vec::new(),
+            bits: Vec::new(),
+            blocks,
+            owner,
+        };
+        let read = |address: u64| {
+            let mut marks = vec![0u32; BITMAP_WORDS];
+            if let Some(n) = read_mark(&dwords, address) {
+                marks[n / 32] |= 1 << (n % 32);
+            }
+            has_missed(&marks, &l)
+        };
+        assert_eq!(read_mark(&dwords, 0x5_0001_fff0), None, "a copy holds it");
+        assert!(!read(0x10), "the null page");
+        assert!(!read(0xfffc), "the null page's last dword");
+        assert!(read(0x1_0000), "the page after it, which no copy holds");
+        assert!(read(0x20_0000), "a page of the first region with no copy");
+        assert!(read(0x5_2000_0000), "a region with no copy");
+        assert!(read(1 << 40), "past the table's reach");
     }
 
     #[test]
@@ -1266,6 +1353,102 @@ void main() {
         crate::shadow::unregister(p, p as u64);
         drop(copy);
         crate::watch::tests::free(p);
+    }
+
+    /// A submission whose shader reads the null page is no miss when no
+    /// copy lies below 256 MiB either (#1076), through the table a
+    /// submission writes and the shader's own lookup and mark; one reading
+    /// another page of the first region that no copy holds is.
+    #[test]
+    fn a_null_page_read_misses_nothing_with_no_copy_below_256_mib() {
+        use crate::compute::{Param, pipeline};
+        use crate::watch::PAGE;
+        use std::sync::atomic::Ordering::Relaxed;
+        let _guard = gpu_test_lock();
+        let (Some(host), Some(_)) = (crate::host::host(), heap()) else {
+            eprintln!("skipped: no host GPU here");
+            return;
+        };
+        // [`read_mark`] on the GPU: a read at (`lo`, `hi`) marks its page's
+        // entry, or its region's level-1 index, if no copy holds it. One
+        // mark in a zeroed bitmap: a store sets the bit as translated
+        // shaders' atomic OR does, and Wine's HLSL compiler takes it.
+        const READ: &str = "cbuffer c : register(b0) { uint lo; uint hi; };\n\
+            ByteAddressBuffer table : register(t0, space2);\n\
+            RWByteAddressBuffer dirty : register(u0);\n\
+            [numthreads(1, 1, 1)] void main() {\n\
+                bool inside = hi < 256;\n\
+                uint l1 = inside ? (hi << 4 | lo >> 28) : 0;\n\
+                uint block = inside ? table.Load(l1 * 4) : 0;\n\
+                uint entry = block << 12 | (lo >> 16 & 0xFFF);\n\
+                if (table.Load((4096 + 2 * entry) * 4) == table.Load(4096 * 4)) {\n\
+                    uint n = block == 0 ? l1 : entry;\n\
+                    dirty.Store(n >> 5 << 2, 1u << (n & 31));\n\
+                }\n\
+            }\n";
+        let params = [
+            Param::Constants {
+                register: 0,
+                count: 2,
+            },
+            Param::Srv {
+                register: 0,
+                space: 2,
+            },
+            Param::Uav { register: 0 },
+        ];
+        let (root, pso) = match pipeline(READ, windows::core::s!("title memory read"), 0, &params) {
+            Ok(made) => made,
+            Err(e) => {
+                eprintln!("skipped: no compiler for the program here ({e})");
+                return;
+            }
+        };
+        // Title memory above 4 GiB, as the runtime places it, and none below
+        // 256 MiB.
+        let p = pool(1);
+        crate::shadow::register(p, p as u64, PAGE as u64);
+        let copy = crate::shadow::find(p as u64, PAGE as u64).expect("a copy");
+        let cleanup = || {
+            crate::shadow::unregister(p, p as u64);
+            crate::watch::tests::free(p);
+        };
+        if crate::shadow::all().iter().any(|c| c.range().0 < 1 << 28) {
+            eprintln!(
+                "skipped: a copy lies below 256 MiB here, so the null page's region has a block anyway"
+            );
+            drop(copy);
+            cleanup();
+            return;
+        }
+        let prev_missed = MISSED_IN.swap(MISS_NEVER, Relaxed);
+        let missed = |address: u64| -> bool {
+            let list = host.new_list().unwrap();
+            let map = bind(&list, OURS).expect("a page table");
+            let constants = [address as u32, (address >> 32) as u32];
+            // SAFETY: an open list, live objects of ours.
+            unsafe {
+                list.list.SetComputeRootSignature(&root);
+                list.list
+                    .SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                list.list.SetComputeRootShaderResourceView(1, map.table);
+                list.list.SetComputeRootUnorderedAccessView(2, map.dirty);
+                list.list.SetPipelineState(&pso);
+                list.list.Dispatch(1, 1, 1);
+            }
+            list.close();
+            host.execute(&[&list]);
+            list.reset();
+            SUBMISSION_MISSED.load(Relaxed)
+        };
+        let (held, null, unheld) = (missed(p as u64 + 16), missed(0x10), missed(0x20_0000));
+        MISSED_IN.store(prev_missed, Relaxed);
+        SUBMISSION_MISSED.store(false, Relaxed);
+        drop(copy);
+        cleanup();
+        assert!(!held, "memory a copy holds");
+        assert!(!null, "the null page, with no copy below 256 MiB");
+        assert!(unheld, "a page of the first region that no copy holds");
     }
 
     /// Shaders reading the null page (title addresses below 64 KiB) read

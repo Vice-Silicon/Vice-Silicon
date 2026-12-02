@@ -4,7 +4,8 @@
 //! table — per 64 KiB page below 2^40, the heap index of a pair of raw
 //! views of the host copy holding the page and the low dword of that
 //! copy's title address. Block 0 is the null one: pages it owns belong
-//! to no copy and read as missing.
+//! to no copy and read as missing. Block 1 is always the first 256 MiB
+//! region's, copies there or not ([`FIRST_REGION`]).
 
 /// Pages per level-2 block: 4096 pages of 64 KiB, 256 MiB.
 pub const BLOCK: usize = 4096;
@@ -12,6 +13,14 @@ pub const BLOCK: usize = 4096;
 pub const LEVEL1: usize = 4096;
 /// Level-2 blocks a table has room for besides the null one.
 pub const CAPACITY: usize = 512;
+/// The block of the first 256 MiB region, title addresses below 256 MiB,
+/// in every table, whether copies lie there or not. A shader that reads
+/// the null page (an address below 64 KiB, a null pointer's) marks its
+/// first entry, which tells that read from one in a region with no block:
+/// those mark block 0's bits, one per region. Without it the null page
+/// was told apart only where some copy happened to lie below 256 MiB, as
+/// the Windows heap's blocks did under Wine and mimalloc's do not (#1076).
+pub const FIRST_REGION: usize = 1;
 
 /// The working buffers of a page-table build, kept between builds (grown
 /// as needed, never shrunk): the copies' visiting order, the level-1
@@ -50,8 +59,9 @@ impl Scratch {
     /// the table's dwords, the level-1 index of each block, and the copy
     /// each entry names. Copies a page's larger owner keeps the page
     /// from; one holding part of it only takes a free page. At most
-    /// [`CAPACITY`] blocks besides the null one; past that the smallest
-    /// copies read as missing (`full`).
+    /// [`CAPACITY`] blocks besides the null one, the first region's
+    /// ([`FIRST_REGION`]) among them; past that the smallest copies read
+    /// as missing (`full`).
     pub fn build<'scratch, 'out>(
         &'scratch mut self,
         copies: &[(u64, u64)],
@@ -65,16 +75,18 @@ impl Scratch {
         self.level1.clear();
         self.level1.resize(LEVEL1, 0);
         out.blocks.clear();
-        // Block 0 is the null block (no copy).
+        // Block 0 is the null block (no copy), block 1 the first region's.
         out.blocks.push(usize::MAX);
+        self.level1[0] = FIRST_REGION as u32;
+        out.blocks.push(0);
         // Entry `e` of the table (`blocks`-indexed): the copy it names.
         let owners = &mut out.owners;
         owners.clear();
-        owners.resize(BLOCK, None);
+        owners.resize(out.blocks.len() * BLOCK, None);
         // Initialize missing entries by block. Write pairs with their owners
         // so populated pages need no second pass over the owner table.
         let null_entry = [null, 0];
-        let null_end = LEVEL1 + 2 * BLOCK;
+        let null_end = LEVEL1 + 2 * owners.len();
         if self.dwords.len() < null_end {
             self.dwords.resize(null_end, 0);
         }
@@ -176,7 +188,7 @@ pub fn table(
 
 #[cfg(test)]
 mod tests {
-    use super::{BLOCK, CAPACITY, LEVEL1, Outputs, Scratch};
+    use super::{BLOCK, CAPACITY, FIRST_REGION, LEVEL1, Outputs, Scratch, table};
 
     /// The build as it was, page by page: dwords, blocks, owners, full.
     fn page_by_page(
@@ -187,8 +199,9 @@ mod tests {
         let mut order: Vec<usize> = (0..copies.len()).collect();
         order.sort_by_key(|&k| std::cmp::Reverse(copies[k].1));
         let mut level1 = vec![0u32; LEVEL1];
-        let mut blocks = vec![usize::MAX];
-        let mut owner: Vec<Option<(usize, bool)>> = vec![None; BLOCK];
+        level1[0] = FIRST_REGION as u32;
+        let mut blocks = vec![usize::MAX, 0];
+        let mut owner: Vec<Option<(usize, bool)>> = vec![None; 2 * BLOCK];
         let mut full = false;
         for &k in &order {
             let (start, len) = copies[k];
@@ -278,5 +291,37 @@ mod tests {
             overflowed += usize::from(full);
         }
         assert_eq!(overflowed, 8, "the rounds past the capacity overflow it");
+    }
+
+    /// The first 256 MiB region has its block whether copies lie there or
+    /// not, so the null page has an entry of its own (#1076): with no copy
+    /// below 256 MiB a read there looked up block 0, as one in any region
+    /// with no block does.
+    #[test]
+    fn the_first_region_always_has_a_block() {
+        let null = 7;
+        for copies in [
+            &[][..],
+            &[(0x5_0000_0000, 0x2_0000), (0x6_1234_0000, 0x1_0000)][..],
+            &[(0x40_0000, 0x1_0000), (0x5_0000_0000, 0x2_0000)][..],
+        ] {
+            let pairs: Vec<u32> = (0..copies.len() as u32).map(|k| 10 + 2 * k).collect();
+            let (dwords, blocks, owners) = table(copies, &pairs, null);
+            assert_eq!(
+                dwords[0], FIRST_REGION as u32,
+                "{copies:x?}: the first region's level-1 entry"
+            );
+            assert_eq!(blocks[FIRST_REGION], 0, "{copies:x?}");
+            // The null page's entry names no copy: the null pair.
+            let entry = FIRST_REGION * BLOCK;
+            assert_eq!(owners[entry], None, "{copies:x?}");
+            assert_eq!(&dwords[LEVEL1 + 2 * entry..][..2], [null, 0], "{copies:x?}");
+            // Every copy is still named where it lies.
+            for (k, &(start, _)) in copies.iter().enumerate() {
+                let block = dwords[(start >> 28) as usize] as usize;
+                let at = LEVEL1 + 2 * (block * BLOCK + (start >> 16 & 0xFFF) as usize);
+                assert_eq!(dwords[at], pairs[k], "{copies:x?}: copy {k}");
+            }
+        }
     }
 }
