@@ -370,6 +370,7 @@ pub(crate) fn create(
         windows_core::Error::from(E_OUTOFMEMORY)
     })?;
     residency::add_tiles(sparse.buffer);
+    crate::keeper::start();
     BUFFERS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1164,6 +1165,58 @@ pub(crate) fn boundary(queue: usize) -> bool {
     }
     drop(batch);
     ok
+}
+
+/// A keeper (`crate::keeper`): a command buffer of its own on
+/// our queue, in submission order, whose one blit encoder copies four bytes
+/// of a scratch buffer of ours within it, behind everything before it (the
+/// fence every encoder of ours waits for and updates). Real work on the
+/// queue that holds the residency sets, nothing of the title's touched.
+/// False if it could not be put in.
+pub(crate) fn keep() -> bool {
+    let Some(gpu) = gpu() else { return false };
+    let Some(scratch) = scratch(gpu) else {
+        return false;
+    };
+    let _one = debug::serial();
+    let mut batch = submit::Batch::new(gpu, 0, 0);
+    static LABEL: OnceLock<Arc<str>> = OnceLock::new();
+    let label = LABEL.get_or_init(|| Arc::from("keeper"));
+    batch.metal(Some(label), |cmdbuf, fence| {
+        let wm = gpu.wm;
+        // SAFETY: winemetal calls on our command buffer and its new encoder;
+        // the chain lives until `encodeCommands` returns.
+        unsafe {
+            let encoder = (wm.MTLCommandBuffer_blitCommandEncoder)(cmdbuf);
+            let mut c = Chain::default();
+            if fence != 0 {
+                c.push(CmdFence {
+                    base: CmdBase::new(blit::WAIT_FOR_FENCE),
+                    fence,
+                });
+            }
+            c.push(victory_metal::CmdCopyBuffer {
+                base: CmdBase::new(blit::COPY_BUFFER_TO_BUFFER),
+                src: scratch,
+                src_offset: 0,
+                dst: scratch,
+                dst_offset: 8,
+                length: 4,
+            });
+            if fence != 0 {
+                c.push(CmdFence {
+                    base: CmdBase::new(blit::UPDATE_FENCE),
+                    fence,
+                });
+            }
+            if let Some(head) = c.link() {
+                (wm.MTLBlitCommandEncoder_encodeCommands)(encoder, head);
+            }
+            (wm.MTLCommandEncoder_endEncoding)(encoder);
+        }
+    });
+    drop(batch);
+    true
 }
 
 pub(crate) mod trace;
