@@ -7806,7 +7806,9 @@ impl Batch {
         }
         // Its wall time and neighbours (VICTORY_REFRESH_SPLIT).
         let _batch = crate::refresh_split::batch(
-            work.iter().flat_map(|(_, ranges)| ranges.as_slice().iter().copied()),
+            work.iter()
+                .enumerate()
+                .flat_map(|(i, (_, ranges))| ranges.as_slice().iter().map(move |&r| (i, r))),
             false,
         );
         #[cfg(feature = "diagnostics")]
