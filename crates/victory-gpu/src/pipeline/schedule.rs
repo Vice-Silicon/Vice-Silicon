@@ -160,6 +160,15 @@ impl<T> PriorityQueue<T> {
     pub(crate) fn pop(&mut self) -> Option<T> {
         self.lanes.iter_mut().find_map(VecDeque::pop_front)
     }
+
+    /// The next pipeline a draw or dispatch waits for or will soon (the
+    /// compute lane, the graphics lane, then [`Lane::Soon`]), leaving the
+    /// early starts.
+    pub(crate) fn pop_requested(&mut self) -> Option<T> {
+        self.lanes[..Lane::Early as usize]
+            .iter_mut()
+            .find_map(VecDeque::pop_front)
+    }
 }
 
 /// Remaining compute wait allowance: the smaller of what remains in the
@@ -403,6 +412,20 @@ mod tests {
         assert_eq!(q.pop(), Some("soon 2"));
         assert_eq!(q.pop(), Some("early"));
         assert_eq!(q.pop(), None);
+    }
+
+    #[test]
+    fn workers_that_take_only_requested_pipelines_leave_the_early_starts() {
+        let mut q = PriorityQueue::new();
+        q.push(Lane::Early, "early");
+        q.push(Lane::Soon, "soon");
+        q.push(Lane::Graphics, "drawn");
+        q.push(Lane::Compute, "dispatched");
+        assert_eq!(q.pop_requested(), Some("dispatched"));
+        assert_eq!(q.pop_requested(), Some("drawn"));
+        assert_eq!(q.pop_requested(), Some("soon"));
+        assert_eq!(q.pop_requested(), None);
+        assert_eq!(q.pop(), Some("early"));
     }
 
     #[test]

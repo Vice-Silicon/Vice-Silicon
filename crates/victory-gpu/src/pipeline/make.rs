@@ -23,6 +23,15 @@
 //! guess; a draw the title makes only once and whose pipeline takes longer
 //! is lost.
 //!
+//! How many workers ([`pool`]): the host's compiler runs one compile per
+//! request, each on a core of its own (Metal's `MTLCompilerService`: on
+//! our fork, 8 workers kept it at ~650 % of a core while the other cores
+//! of an M5 Max idled and GTA VI's first world frame stood for minutes
+//! behind 3,385 cold pipelines of 1.8 s each). `VICTORY_PIPELINE_POOL=auto`
+//! sizes the pool from the Mac's cores: all but two while the title loads
+//! or its frame stands ([`Phase`]), and as before while it plays, when the
+//! workers beyond those take only pipelines a draw or dispatch waits for.
+//!
 //! `VICTORY_PIPELINE_AHEAD=1`: a pipeline the title sets on a list is
 //! started when the title records the call, ahead of the early starts,
 //! instead of when the list's translation reaches its first draw
@@ -549,22 +558,163 @@ fn wait(p: &Pending, frame: u64) {
     }
 }
 
+/// How many workers make pipelines while the title plays, and while it
+/// loads or its frame stands ([`Phase`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Pool {
+    pub(crate) play: usize,
+    pub(crate) loading: usize,
+}
+
+/// The pool's sizes for `logical` processors. While the title plays: half
+/// of them, 2 to 8, as ever. While it loads: the same, unless
+/// `VICTORY_PIPELINE_POOL` asks for more:
+///
+/// - `auto` (or `1`): all but two. The compiles run in the host's compiler
+///   service, one core each; two cores stay for the title's loading
+///   threads and our own. (A Mac's processors are its cores: Apple silicon
+///   runs one thread per core, and Wine reports them as they are.)
+/// - `<n>`: that many while loading; `<n>/<m>`: and `<m>` while playing.
+///
+/// Never fewer while loading than while playing; 64 at most.
+pub(crate) fn sizes(pool: Option<&str>, logical: usize) -> Pool {
+    let play = (logical / 2).clamp(2, 8);
+    let number = |v: &str| v.trim().parse::<usize>().ok().filter(|&n| n > 0);
+    let (play, loading) = match pool.map(str::trim) {
+        Some("auto" | "1") => (play, logical.saturating_sub(2)),
+        Some(v) => match v.split_once('/') {
+            Some((l, p)) => match (number(l), number(p)) {
+                (Some(l), Some(p)) => (p, l),
+                _ => (play, play),
+            },
+            None => (play, number(v).filter(|_| v != "0").unwrap_or(play)),
+        },
+        None => (play, play),
+    };
+    let play = play.clamp(1, 64);
+    Pool {
+        play,
+        loading: loading.clamp(play, 64),
+    }
+}
+
+/// [`sizes`] of this process.
+fn pool() -> Pool {
+    static POOL: OnceLock<Pool> = OnceLock::new();
+    *POOL.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(2, |n| n.get());
+        let pool = sizes(
+            std::env::var("VICTORY_PIPELINE_POOL").ok().as_deref(),
+            logical,
+        );
+        if pool.loading != pool.play {
+            tracing::info!(
+                loading = pool.loading,
+                playing = pool.play,
+                logical,
+                "VICTORY_PIPELINE_POOL: more pipeline workers while the title loads or its frame \
+                 stands; while it plays, those beyond the playing count take only pipelines a \
+                 draw or dispatch waits for"
+            );
+        }
+        pool
+    })
+}
+
+/// Whether the title loads or plays, from what it presents and draws: the
+/// frames begun and the draws run on the host, looked at every
+/// [`Phase::EVERY`] at most.
+pub(crate) struct Phase {
+    /// When and at which frame and draw counts the last look was.
+    at: Instant,
+    frame: u64,
+    drawn: u64,
+    /// When a frame last began.
+    frame_at: Instant,
+    loading: bool,
+}
+
+impl Phase {
+    const EVERY: Duration = Duration::from_millis(250);
+    /// No frame for this long: the frame stands (loading, or a frame that
+    /// waits for its pipelines).
+    const STANDS: Duration = Duration::from_secs(1);
+    /// Fewer draws a frame than this is a loading screen or a menu (GTA
+    /// VI's: 1 to 12; its world: thousands).
+    const FEW_DRAWS: u64 = 64;
+
+    pub(crate) fn new(now: Instant, frame: u64, drawn: u64) -> Phase {
+        Phase {
+            at: now,
+            frame,
+            drawn,
+            frame_at: now,
+            loading: true,
+        }
+    }
+
+    /// Looks again at `now`, with the frames begun and draws run so far.
+    pub(crate) fn look(&mut self, now: Instant, frame: u64, drawn: u64) -> bool {
+        if now.duration_since(self.at) < Self::EVERY {
+            return self.loading;
+        }
+        let frames = frame.saturating_sub(self.frame);
+        let draws = drawn.saturating_sub(self.drawn);
+        if let Some(per_frame) = draws.checked_div(frames) {
+            self.frame_at = now;
+            self.loading = per_frame < Self::FEW_DRAWS;
+        } else if now.duration_since(self.frame_at) >= Self::STANDS {
+            self.loading = true;
+        }
+        (self.at, self.frame, self.drawn) = (now, frame, drawn);
+        self.loading
+    }
+}
+
+/// Whether the title loads (or its frame stands) rather than plays.
+fn loading() -> bool {
+    static PHASE: Mutex<Option<Phase>> = Mutex::new(None);
+    /// The last answer, for the callers that find the lock held.
+    static LOADING: AtomicBool = AtomicBool::new(true);
+    let Ok(mut phase) = PHASE.try_lock() else {
+        return LOADING.load(Ordering::Relaxed);
+    };
+    let (now, frame, drawn) = (Instant::now(), crate::frame::current(), drawn());
+    let loading = phase
+        .get_or_insert_with(|| Phase::new(now, frame, drawn))
+        .look(now, frame, drawn);
+    LOADING.store(loading, Ordering::Relaxed);
+    loading
+}
+
+#[cfg(windows)]
+fn drawn() -> u64 {
+    crate::draw::drawn()
+}
+
+#[cfg(not(windows))]
+fn drawn() -> u64 {
+    0
+}
+
 /// Pipelines for the workers: requested compute first, then requested
 /// graphics, then early pre-warms.
 static QUEUES: (Mutex<PriorityQueue<Arc<Pending>>>, Condvar) =
     (Mutex::new(PriorityQueue::new()), Condvar::new());
 
-/// Hands `p` to the workers (half the logical processors, 2 to 8), started
-/// on first use.
+/// Hands `p` to the workers ([`pool`]), started on first use.
 fn queue(p: Arc<Pending>, lane: Lane) {
     static WORKERS: OnceLock<usize> = OnceLock::new();
     let workers = *WORKERS.get_or_init(|| {
-        let n = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8));
-        (0..n)
-            .filter(|i| {
+        let pool = pool();
+        (0..pool.loading)
+            .filter(|&i| {
+                // Those beyond the playing count: any pipeline while the
+                // title loads, only those waited for while it plays.
+                let extra = i >= pool.play;
                 let spawned = std::thread::Builder::new()
                     .name(format!("victory-pipelines-{i}"))
-                    .spawn(work);
+                    .spawn(move || work(extra));
                 if let Err(e) = &spawned {
                     tracing::warn!(error = %e, "no pipeline worker");
                 }
@@ -583,11 +733,21 @@ fn queue(p: Arc<Pending>, lane: Lane) {
     let (lock, work) = &QUEUES;
     lock.lock().unwrap_or_else(|e| e.into_inner()).push(lane, p);
     work.notify_one();
+    if pool().loading > pool().play {
+        EXTRA.notify_one();
+    }
 }
 
+/// Wakes the workers beyond the playing count ([`pool`]), which wait apart
+/// from the others: one of them woken for a pipeline it may not take now
+/// would have used up the wake of a worker that may.
+static EXTRA: Condvar = Condvar::new();
+
 /// A worker: makes queued pipelines, those draws wait for first, and saves
-/// the cache when idle (first uses of pipelines made before).
-fn work() {
+/// the cache when idle (first uses of pipelines made before). An `extra`
+/// one ([`pool`]) takes only pipelines waited for or set on a list while
+/// the title plays.
+fn work(extra: bool) {
     // Below the title's own threads (loading, recording).
     // SAFETY: a plain call on our own thread.
     unsafe {
@@ -599,8 +759,22 @@ fn work() {
         let p = {
             let mut queues = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(p) = queues.pop() {
+                let next = if extra && !loading() {
+                    queues.pop_requested()
+                } else {
+                    queues.pop()
+                };
+                if let Some(p) = next {
                     break p;
+                }
+                if extra {
+                    // Looks again soon: the title may have gone back to
+                    // loading with early starts still queued.
+                    queues = EXTRA
+                        .wait_timeout(queues, Duration::from_millis(500))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                    continue;
                 }
                 let (held, waited) = work
                     .wait_timeout(queues, Duration::from_secs(20))
@@ -707,6 +881,57 @@ mod tests {
         assert_eq!(enqueue(&cs, true), None);
         // Counted as waiting by `enqueue`, never handed to a worker.
         WAITING.fetch_sub(4, Ordering::Relaxed);
+    }
+
+    /// The pool as before without `VICTORY_PIPELINE_POOL`; with it, all the
+    /// Mac's cores but two while loading and the old count while playing.
+    #[test]
+    fn the_pool_is_sized_from_the_cores_only_when_asked() {
+        let pool = |play, loading| Pool { play, loading };
+        // As ever: half the logical processors, 2 to 8.
+        assert_eq!(sizes(None, 18), pool(8, 8));
+        assert_eq!(sizes(None, 10), pool(5, 5));
+        assert_eq!(sizes(None, 2), pool(2, 2));
+        assert_eq!(sizes(Some("0"), 18), pool(8, 8));
+        assert_eq!(sizes(Some("nonsense"), 18), pool(8, 8));
+        // auto: an M5 Max (6 Super + 12 Performance), an M4 (4 + 6), two.
+        assert_eq!(sizes(Some("auto"), 18), pool(8, 16));
+        assert_eq!(sizes(Some("1"), 10), pool(5, 8));
+        assert_eq!(sizes(Some("auto"), 2), pool(2, 2));
+        // Numbers: loading, or loading/playing; never fewer while loading;
+        // 64 at most.
+        assert_eq!(sizes(Some("12"), 18), pool(8, 12));
+        assert_eq!(sizes(Some("14/6"), 18), pool(6, 14));
+        assert_eq!(sizes(Some("4/6"), 18), pool(6, 6));
+        assert_eq!(sizes(Some("900"), 18), pool(8, 64));
+        assert_eq!(sizes(Some("x/6"), 18), pool(8, 8));
+    }
+
+    /// Loading until frames with many draws come; a frame that stands for a
+    /// second is loading again; a loading screen's few draws are too.
+    #[test]
+    fn the_phase_follows_frames_and_draws() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut p = Phase::new(t0, 0, 0);
+        assert!(p.look(at(100), 3, 30_000), "not looked at yet: as it began");
+        // A loading screen: 30 frames a second, 12 draws each.
+        assert!(p.look(at(300), 9, 108));
+        assert!(p.look(at(600), 18, 216));
+        // The world: thousands of draws a frame.
+        assert!(!p.look(at(900), 27, 30_000));
+        assert!(
+            !p.look(at(1000), 28, 34_000),
+            "within the interval: the last answer"
+        );
+        assert!(!p.look(at(1200), 36, 60_000));
+        // The frame stands: still playing for a second, then loading.
+        assert!(!p.look(at(1500), 36, 60_100));
+        assert!(!p.look(at(2000), 36, 60_200));
+        assert!(p.look(at(2300), 36, 60_300));
+        assert!(p.look(at(9000), 36, 60_300));
+        // Frames again.
+        assert!(!p.look(at(9300), 40, 80_000));
     }
 
     /// A pipeline the title sets on a list goes into its lane once, also
