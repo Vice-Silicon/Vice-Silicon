@@ -8,6 +8,8 @@ use super::*;
 thread_local! {
     /// [`api`] on this test's thread.
     pub(crate) static TEST_API: std::cell::Cell<Option<&'static dyn Api>> = const { std::cell::Cell::new(None) };
+    /// [`super::cpu_wait`] on this test's thread.
+    pub(crate) static TEST_CPU_WAIT: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
 /// A heap the tests map tiles of: a Metal heap's handle (none behind it)
@@ -75,6 +77,8 @@ enum Call {
     Release(Handle),
     Signal(Handle, u64),
     Wait(Handle, u64),
+    /// A wait on the CPU for the value.
+    WaitCpu(u64),
     Map {
         buffer: Handle,
         ops: Vec<Op>,
@@ -89,12 +93,12 @@ enum Call {
 /// victorymsc's tiles calls as a list of what was asked: a sparse buffer
 /// is a plain shared buffer, and nothing is mapped.
 #[derive(Default)]
-struct Stub {
+pub(super) struct Stub {
     calls: Mutex<Vec<Call>>,
 }
 
 impl Stub {
-    fn new() -> &'static Stub {
+    pub(super) fn new() -> &'static Stub {
         Box::leak(Box::default())
     }
 
@@ -158,6 +162,10 @@ impl Api for Stub {
     }
     fn reached(&self, _queue: Handle) -> u64 {
         u64::MAX
+    }
+    fn wait_cpu(&self, _queue: Handle, value: u64, _timeout_ms: u64) -> bool {
+        self.calls.lock().unwrap().push(Call::WaitCpu(value));
+        true
     }
 }
 
@@ -668,6 +676,65 @@ fn a_mapping_is_a_submission_of_its_own_where_it_was_made() {
         panic!("the mapping unordered against the work before, then a wait: {calls:?}");
     };
     assert_eq!(waited, signal);
+    drop(fresh);
+
+    // The same waited for on the CPU (`VICTORY_D3D12_TILES_CPU_WAIT=1`): no
+    // command buffer of ours, the mapping and a wait for its value here; a
+    // mapping that waits for the work before it goes as before.
+    TEST_CPU_WAIT.with(|c| c.set(Some(1)));
+    let fresh = reserved(&device, 2 * TILE);
+    stub.clear();
+    let committed = submit::committed_seq();
+    update_with(
+        &queue,
+        &fresh,
+        0,
+        &heap,
+        6,
+        2,
+        D3D12_TILE_MAPPING_FLAG_NO_HAZARD,
+    );
+    let calls = stub.calls();
+    let [
+        Call::Map {
+            after: 0, signal, ..
+        },
+        Call::WaitCpu(waited),
+    ] = calls.as_slice()
+    else {
+        panic!("the mapping, then a wait on the CPU: {calls:?}");
+    };
+    assert_eq!(waited, signal);
+    assert_eq!(submit::committed_seq(), committed, "no command buffer");
+    stub.clear();
+    update(&queue, &fresh, 0, &heap, 3, 2);
+    let calls = stub.calls();
+    assert!(
+        matches!(
+            calls.as_slice(),
+            [Call::Signal(..), Call::Map { .. }, Call::Wait(..)]
+        ),
+        "{calls:?}"
+    );
+    // With 2, a mapping that waits for the work before it too: that work
+    // is waited for here (none is in flight), then it maps as the other.
+    TEST_CPU_WAIT.with(|c| c.set(Some(2)));
+    stub.clear();
+    let committed = submit::committed_seq();
+    update(&queue, &fresh, 0, &heap, 5, 2);
+    let calls = stub.calls();
+    let [
+        Call::Map {
+            after: 0, signal, ..
+        },
+        Call::WaitCpu(waited),
+    ] = calls.as_slice()
+    else {
+        panic!("the mapping, then a wait on the CPU: {calls:?}");
+    };
+    assert_eq!(waited, signal);
+    assert_eq!(submit::committed_seq(), committed, "no command buffer");
+    TEST_CPU_WAIT.with(|c| c.set(None));
     drop(fresh);
 
     // Copied mappings: what `r` shows now (tiles 1..4 onto 3, 4, 5).

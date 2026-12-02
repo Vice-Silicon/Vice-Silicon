@@ -108,6 +108,9 @@ pub(crate) trait Api: Send + Sync {
     ) -> Result<(), String>;
     /// The value our `queue`'s tiles event has reached.
     fn reached(&self, queue: Handle) -> u64;
+    /// Waits on the CPU, `timeout_ms` at most, until our `queue`'s tiles
+    /// event has reached `value`: whether it has.
+    fn wait_cpu(&self, queue: Handle, value: u64, timeout_ms: u64) -> bool;
 }
 
 /// victorymsc's tiles calls, where it has them.
@@ -187,6 +190,51 @@ impl Api for Metal {
         // SAFETY: our live queue.
         unsafe { self.0.tiles_event(queue) }.map_or(0, |(_, value)| value)
     }
+    fn wait_cpu(&self, queue: Handle, value: u64, timeout_ms: u64) -> bool {
+        // Kicked while late, where this victorymsc can ([`kicks`]).
+        static NO_KICKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let kicks = kicks();
+        if kicks != 0 && !NO_KICKS.load(Ordering::Relaxed) {
+            // SAFETY: our live queue.
+            match unsafe {
+                self.0
+                    .tiles_wait_kicked(queue, value, timeout_ms, KICK_PATIENCE_MS, kicks)
+            } {
+                Ok(()) => return true,
+                Err(why) if why.contains("unknown tiles op") => {
+                    NO_KICKS.store(true, Ordering::Relaxed);
+                    eprintln!(
+                        "victory-d3d12: this victorymsc has no kicked wait (VICTORY_D3D12_TILES_KICKS): late tile mappings are only waited for"
+                    );
+                }
+                Err(_) => return false,
+            }
+        }
+        // SAFETY: our live queue.
+        unsafe { self.0.tiles_wait(queue, value, timeout_ms) }
+    }
+}
+
+/// How long a mapping waited for on the CPU may take before it is late and
+/// kicked ([`kicks`]).
+const KICK_PATIENCE_MS: u64 = 50;
+
+/// What victorymsc tries while a mapping waited for on the CPU is late
+/// (`VICTORY_D3D12_TILES_KICKS`, a sum of 1: an empty command buffer on our
+/// queue, 2: an empty MTL4 command buffer on the MTL4 queue, 4: a page of
+/// another sparse buffer mapped on a second MTL4 queue, 8: the late mapping
+/// made again on that queue; 15 by default, 0 for none). Each is told on
+/// stderr with its time, so a run shows which gets the mapping going (in two
+/// GTA runs the MTL4 queue left mappings that wait for nothing
+/// lying for 0.5 to 5 s).
+fn kicks() -> u64 {
+    static ON: OnceLock<u64> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_D3D12_TILES_KICKS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(15)
+    })
 }
 
 /// The tile a reserved buffer's tile shows: of `heap`, whose Metal heap is
@@ -239,7 +287,7 @@ impl Drop for Reserved {
         if let Some(g) = gpu() {
             // Out of the residency set once the work sent before is done,
             // kept alive until then (the release lets go of ours).
-            residency::leave(g, self.sparse.buffer);
+            residency::leave_tiles(g, self.sparse.buffer);
             self.api.buffer_release(g, &self.sparse);
         }
         // The heaps its tiles hold go after the buffer (the fields drop
@@ -321,7 +369,7 @@ pub(crate) fn create(
         );
         windows_core::Error::from(E_OUTOFMEMORY)
     })?;
-    residency::add(sparse.buffer);
+    residency::add_tiles(sparse.buffer);
     BUFFERS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -821,6 +869,73 @@ fn let_go(api: &dyn Api, queue: Handle) {
     drop(gone);
 }
 
+/// How long a mapping is waited for on the CPU ([`cpu_wait`]) at most: the
+/// work after it goes on without it then, as it would behind a command
+/// buffer the GPU gave up after 5 s.
+const CPU_WAIT_MS: u64 = 60_000;
+
+/// Which mappings are waited for on the CPU, under the encoder lock, in
+/// place of a command buffer of ours that waits for the tiles event
+/// (`VICTORY_D3D12_TILES_CPU_WAIT`, 0 by default): 1, those that wait for no
+/// work before them (`NO_HAZARD`); 2, all: a mapping that waits for the work
+/// before it first waits here until every command buffer committed so far
+/// is done (nothing else is committed meanwhile: the encoder lock), then
+/// maps as one that waits for nothing. The work after it is encoded and
+/// committed once the MTL4 queue has mapped, so it is ordered as before;
+/// what changes is who waits when the MTL4 queue is slow (in two GTA
+/// runs, 0.2 to 5 s for a few tiles): the submitting thread, where a
+/// command buffer waiting for the event that long is failed by the GPU's
+/// timeout (`kIOGPUCommandBufferCallbackErrorTimeout` after 5 s) and holds
+/// our queue's place on the GPU meanwhile. With 2 no command buffer of
+/// ours ever waits for the tiles event, and none signals it. Work held
+/// back uncommitted (`VictoryExecuteHeld`) is not waited for: with 2 a
+/// mapping does not stay behind it.
+fn cpu_wait() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = tests::TEST_CPU_WAIT.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_D3D12_TILES_CPU_WAIT").as_deref() {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        };
+        if mode != 0 {
+            let which = if mode == 1 {
+                "NO_HAZARD tile mappings are"
+            } else {
+                "every tile mapping is"
+            };
+            tracing::info!(
+                "victory-d3d12: {which} waited for on the CPU (VICTORY_D3D12_TILES_CPU_WAIT={mode})"
+            );
+            eprintln!(
+                "victory-d3d12: {which} waited for on the CPU (VICTORY_D3D12_TILES_CPU_WAIT={mode})"
+            );
+        }
+        mode
+    })
+}
+
+/// Whether a mapping waited for on the CPU ([`cpu_wait`]) keeps the
+/// residency set from being committed until the MTL4 queue has made it
+/// (`VICTORY_D3D12_TILES_RESIDENCY_HOLD`, on unless 0): `residency::hold`.
+/// A mapping in a command buffer of ours cannot: nothing tells when the
+/// MTL4 queue is done with it but the GPU.
+fn residency_hold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_D3D12_TILES_RESIDENCY_HOLD").map_or(true, |v| v != "0");
+        eprintln!(
+            "victory-d3d12: the residency set is {} while a tile mapping waited for on the CPU is in flight (VICTORY_D3D12_TILES_RESIDENCY_HOLD)",
+            if on { "not committed" } else { "committed as ever" }
+        );
+        on
+    })
+}
+
 /// Mappings so far: calls that changed tiles, tiles changed, and calls
 /// that did not wait for the work before them (`NO_HAZARD`).
 pub(crate) static MAPPINGS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -868,27 +983,82 @@ fn mapped(
     let mut failed = None;
     static LABEL: OnceLock<Arc<str>> = OnceLock::new();
     let label = LABEL.get_or_init(|| Arc::from("tile mappings"));
-    batch.metal(Some(label), |cmdbuf, fence| {
-        // Behind everything before it, then the event set to `after`.
+    let before = submit::flight();
+    let event = api.reached(gpu.queue);
+    let mut traced = 0;
+    // A mapping that waits for nothing, waited for here on the CPU
+    // ([`cpu_wait`]): no command buffer of ours waits for the event. The
+    // encoder lock is held, so the work after it is committed after it.
+    let mode = cpu_wait();
+    let on_cpu = mode == 2 || (no_hazard && mode == 1);
+    if on_cpu {
+        let mut behind = std::time::Duration::ZERO;
         if !no_hazard {
-            fence_encoder(gpu, cmdbuf, fence);
-            if let Err(why) = api.signal(cmdbuf, after) {
+            // Behind everything before it: done before the pages change.
+            let started = std::time::Instant::now();
+            submit::wait_idle();
+            behind = started.elapsed();
+        }
+        // An event boundary's signal of an earlier value comes first
+        // ([`LAST_BOUNDARY`]).
+        let last = LAST_BOUNDARY.load(Ordering::Acquire);
+        if last != 0 && api.reached(gpu.queue) < last {
+            api.wait_cpu(gpu.queue, last, CPU_WAIT_MS);
+        }
+        // No commit of the residency set while the mapping is in flight
+        // ([`residency_hold`]).
+        let _resident = residency_hold().then(residency::hold);
+        match api.map(gpu.queue, buffer, &ops, &unmaps, 0, signal) {
+            Ok(()) => {
+                mapped = true;
+                let started = std::time::Instant::now();
+                let reached = api.wait_cpu(gpu.queue, signal, CPU_WAIT_MS);
+                trace::waited_on_cpu(
+                    started.elapsed(),
+                    reached,
+                    &format!(
+                        "sparse buffer {buffer:#x}: {} tiles in {} runs onto heap tiles and {} unmapped, {}; the MTL4 queue sets the tiles event to {signal}, it was at {event}; before it: {before}",
+                        changed.len(),
+                        ops.len(),
+                        unmaps.len(),
+                        if no_hazard {
+                            "NO_HAZARD".to_string()
+                        } else {
+                            format!(
+                                "after {:.1} ms waiting here for the work before it",
+                                behind.as_secs_f64() * 1e3
+                            )
+                        }
+                    ),
+                );
+            }
+            Err(why) => failed = Some(why),
+        }
+    }
+    if !on_cpu {
+        batch.metal(Some(label), |cmdbuf, fence| {
+            traced = cmdbuf;
+            // Behind everything before it, then the event set to `after`.
+            if !no_hazard {
+                fence_encoder(gpu, cmdbuf, fence);
+                if let Err(why) = api.signal(cmdbuf, after) {
+                    failed = Some(why);
+                    return;
+                }
+            }
+            let wait_for = if no_hazard { 0 } else { after };
+            if let Err(why) = api.map(gpu.queue, buffer, &ops, &unmaps, wait_for, signal) {
                 failed = Some(why);
                 return;
             }
-        }
-        let wait_for = if no_hazard { 0 } else { after };
-        if let Err(why) = api.map(gpu.queue, buffer, &ops, &unmaps, wait_for, signal) {
-            failed = Some(why);
-            return;
-        }
-        mapped = true;
-        // Everything after it behind the mapping.
-        if let Err(why) = api.wait(cmdbuf, signal) {
-            failed = Some(why);
-        }
-        fence_encoder(gpu, cmdbuf, fence);
-    });
+            mapped = true;
+            // Everything after it behind the mapping.
+            if let Err(why) = api.wait(cmdbuf, signal) {
+                failed = Some(why);
+            }
+            fence_encoder(gpu, cmdbuf, fence);
+        });
+    }
     if let Some(why) = failed {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -899,8 +1069,32 @@ fn mapped(
     if !mapped {
         return;
     }
-    MAPPINGS[0].fetch_add(1, Ordering::Relaxed);
+    let number = MAPPINGS[0].fetch_add(1, Ordering::Relaxed) + 1;
     MAPPINGS[1].fetch_add(changed.len() as u64, Ordering::Relaxed);
+    trace::begin(trace::Trace {
+        number,
+        cmdbuf: traced,
+        d3d12_queue: queue,
+        queue: gpu.queue,
+        api,
+        buffer,
+        tiles: changed.len(),
+        ops: ops.len(),
+        single: ops.iter().filter(|o| o.count == 1).count(),
+        unmaps: unmaps.len(),
+        no_hazard,
+        after,
+        signal,
+        event,
+        before,
+        committed: std::time::Instant::now(),
+        reached_after: None,
+        reached_signal: None,
+        // Committed in `Batch::metal`, under the encoder lock: the last.
+        seq: submit::committed_seq(),
+        head: None,
+        told: false,
+    });
     MAPPINGS[2].fetch_add(u64::from(no_hazard), Ordering::Relaxed);
     let mut old = Vec::new();
     for (tile, to) in changed {
@@ -920,6 +1114,59 @@ fn mapped(
     // Committed with the encoder lock let go.
     drop(batch);
 }
+
+/// Whether `ID3D12CommandQueue::Wait` puts an event boundary on the GPU
+/// (`VICTORY_D3D12_WAIT_BOUNDARY=1`, off by default; [`boundary`]).
+pub(crate) fn wait_boundary() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_D3D12_WAIT_BOUNDARY").is_ok_and(|v| v == "1");
+        if on {
+            eprintln!("victory-d3d12: a queue's Wait puts an event boundary between the work before and after it (VICTORY_D3D12_WAIT_BOUNDARY=1)");
+        }
+        on
+    })
+}
+
+/// The value the last [`boundary`] signals on the tiles event (0: none):
+/// a mapping waited for on the CPU first waits for it, so that the MTL4
+/// queue's signal of a later value is not followed by this earlier one.
+static LAST_BOUNDARY: AtomicU64 = AtomicU64::new(0);
+
+/// An event boundary on `queue` (the address that names it in the stall
+/// report), at the place in submission order where it is asked for: a
+/// command buffer of its own whose first encoder is behind everything
+/// before it, which then signals the tiles event and waits for that value,
+/// and whose second encoder everything after it is behind. On Metal a tile
+/// written through one address (a heap's own buffer, or one tile of a
+/// sparse buffer) is read stale through another by work submitted right
+/// after (`tests/tiles.rs`: 199 of 200 reads back to back), unless the
+/// reader is behind an event the writer signals or the CPU waited for the
+/// writer between them. This is the event, with nobody waiting on the CPU.
+/// False if it could not be put in.
+pub(crate) fn boundary(queue: usize) -> bool {
+    let (Some(gpu), Some(api)) = (gpu(), api()) else {
+        return false;
+    };
+    let _one = debug::serial();
+    let mut batch = submit::Batch::new(gpu, queue, 0);
+    let value = VALUES.fetch_add(2, Ordering::Relaxed) + 1;
+    let mut ok = true;
+    static LABEL: OnceLock<Arc<str>> = OnceLock::new();
+    let label = LABEL.get_or_init(|| Arc::from("event boundary"));
+    batch.metal(Some(label), |cmdbuf, fence| {
+        fence_encoder(gpu, cmdbuf, fence);
+        ok = api.signal(cmdbuf, value).is_ok() && api.wait(cmdbuf, value).is_ok();
+        fence_encoder(gpu, cmdbuf, fence);
+    });
+    if ok {
+        LAST_BOUNDARY.fetch_max(value, Ordering::AcqRel);
+    }
+    drop(batch);
+    ok
+}
+
+pub(crate) mod trace;
 
 #[cfg(test)]
 mod tests;

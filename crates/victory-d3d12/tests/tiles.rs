@@ -2202,3 +2202,80 @@ fn bench_view_creation() {
         }
     }
 }
+
+/// A tile written through one address in one submission and read through
+/// another in the next, the two submitted back to back with no wait on the
+/// CPU between them (what VIctory's direct title memory does with pages a
+/// title shows at two addresses): how many of `ROUNDS` reads see the write.
+/// Through the heap's placed buffer then a reserved buffer's tile, and
+/// through one tile of a reserved buffer then another showing the same heap
+/// tile. Printed, not asserted: the spike found such reads stale without an
+/// event or a CPU wait between writer and reader (B4).
+#[test]
+fn back_to_back_submissions_through_two_addresses_of_a_tile() {
+    const ROUNDS: u32 = 200;
+    let Some(k) = Kit::new() else { return };
+    let heap = k.heap(2);
+    let (whole, cpu) = k.whole(&heap, 2);
+    fill(cpu, 0, tag(0, 0));
+    fill(cpu, 1, tag(0, 1));
+    let r = k.reserved(3 * T);
+    // Buffer tiles 0 and 2 both show heap tile 1; tile 1 shows heap tile 0.
+    k.map_tiles(&r, 0, &heap, &[1, 0, 1]);
+    let (out, out_cpu) = k.committed(D3D12_HEAP_TYPE_READBACK, 256);
+    // With `VICTORY_D3D12_WAIT_BOUNDARY=1` a queue Wait between the two is an
+    // event boundary on the GPU: then every read must see the write.
+    let boundary = std::env::var("VICTORY_D3D12_WAIT_BOUNDARY").is_ok_and(|v| v == "1");
+    for (name, through_heap) in [
+        (
+            "the heap's placed buffer, then a reserved buffer's tile",
+            true,
+        ),
+        (
+            "one tile of a reserved buffer, then another showing the same heap tile",
+            false,
+        ),
+    ] {
+        let mut stale = 0;
+        for round in 0..ROUNDS {
+            let src: Vec<u32> = (0..64).map(|n| 0x5000_0000 + round * 64 + n).collect();
+            let up = k.upload(&src);
+            // SAFETY: live buffers, ranges inside them.
+            let write = k.record(|l| unsafe {
+                if through_heap {
+                    l.CopyBufferRegion(&whole, T + 4096, &up, 0, 256);
+                } else {
+                    l.CopyBufferRegion(&r, 4096, &up, 0, 256);
+                }
+            });
+            // SAFETY: as above.
+            let read = k.record(|l| unsafe {
+                l.CopyBufferRegion(&out, 0, &r, 2 * T + 4096, 256);
+            });
+            let written = k.submit(&[&write]);
+            if boundary {
+                // SAFETY: our queue and fence.
+                unsafe { k.queue.Wait(&k.fence, written).expect("a queue wait") };
+            }
+            let v = k.submit(&[&read]);
+            k.wait(v);
+            // SAFETY: mapped readback memory, the copy has run.
+            let got = words(unsafe { std::slice::from_raw_parts(out_cpu, 256) });
+            stale += u32::from(got != src);
+        }
+        eprintln!(
+            "back to back{}, written through {name}: {stale} of {ROUNDS} reads stale",
+            if boundary {
+                " with an event boundary between"
+            } else {
+                ""
+            }
+        );
+        if boundary {
+            assert_eq!(
+                stale, 0,
+                "behind an event boundary every read sees the write"
+            );
+        }
+    }
+}

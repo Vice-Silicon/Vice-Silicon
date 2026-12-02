@@ -1028,6 +1028,7 @@ impl Batch {
         if done.cmdbuf != 0 {
             done.meta.seq = COMMAND_BUFFERS.fetch_add(1, Ordering::Relaxed) + 1;
             self.committed += 1;
+            LAST_COMMIT_US.store(since_start_us(), Ordering::Relaxed);
             ENCODING_COMMITTED.store(u64::from(self.committed), Ordering::Relaxed);
             phase(Phase::Committing);
             let _t = prof::time(prof::P::Commit);
@@ -1321,6 +1322,15 @@ fn finish(gpu: &Gpu, done: Done, report: bool) -> Option<(CommandBufferStatus, S
             let pool = (wm.NSAutoreleasePool_alloc_init)();
             (wm.MTLCommandBuffer_waitUntilCompleted)(done.cmdbuf);
             DONE_SEQ.fetch_max(done.meta.seq, Ordering::Release);
+            // At the head of the queue since it was committed or the one
+            // before it was seen done, whichever came last.
+            let head = {
+                let now = since_start_us();
+                let before = LAST_DONE_US.swap(now, Ordering::Relaxed);
+                let committed =
+                    now.saturating_sub(done.meta.committed_at.elapsed().as_micros() as u64);
+                Duration::from_micros(now.saturating_sub(before.max(committed)))
+            };
             let status = (wm.MTLCommandBuffer_status)(done.cmdbuf);
             let start = (wm.MTLCommandBuffer_property)(done.cmdbuf, property::GPU_START_TIME);
             let end = (wm.MTLCommandBuffer_property)(done.cmdbuf, property::GPU_END_TIME);
@@ -1341,10 +1351,22 @@ fn finish(gpu: &Gpu, done: Done, report: bool) -> Option<(CommandBufferStatus, S
             if let Some(what) = &done.what {
                 profiled(what, own);
             }
-            if let Some(label) = &done.timed
-                && status == CommandBufferStatus::Completed
-            {
-                metal_timed(label, own);
+            if let Some(label) = &done.timed {
+                if status == CommandBufferStatus::Completed {
+                    metal_timed(label, own);
+                }
+                // A tile mapping's (`VICTORY_D3D12_TILES`; it keeps only
+                // those): a slow one is told with its times.
+                if tiles::on() {
+                    tiles::reserved::trace::finished(
+                        done.cmdbuf,
+                        head,
+                        Duration::from_nanos(own),
+                        Duration::from_nanos(end.saturating_sub(start)),
+                        done.meta.committed_at,
+                        status == CommandBufferStatus::Completed,
+                    );
+                }
             }
             let failure = (status != CommandBufferStatus::Completed).then(|| {
                 let why = debug::msc(gpu)
@@ -1868,6 +1890,102 @@ pub(crate) fn done_seq() -> u64 {
 /// Command buffers the submission being encoded committed so far.
 static ENCODING_COMMITTED: AtomicU64 = AtomicU64::new(0);
 
+/// Microseconds since the first call.
+fn since_start_us() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+/// When the last command buffer was committed ([`since_start_us`]; 0: none
+/// yet).
+static LAST_COMMIT_US: AtomicU64 = AtomicU64::new(0);
+/// When the completion thread last saw a command buffer done
+/// ([`since_start_us`]).
+static LAST_DONE_US: AtomicU64 = AtomicU64::new(0);
+
+/// What is in flight at one moment, for the lines about slow tile mappings
+/// (`tiles::reserved::trace`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Flight {
+    /// Command buffers committed and not yet seen done.
+    pub in_flight: u64,
+    /// The numbers of the last one committed and the last one done.
+    pub committed: u64,
+    pub done: u64,
+    /// Since the last one was committed (`None`: none was).
+    pub since_commit: Option<Duration>,
+}
+
+impl std::fmt::Display for Flight {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} command buffers in flight (the last committed #{}, the last done #{}), the last commit ",
+            self.in_flight, self.committed, self.done
+        )?;
+        match self.since_commit {
+            Some(d) => write!(f, "{:.1} ms before", d.as_secs_f64() * 1e3),
+            None => write!(f, "none"),
+        }
+    }
+}
+
+/// What is in flight now.
+pub(crate) fn flight() -> Flight {
+    let last = LAST_COMMIT_US.load(Ordering::Relaxed);
+    Flight {
+        in_flight: pending().in_flight,
+        committed: committed_seq(),
+        done: done_seq(),
+        since_commit: (last != 0)
+            .then(|| Duration::from_micros(since_start_us().saturating_sub(last))),
+    }
+}
+
+/// The command buffers in flight now as the stall report gives them: the
+/// one the completion thread waits for and up to `most` behind it.
+pub(crate) fn flight_lines(most: usize) -> String {
+    let Some(gpu) = gpu() else {
+        return String::new();
+    };
+    let p = pending();
+    let mut text = format!("{} command buffers", p.in_flight);
+    if let Some(c) = current().as_ref() {
+        text += &format!(
+            "
+    the completion thread waits {:.1} s for {}",
+            c.since.elapsed().as_secs_f64(),
+            describe(gpu, c.cmdbuf, &c.meta)
+        );
+    }
+    let mut left = 0;
+    for (i, item) in p.items.iter().enumerate() {
+        if i >= most {
+            left += 1;
+            continue;
+        }
+        text += "
+    ";
+        text += &match item {
+            Item::Done(d) => describe(gpu, d.cmdbuf, &d.meta),
+            Item::Reach(r) => format!(
+                "signal of fence {:#x} to {} (queue {:#x}, {:.1} s ago)",
+                r.fence.as_raw() as usize,
+                r.value,
+                r.queue,
+                r.at.elapsed().as_secs_f64()
+            ),
+        };
+    }
+    if left > 0 {
+        text += &format!(
+            "
+    and {left} more"
+        );
+    }
+    text
+}
+
 /// What the holder of the encoder lock does (cheap to set often).
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -2159,7 +2277,9 @@ fn describe(gpu: &Gpu, cmdbuf: Handle, m: &Meta) -> String {
 /// command buffers and signals behind it in order, the CPU's fence waits and
 /// the queues' last waits (none of which the GPU waits for: there are no
 /// event waits in the command buffers, only the one `MTLFence` that orders
-/// each encoder behind the one before).
+/// each encoder behind the one before, except in a tile mapping's command
+/// buffer, which waits for the tiles event: the mappings in flight are
+/// given with where that event is).
 fn report_stall(why: &str, secs: u64) {
     let Some(gpu) = gpu() else { return };
     let mut text = format!("victory-d3d12: stalled {secs} s: {why}");
@@ -2240,6 +2360,10 @@ fn report_stall(why: &str, secs: u64) {
                 }
             );
         }
+    }
+    // With no lock of ours held (it looks at the tiles event).
+    if tiles::on() {
+        text += &tiles::reserved::trace::stall_lines();
     }
     {
         let w = QUEUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
