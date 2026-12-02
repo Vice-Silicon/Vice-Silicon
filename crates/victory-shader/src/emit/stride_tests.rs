@@ -973,3 +973,84 @@ fn d16_x_loads_read_r16_uint_and_r16_float_views() {
         }
     }
 }
+
+#[test]
+fn d16_marked_typed_store_reuses_view_stride_load_and_user_data_row() {
+    let lower_d16 = |words: &[u32], view_marks: bool| {
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![
+                param(RootType::Table, 0),
+                param(RootType::Table, 1),
+                param(RootType::Table, 2),
+            ],
+            used: vec![
+                entry(ResourceType::Uav, 4, 0),
+                entry(ResourceType::Srv, 4, 1),
+                entry(ResourceType::Uav, 4, 2),
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 3 << 1,
+                threads: [32, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        lower::lower(&lower::Parts {
+            halves_rendezvous: false,
+            halves_first_meet: false,
+            halves_reduce_meet: false,
+            halves_wide_meet: false,
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+            atomic_locks: false,
+            atomic_lock_rounds: false,
+            atomic_umax: false,
+            racy_minmax: false,
+            bias_as_gradients: false,
+            host_wave32: false,
+            narrow_waves: false,
+            uav_size_level0: false,
+            view_marks,
+        })
+        .expect("lower")
+    };
+
+    // Pure d16 view (`halves_only`): only write marks read VIEW_STRIDES (1 load).
+    let halves_only = lower_d16(D16_ROUND_TRIP_WAVE32, true);
+    assert!(halves_only.view_marks);
+    let indices: Vec<u32> = halves_only.user_data.iter().map(|u| u.index).collect();
+    assert_eq!(indices, [0, 1, 2]);
+    assert_eq!(halves_only.user_data_loads, 1);
+    assert_eq!(halves_only.view_stride_loads, 1);
+
+    // Mixed d16 store + 32-bit load on the same view (`halves == false`):
+    // d16_store_values loads VIEW_STRIDES for format unpacking, and marked
+    // write-stride computation reuses that exact word (so marked == unmarked == 2,
+    // not 3).
+    let mut mixed_words = D16_ROUND_TRIP_WAVE32.to_vec();
+    let d16_load = mixed_words
+        .iter_mut()
+        .find(|w| **w == 0xE20C_2000)
+        .expect("d16 load opcode");
+    *d16_load = 0xE00C_2000; // buffer_load_format_xyzw (32-bit)
+    let mixed_unmarked = lower_d16(&mixed_words, false);
+    let mixed_marked = lower_d16(&mixed_words, true);
+    assert!(mixed_marked.view_marks);
+    assert_eq!(mixed_unmarked.user_data_loads, 1);
+    assert_eq!(mixed_marked.user_data_loads, 1);
+    assert_eq!(mixed_unmarked.view_stride_loads, 2);
+    assert_eq!(mixed_marked.view_stride_loads, 2);
+}
