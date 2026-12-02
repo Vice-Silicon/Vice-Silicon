@@ -428,24 +428,21 @@ fn loose_window_on_partial_physical_pages_is_wrapped_in_place() {
     assert_eq!(copy.range(), (window as u64, (3 * PAGE) as u64));
 
     let (out, out_ptr) = host.mapped_buffer(64, true).expect("readback");
-    // SAFETY: mapped readback memory.
-    unsafe { out_ptr.cast::<u32>().write_volatile(0xDEAD_DEAD) };
-    let list = host.new_list().unwrap();
-    list.copy_buffer(
-        &out,
-        0,
-        &copy.buffer,
-        copy.offset((window + 2 * PAGE) as u64),
-        4,
-    );
-    list.keep(&out);
-    HostCommands::close(&list);
-    host.execute(&[&list]);
-    // SAFETY: copy completed.
-    let seen = unsafe { out_ptr.cast::<u32>().read_volatile() };
-    assert_eq!(seen, 0x4002);
+    let read_page = |view: &crate::shadow::Shadow, page: usize| {
+        // SAFETY: the previous copy has completed.
+        unsafe { out_ptr.cast::<u32>().write_volatile(0xDEAD_DEAD) };
+        let list = host.new_list().unwrap();
+        list.copy_buffer(&out, 0, &view.buffer, view.offset((window + page * PAGE) as u64), 4);
+        list.keep(&out);
+        HostCommands::close(&list);
+        host.execute(&[&list]);
+        // SAFETY: the GPU copy has completed.
+        unsafe { out_ptr.cast::<u32>().read_volatile() }
+    };
+    assert_eq!(read_page(&copy, 1), 0x4001);
+    assert_eq!(read_page(&copy, 2), 0x4002);
 
-    // Retiling page 1 drops the LOOSE entry so the next lookup sees tile 1.
+    // A reserved buffer can remap in place; a direct view is replaced.
     // SAFETY: our reservation's page and the heap's tile.
     let remapped = unsafe { heap.alias_view(window + PAGE, PAGE, PAGE) };
     assert!(remapped);
@@ -458,18 +455,10 @@ fn loose_window_on_partial_physical_pages_is_wrapped_in_place() {
     }
     crate::tiled::physical_retiled(window + PAGE, PAGE, &[heap.tile(PAGE)]);
     let again = crate::shadow::find((window + 16) as u64, (2 * PAGE) as u64).expect("loose again");
-    assert!(!std::sync::Arc::ptr_eq(&copy, &again));
     assert!(again.is_aliased());
-    // SAFETY: mapped readback memory.
-    unsafe { out_ptr.cast::<u32>().write_volatile(0xDEAD_DEAD) };
-    let list = host.new_list().unwrap();
-    list.copy_buffer(&out, 0, &again.buffer, again.offset((window + PAGE) as u64), 4);
-    list.keep(&out);
-    HostCommands::close(&list);
-    host.execute(&[&list]);
-    // SAFETY: copy completed.
-    let seen_after = unsafe { out_ptr.cast::<u32>().read_volatile() };
-    assert_eq!(seen_after, 0x4100);
+    assert_eq!(again.range(), copy.range());
+    assert_eq!(read_page(&again, 1), 0x4100);
+    assert_eq!(read_page(&again, 2), 0x4002);
 
     crate::shadow::drop_copy(&again);
     SHOWN
