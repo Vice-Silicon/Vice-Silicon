@@ -81,7 +81,9 @@ impl Drop for On {
         crate::direct::TEST_LAZY.with(|c| c.set(None));
         crate::direct::TEST_LOWEST.with(|c| c.set(None));
         crate::direct::TEST_ALIASES.with(|c| c.set(None));
+        crate::direct::TEST_WHOLE_COMMITS.with(|c| c.set(None));
         crate::direct::reset_for_tests();
+        crate::direct::TEST_WINDOWS.with(|c| c.set(None));
     }
 }
 
@@ -105,6 +107,37 @@ impl Backed {
         assert_ne!(at, 0, "memory");
         assert!(crate::direct::back(at, pages * PAGE), "backed by GPU heaps");
         Backed { at }
+    }
+
+    /// `pages` pages committed across a window line (`VICTORY_DIRECT_WINDOWS=1`,
+    /// a line every 2 GiB), half of them below it; `None` where no such
+    /// room is free.
+    fn across_line(pages: usize) -> Option<Backed> {
+        let window = crate::direct::window_bytes_for_tests();
+        for k in 16..64 {
+            let want = k * window - pages / 2 * PAGE;
+            // SAFETY: a fresh read-write allocation of ours, where the host
+            // has room for it.
+            let at = unsafe {
+                VirtualAlloc(
+                    want as *const _,
+                    pages * PAGE,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            } as usize;
+            if at == 0 {
+                continue;
+            }
+            if at != want {
+                // SAFETY: ours.
+                unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+                continue;
+            }
+            assert!(crate::direct::back(at, pages * PAGE), "backed by GPU heaps");
+            return Some(Backed { at });
+        }
+        None
     }
 
     fn page(&self, k: usize) -> usize {
@@ -213,6 +246,20 @@ fn gpu_word(at: usize) -> u32 {
     let host = crate::host::host().unwrap();
     let (out, out_ptr) = host.readback_buffer(256).expect("readback");
     let s = arena(at);
+    let list = host.new_list().unwrap();
+    list.copy_buffer(&out, 0, &s.buffer, s.offset(at as u64), 4);
+    list.keep(&out);
+    HostCommands::close(&list);
+    host.execute(&[&list]);
+    // SAFETY: the copy has run.
+    unsafe { out_ptr.cast::<u32>().read_volatile() }
+}
+
+/// The first word at title address `at` as the GPU reads it through the
+/// host copy `s`, in a submission of its own.
+fn gpu_word_of(s: &crate::shadow::Shadow, at: usize) -> u32 {
+    let host = crate::host::host().unwrap();
+    let (out, out_ptr) = host.readback_buffer(256).expect("readback");
     let list = host.new_list().unwrap();
     list.copy_buffer(&out, 0, &s.buffer, s.offset(at as u64), 4);
     list.keep(&out);
@@ -548,6 +595,94 @@ fn title_memory_far_up_is_direct_too() {
         crate::direct::released(at, 2 * PAGE);
         // SAFETY: ours.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+/// Committed memory across a window line (`VICTORY_DIRECT_WINDOWS=1`) with a
+/// title buffer across the line in it, as Grand Theft Auto VI's 2.2 GB
+/// commit in one run: a line (one every 2 GiB of title addresses) fell 540 MB
+/// into it there (1,368 MB in, in most runs), across a 90 MB buffer
+/// 506-596 MB in, whose first lookup made it a host copy for the run (284
+/// MB of refreshes a frame). Reproduced: the buffer's lookup gets a copy
+/// while either side alone reads the windows in place. With
+/// `VICTORY_DIRECT_WHOLE_COMMITS=1` the commit has buffers of its own and
+/// the buffer is read in place across the line: the title's writes on both
+/// sides as the GPU reads them, and a shader's write across the line as the
+/// title reads it.
+#[test]
+fn a_title_buffer_across_a_window_line_is_read_in_place_with_whole_commits() {
+    let Some(_on) = On::new() else { return };
+    crate::direct::TEST_WINDOWS.with(|c| c.set(Some(true)));
+    if !crate::direct::windowed_for_tests() {
+        eprintln!("the arena state here was made without windows: skipped");
+        return;
+    }
+    let host = crate::host::host().unwrap();
+    let pass = Pass::new();
+    const RESOURCE: usize = 0x506;
+    for whole in [false, true] {
+        crate::direct::TEST_WHOLE_COMMITS.with(|c| c.set(Some(whole)));
+        crate::shadow::lookups_moved();
+        let Some(m) = Backed::across_line(4) else {
+            eprintln!("no room across a window line here: skipped");
+            return;
+        };
+        let line = m.page(2);
+        assert!(line.is_multiple_of(crate::direct::window_bytes_for_tests()));
+        // The buffer starts 0x6000 into the commit's first page (as GTA's,
+        // at 0xefde36000), across the line.
+        let (start, len) = (m.page(0) + 0x6000, 3 * PAGE);
+        crate::shadow::register(RESOURCE, start as u64, len as u64);
+        write(line - BYTES, |k| 0x100 + k as u32);
+        write(line, |k| 0x200 + k as u32);
+        // Either side alone is in place, whatever the switch.
+        assert!(arena(m.page(0)).is_aliased() && arena(m.page(3)).is_aliased());
+        let s = crate::shadow::find(start as u64, len as u64).expect("a host buffer");
+        if whole {
+            assert!(
+                s.is_aliased(),
+                "across the line: in place, through the commit's own buffer"
+            );
+            assert_eq!(
+                gpu_word_of(&s, line - BYTES),
+                0x100,
+                "the title's write below the line as the GPU reads it"
+            );
+            assert_eq!(gpu_word_of(&s, line), 0x200, "and above it");
+            // `dst = src + 1`, `dst` across the line through the buffer.
+            let src = m.page(0) + 0x8000;
+            write(src, |k| 0x300 + k as u32);
+            let list = host.new_list().unwrap();
+            // SAFETY: an open list; live objects of ours.
+            unsafe {
+                list.list.SetComputeRootSignature(&pass.root);
+                list.list.SetPipelineState(&pass.pso);
+                list.list
+                    .SetComputeRootShaderResourceView(0, arena(src).gpu(src as u64));
+                list.list
+                    .SetComputeRootUnorderedAccessView(1, s.gpu((line - BYTES / 2) as u64));
+                list.list.Dispatch(1, 1, 1);
+            }
+            list.close();
+            host.execute(&[&list]);
+            assert_eq!(
+                read(line - BYTES / 2),
+                plus(0x301),
+                "the shader's write across the line as the title reads it"
+            );
+        } else {
+            assert!(!s.is_aliased(), "across the line: a host copy");
+        }
+        crate::shadow::unregister(RESOURCE, start as u64);
+        drop(s);
+        drop(m);
+        // The batch that maps zeros over its pages, before the next commit
+        // there.
+        for _ in 0..2 {
+            let list = host.new_list().unwrap();
+            list.close();
+            host.execute(&[&list]);
+        }
     }
 }
 
