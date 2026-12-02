@@ -7804,6 +7804,8 @@ impl Batch {
         if work.is_empty() {
             return 0;
         }
+        // Its copies by kind (VICTORY_REFRESH_KINDS).
+        crate::shadow::note_refresh_batch(&work);
         #[cfg(feature = "diagnostics")]
         let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::FlushUs);
         let report_refreshes = crate::shadow::refresh_report_enabled();
