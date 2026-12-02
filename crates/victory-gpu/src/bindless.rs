@@ -1872,6 +1872,83 @@ fn slot_key(seen: Option<&Seen>) -> SlotKey {
     }
 }
 
+/// Summary of which `CopySpans` shadows in a heap may currently need a refresh.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DirtyHullFilter {
+    /// Every buffer shadow referenced by the heap is clean: no slot can emit.
+    None,
+    /// Exactly one distinct `Shadow` (`Arc::as_ptr` as `usize`) may be dirty.
+    Single(usize),
+    /// Two or more distinct `Shadow`s may be dirty.
+    Multiple,
+}
+
+impl DirtyHullFilter {
+    #[inline]
+    fn record(&mut self, ptr: usize) -> bool {
+        match *self {
+            Self::None => {
+                *self = Self::Single(ptr);
+                false
+            }
+            Self::Single(existing) if existing == ptr => false,
+            Self::Single(_) | Self::Multiple => {
+                *self = Self::Multiple;
+                true
+            }
+        }
+    }
+}
+
+impl Inner {
+    /// Scans `active_words` and `untracked_hulls` to determine whether zero,
+    /// one, or multiple distinct shadows in this heap are currently dirty.
+    ///
+    /// Every `Seen::Buffer` entry in `self.slots` owns a `CopySpans` in
+    /// `self.hulls` indexed in either `active_words` (tracked) or
+    /// `untracked_hulls` (aliased/untracked), so `DirtyHullFilter::None` proves
+    /// no slot in the heap can need a refresh, and `Single(ptr)` lets large
+    /// slot batches skip per-slot atomic `clean()` / `clean_bit()` loads for
+    /// all other shadows.
+    fn dirty_hull_filter(&self) -> DirtyHullFilter {
+        let mut filter = DirtyHullFilter::None;
+        for aw in &self.active_words {
+            let mut dirty = crate::watch::dirty_word(aw.word as usize) & aw.mask;
+            if dirty == 0 {
+                continue;
+            }
+            if dirty.count_ones() <= 4 {
+                while dirty != 0 {
+                    let off = dirty.trailing_zeros() as u8;
+                    dirty &= dirty - 1;
+                    for &(_, idx) in aw.entries_at(off) {
+                        let shadow = &self.hulls[idx as usize].shadow;
+                        if !shadow.clean() && filter.record(Arc::as_ptr(shadow) as usize) {
+                            return DirtyHullFilter::Multiple;
+                        }
+                    }
+                }
+            } else {
+                for &(off, idx) in &aw.entries {
+                    if dirty & (1u64 << off) != 0 {
+                        let shadow = &self.hulls[idx as usize].shadow;
+                        if !shadow.clean() && filter.record(Arc::as_ptr(shadow) as usize) {
+                            return DirtyHullFilter::Multiple;
+                        }
+                    }
+                }
+            }
+        }
+        for &idx in &self.untracked_hulls {
+            let shadow = &self.hulls[idx as usize].shadow;
+            if !shadow.clean() && filter.record(Arc::as_ptr(shadow) as usize) {
+                return DirtyHullFilter::Multiple;
+            }
+        }
+        filter
+    }
+}
+
 /// [`refresh_slots`], also recording into `record` each slot's
 /// [`SlotKey`] and its changes so far ([`Inner::slot_writes`]), read under
 /// the same take of the lock (`VICTORY_SLOT_GROUP=check`).
@@ -1883,8 +1960,9 @@ pub(crate) fn refresh_slots_recording(
 ) {
     if let Some(record) = record {
         let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last_page = None;
         for &index in indices {
-            let seen = inner.slots.get(&index);
+            let seen = inner.slots.get_cached(index, &mut last_page);
             record.push((index, slot_key(seen), inner.writes(index)));
             let Some(Seen::Buffer(shadow, address, len, _)) = seen else {
                 continue;
@@ -1896,8 +1974,33 @@ pub(crate) fn refresh_slots_recording(
         return;
     }
     let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-    for index in indices {
-        let Some(Seen::Buffer(shadow, address, len, _)) = inner.slots.get(index) else {
+    let mut last_page = None;
+    if indices.len() >= 8 {
+        match inner.dirty_hull_filter() {
+            DirtyHullFilter::None => return,
+            DirtyHullFilter::Single(dirty_ptr) => {
+                for &index in indices {
+                    let Some(Seen::Buffer(shadow, address, len, _)) =
+                        inner.slots.get_cached(index, &mut last_page)
+                    else {
+                        continue;
+                    };
+                    if Arc::as_ptr(shadow) as usize == dirty_ptr
+                        && !shadow.clean()
+                        && !crate::watch::clean_bit(shadow.dirty_bit())
+                    {
+                        add(shadow, *address as usize, *len as usize);
+                    }
+                }
+                return;
+            }
+            DirtyHullFilter::Multiple => {}
+        }
+    }
+    for &index in indices {
+        let Some(Seen::Buffer(shadow, address, len, _)) =
+            inner.slots.get_cached(index, &mut last_page)
+        else {
             continue;
         };
         if !shadow.clean() && !crate::watch::clean_bit(shadow.dirty_bit()) {
@@ -3993,5 +4096,71 @@ void main(uint3 id : SV_DispatchThreadID) {
             let slot = i * 513 + 7;
             assert!(!inner.slots.contains_key(&slot));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn refresh_slots_dirty_hull_filter_matches_none_single_and_multiple_dirty_shadows() {
+        use crate::backend::HostMemory;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let (buf_a, data_a) = host.shared_buffer(0x10000).unwrap();
+        let (buf_b, data_b) = host.shared_buffer(0x10000).unwrap();
+        // SAFETY: live D3D12 buffers owned by `buf_a` and `buf_b`.
+        let (gpu_a, gpu_b) = unsafe {
+            (
+                buf_a.GetGPUVirtualAddress(),
+                buf_b.GetGPUVirtualAddress(),
+            )
+        };
+        let clean_a = Shadow::new_aliased(buf_a, data_a, gpu_a, 0x3000_0000, 0x10000, 0);
+        let clean_b = Shadow::new_aliased(buf_b, data_b, gpu_b, 0x4000_0000, 0x10000, 0);
+        let viewed = Viewed::with_options(true, true, true);
+        for i in 0..10u32 {
+            viewed.set_buffer_slot(i, Some((&clean_a, 0x3000_0000 + u64::from(i) * 256, 256, false)));
+        }
+        viewed.set_buffer_slot(10, Some((&clean_b, 0x4000_0000, 256, false)));
+
+        // All shadows clean -> DirtyHullFilter::None and zero refreshes emitted.
+        assert_eq!(
+            viewed.inner.lock().unwrap().dirty_hull_filter(),
+            DirtyHullFilter::None
+        );
+        let indices: Vec<u32> = (0..12).collect();
+        let mut emitted = Vec::new();
+        refresh_slots(&viewed, &indices, |s, a, l| {
+            emitted.push((Arc::as_ptr(s) as usize, a, l));
+        });
+        assert!(emitted.is_empty());
+
+        // Make `clean_a` dirty via a widened SRV -> DirtyHullFilter::Single(clean_a).
+        let w_a = clean_a
+            .widened(0x3000_0000, 12 * 16, 0x3f80_0000)
+            .expect("widened view on clean_a");
+        assert_eq!(
+            viewed.inner.lock().unwrap().dirty_hull_filter(),
+            DirtyHullFilter::Single(Arc::as_ptr(&clean_a) as usize)
+        );
+        refresh_slots(&viewed, &indices, |s, a, l| {
+            emitted.push((Arc::as_ptr(s) as usize, a, l));
+        });
+        assert_eq!(emitted.len(), 10);
+        assert!(emitted.iter().all(|&(p, _, _)| p == Arc::as_ptr(&clean_a) as usize));
+
+        // Make `clean_b` dirty too -> DirtyHullFilter::Multiple, both emitted.
+        let w_b = clean_b
+            .widened(0x4000_0000, 12 * 16, 0x3f80_0000)
+            .expect("widened view on clean_b");
+        assert_eq!(
+            viewed.inner.lock().unwrap().dirty_hull_filter(),
+            DirtyHullFilter::Multiple
+        );
+        emitted.clear();
+        refresh_slots(&viewed, &indices, |s, a, l| {
+            emitted.push((Arc::as_ptr(s) as usize, a, l));
+        });
+        assert_eq!(emitted.len(), 11);
+        drop((w_a, w_b));
     }
 }

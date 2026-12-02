@@ -58,6 +58,30 @@ impl<T> SlotTable<T> {
             .as_ref()
     }
 
+    /// Like [`SlotTable::get`], caching the last dense page slice across
+    /// batched lookups to skip repeated page-directory indexing for slots
+    /// sharing a 256-slot page.
+    #[inline]
+    pub(crate) fn get_cached<'a>(
+        &'a self,
+        index: u32,
+        last: &mut Option<(usize, &'a [Option<T>])>,
+    ) -> Option<&'a T> {
+        if index >= DENSE_LIMIT {
+            return self.far.get(&index);
+        }
+        let page = (index >> PAGE_BITS) as usize;
+        let offset = index as usize & (PAGE - 1);
+        if let Some((cached_page, entries)) = *last
+            && cached_page == page
+        {
+            return entries[offset].as_ref();
+        }
+        let entries = self.pages.get(page)?.as_deref()?;
+        *last = Some((page, entries));
+        entries[offset].as_ref()
+    }
+
     pub(crate) fn get_mut(&mut self, index: &u32) -> Option<&mut T> {
         let index = *index;
         if index >= DENSE_LIMIT {

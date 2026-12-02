@@ -384,9 +384,9 @@ static COPY_KINDS: [std::sync::atomic::AtomicU64; 6] =
 static STEPS: [std::sync::atomic::AtomicU64; 2 * STEP_NAMES.len()] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2 * STEP_NAMES.len()];
 
-/// One refresh, slot or snapshot table check in this many is timed (two
-/// clock reads each; a world frame has ~75,000 refreshes and slots).
-const SAMPLE_EVERY: u64 = 16;
+/// One refresh, slot, GPU-write, texture, or snapshot table check in this many
+/// is timed (two clock reads each; a world frame has ~80,000 list steps).
+const SAMPLE_EVERY: u64 = 64;
 
 const STEP_NAMES: [&str; 9] = [
     "title copies and fills",
@@ -400,36 +400,83 @@ const STEP_NAMES: [&str; 9] = [
     "snapshot table checks",
 ];
 
-/// Whether list-step kind `kind` is one of the many sampled ones.
+/// Whether list-step kind `kind` is one of the high-volume sampled ones.
 fn sampled(kind: usize) -> bool {
-    matches!(kind, 1 | 2 | 8)
+    matches!(kind, 1 | 2 | 4 | 5 | 8)
 }
 
-/// Notes a list step when dropped (each arm of `run_deferred` ends its own way).
-struct StepTimer(usize, Option<std::time::Instant>);
+thread_local! {
+    /// Thread-local per-kind step sequence counters so 1-in-[`SAMPLE_EVERY`]
+    /// sampling stays uniform across short command lists without atomic traffic.
+    static STEP_SEQ: std::cell::Cell<[u64; STEP_NAMES.len()]> = const { std::cell::Cell::new([0; STEP_NAMES.len()]) };
+}
 
-impl StepTimer {
-    fn start(kind: usize) -> Self {
-        let timed = !sampled(kind) || STEPS[kind].load(Ordering::Relaxed).is_multiple_of(SAMPLE_EVERY);
-        Self(kind, timed.then(std::time::Instant::now))
+/// Stack-local list-step counters flushed into [`STEPS`] once per command list,
+/// replacing ~80,000 per-step atomic `fetch_add`s per frame with <= 18 per list.
+struct StepStats {
+    counts: [u64; STEP_NAMES.len()],
+    ns: [u64; STEP_NAMES.len()],
+    seq: [u64; STEP_NAMES.len()],
+}
+
+impl StepStats {
+    fn new() -> Self {
+        Self {
+            counts: [0; STEP_NAMES.len()],
+            ns: [0; STEP_NAMES.len()],
+            seq: STEP_SEQ.with(std::cell::Cell::get),
+        }
+    }
+
+    #[inline]
+    fn start(&mut self, kind: usize) -> StepTimer<'_> {
+        let seq = self.seq[kind];
+        self.seq[kind] = seq.wrapping_add(1);
+        let timed = !sampled(kind) || seq.is_multiple_of(SAMPLE_EVERY);
+        StepTimer {
+            stats: self,
+            kind,
+            started: timed.then(std::time::Instant::now),
+        }
     }
 }
 
-impl Drop for StepTimer {
+impl Drop for StepStats {
     fn drop(&mut self) {
-        note_step(self.0, self.1);
+        STEP_SEQ.with(|s| s.set(self.seq));
+        let kinds = STEP_NAMES.len();
+        for k in 0..kinds {
+            if self.counts[k] != 0 {
+                STEPS[k].fetch_add(self.counts[k], Ordering::Relaxed);
+            }
+            if self.ns[k] != 0 {
+                STEPS[kinds + k].fetch_add(self.ns[k], Ordering::Relaxed);
+            }
+        }
     }
 }
 
-/// Counts a list step of kind `kind`, and its nanoseconds if timed (in
-/// nanoseconds: most steps take less than a microsecond, which a count in
-/// microseconds rounded to nothing).
-fn note_step(kind: usize, started: Option<std::time::Instant>) {
-    STEPS[kind].fetch_add(1, Ordering::Relaxed);
-    if let Some(started) = started {
-        let ns = started.elapsed().as_nanos() as u64;
-        let ns = if sampled(kind) { ns * SAMPLE_EVERY } else { ns };
-        STEPS[STEP_NAMES.len() + kind].fetch_add(ns, Ordering::Relaxed);
+/// Notes one list step into a stack-local [`StepStats`] when dropped (each arm
+/// of `run_steps` ends its own way).
+struct StepTimer<'a> {
+    stats: &'a mut StepStats,
+    kind: usize,
+    started: Option<std::time::Instant>,
+}
+
+impl Drop for StepTimer<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.stats.counts[self.kind] += 1;
+        if let Some(started) = self.started {
+            let ns = started.elapsed().as_nanos() as u64;
+            let ns = if sampled(self.kind) {
+                ns * SAMPLE_EVERY
+            } else {
+                ns
+            };
+            self.stats.ns[self.kind] += ns;
+        }
     }
 }
 
@@ -6793,8 +6840,16 @@ impl HostList {
         // and at the list's end; `=check` keeps today's runs and checks them
         // against such lookups.
         let group = crate::slot_group::mode();
-        let mut groups: crate::slot_group::Groups<SameHeap<'_>> = Default::default();
+        let slot_once_mode = slot_once();
+        let overlap = flight::prep_ranges_enabled();
+        let rewritten_on = crate::rewritten::enabled();
+        let same_copy_mode = same_copy::mode();
+        let mut has_ahead = !overlap && flight::has_ahead_footprint();
+        let mut groups: crate::slot_group::Groups<SameHeap<'_>> =
+            crate::slot_group::Groups::with_spare(std::mem::take(&mut batch.slot_groups_spare));
         let mut records: SlotRecords<'_> = Vec::new();
+        let mut step_stats = StepStats::new();
+        let mut slots_again = 0u64;
         // `=check`: today's reads since the last barrier, read again under
         // one take per heap.
         fn check_records(records: &mut SlotRecords<'_>) {
@@ -6816,7 +6871,7 @@ impl HostList {
             });
         }
         for step in steps {
-            let kind = step_group_kind(step);
+            let kind = step_group_kind(step, overlap);
             match group {
                 crate::slot_group::Mode::Off => {
                     if kind != crate::slot_group::Kind::Slot {
@@ -6847,7 +6902,7 @@ impl HostList {
             // frame, each well under a microsecond) read no clock here: two
             // clock reads cost about what such a step does, a count in
             // microseconds rounds them to nothing, and `StepTimer` samples
-            // them one in 16.
+            // them one in `SAMPLE_EVERY`.
             #[cfg(feature = "diagnostics")]
             let started = (!matches!(
                 step,
@@ -6862,7 +6917,7 @@ impl HostList {
                 Step::Copy(..) | Step::Move(..) | Step::Fill(..) | Step::Snapshot(..)
             )
             .then(std::time::Instant::now);
-            // The list-steps line counts every step and samples the small steps.
+            // The list-steps line counts every step and samples the high-volume ones.
             let step_kind = match step {
                 Step::Copy(..) | Step::Move(..) | Step::Fill(..) | Step::Snapshot(..) => 0,
                 Step::Refresh(..) | Step::Constant(..) => 1,
@@ -6874,7 +6929,7 @@ impl HostList {
                 Step::Memory(_) => 7,
                 Step::Table(..) => 8,
             };
-            let _step = StepTimer::start(step_kind);
+            let _step = step_stats.start(step_kind);
             #[cfg(feature = "diagnostics")]
             let _timed = started.map(|started| {
                 crate::watch::Timed(
@@ -6898,9 +6953,9 @@ impl HostList {
                 // `VICTORY_SAME_COPIES=skip`: a copy that changes nothing
                 // anywhere is left out (`same_copy`).
                 &Step::Copy(dst, src, len)
-                    if same_copy::mode() != same_copy::Mode::Off
+                    if same_copy_mode != same_copy::Mode::Off
                         && same_copy::in_place(dst, src, len)
-                        && same_copy::mode() == same_copy::Mode::Skip =>
+                        && same_copy_mode == same_copy::Mode::Skip =>
                 {
                     0
                 }
@@ -6937,6 +6992,7 @@ impl HostList {
                         add(C::CopyBytes, len as u64);
                     }
                     flight::before_cpu_read(Some((src, len)));
+                    has_ahead = !overlap && flight::has_ahead_footprint();
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                     if matches!(step, Step::Snapshot(..)) {
                         crate::rewritten::read(&mut batch.constants, src, len, true);
@@ -6957,26 +7013,39 @@ impl HostList {
                     continue;
                 }
                 Step::Slot(viewed, index) => {
-                    if group == crate::slot_group::Mode::On {
-                        if batch.need_slot(viewed, *index) {
-                            groups.push(SameHeap(viewed), *index);
+                    let need = match slot_once_mode {
+                        SlotOnce::Off => true,
+                        SlotOnce::On | SlotOnce::Probe => {
+                            if batch
+                                .slots_seen
+                                .insert((std::ptr::from_ref(viewed.as_ref()) as usize, *index))
+                            {
+                                true
+                            } else {
+                                slots_again += 1;
+                                slot_once_mode == SlotOnce::Probe
+                            }
                         }
+                    };
+                    if !need {
                         continue;
                     }
-                    if batch.need_slot(viewed, *index) {
-                        if slot_run.is_some_and(|run| !std::sync::Arc::ptr_eq(run, viewed)) {
-                            let check = group == crate::slot_group::Mode::Check;
-                            flush_slots(
-                                &mut slot_run,
-                                &mut slot_indices,
-                                batch,
-                                &mut locks_saved,
-                                check.then_some(&mut records),
-                            );
-                        }
-                        slot_run = Some(viewed);
-                        slot_indices.push(*index);
+                    if group == crate::slot_group::Mode::On {
+                        groups.push(SameHeap(viewed), *index);
+                        continue;
                     }
+                    if slot_run.is_some_and(|run| !std::sync::Arc::ptr_eq(run, viewed)) {
+                        let check = group == crate::slot_group::Mode::Check;
+                        flush_slots(
+                            &mut slot_run,
+                            &mut slot_indices,
+                            batch,
+                            &mut locks_saved,
+                            check.then_some(&mut records),
+                        );
+                    }
+                    slot_run = Some(viewed);
+                    slot_indices.push(*index);
                     continue;
                 }
                 Step::Table(remake) => {
@@ -6985,6 +7054,7 @@ impl HostList {
                 }
                 Step::Host(work) => {
                     flight::before_cpu_read(None);
+                    has_ahead = !overlap && flight::has_ahead_footprint();
                     batch.finish_gpu_writes();
                     work();
                     #[cfg(feature = "diagnostics")]
@@ -7002,7 +7072,6 @@ impl HostList {
                     // for a flight that touches it and flushes only its own
                     // copy. Otherwise it is as before: the flight lands
                     // first and every pending refresh is done.
-                    let overlap = flight::prep_ranges_enabled();
                     if overlap && shadow.is_aliased() {
                         continue;
                     }
@@ -7012,8 +7081,9 @@ impl HostList {
                             .push((shadow.clone(), *address, *len, *marked));
                         continue;
                     }
-                    if !overlap {
+                    if has_ahead {
                         flight::before_gpu_write(key, *address, *len);
+                        has_ahead = flight::has_ahead_footprint();
                     }
                     if !marked {
                         if overlap {
@@ -7025,7 +7095,7 @@ impl HostList {
                     shadow.writing(*address, *len, *marked);
                     // Constants among these bytes are the shaders' from
                     // here on, which no snapshot holds.
-                    if crate::rewritten::enabled() {
+                    if rewritten_on {
                         batch.constants.shader_writes(*address, *len);
                     }
                     continue;
@@ -7065,10 +7135,14 @@ impl HostList {
                 check_records(&mut records);
             }
         }
+        batch.slot_groups_spare = groups.into_spare();
         slot_indices.clear();
         batch.slot_indices = slot_indices;
         if locks_saved > 0 {
             SLOT_LOCKS_SAVED.fetch_add(locks_saved, Ordering::Relaxed);
+        }
+        if slots_again > 0 {
+            SLOTS_AGAIN.fetch_add(slots_again, Ordering::Relaxed);
         }
     }
 }
@@ -7088,7 +7162,7 @@ impl PartialEq for SameHeap<'_> {
 type SlotRecords<'a> = Vec<(SameHeap<'a>, Vec<(u32, crate::bindless::SlotKey, [u64; 3])>)>;
 
 /// A step's kind for `crate::slot_group`'s rule.
-fn step_group_kind(step: &Step) -> crate::slot_group::Kind {
+fn step_group_kind(step: &Step, overlap: bool) -> crate::slot_group::Kind {
     use crate::slot_group::Kind;
     match step {
         Step::Copy(..) => Kind::Copy,
@@ -7100,7 +7174,13 @@ fn step_group_kind(step: &Step) -> crate::slot_group::Kind {
         Step::Slot(..) => Kind::Slot,
         Step::Table(_) => Kind::Table,
         Step::Host(_) => Kind::Host,
-        Step::GpuWrite(..) => Kind::GpuWrite,
+        Step::GpuWrite(shadow, _, _, marked, _) => {
+            if *marked || (overlap && shadow.is_aliased()) {
+                Kind::GpuWriteMarked
+            } else {
+                Kind::GpuWrite
+            }
+        }
         Step::Texture(..) => Kind::Texture,
         Step::Heap(_) => Kind::Heap,
         Step::Memory(_) => Kind::Memory,
@@ -7269,6 +7349,8 @@ struct BatchBuffers {
     memories_seen: Vec<(usize, u64)>,
     slots_seen: SlotSet,
     slot_indices: Vec<u32>,
+    slot_groups_spare: Vec<Vec<u32>>,
+    constants: crate::rewritten::Reads,
     deferred_gpu_writes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool)>,
 }
 
@@ -7306,6 +7388,8 @@ struct Batch {
     slots_seen: SlotSet,
     /// Scratch reused by the consecutive table-slot runs of each list.
     slot_indices: Vec<u32>,
+    /// Recycled per-heap index vectors for `slot_group::Groups` across lists.
+    slot_groups_spare: Vec<Vec<u32>>,
     /// The constant ranges the submission's passes read through tables so
     /// far: a title copy into one reaches passes recorded before it.
     constants: crate::rewritten::Reads,
@@ -7330,12 +7414,14 @@ impl Drop for Batch {
         self.heaps_seen.clear();
         self.memories_seen.clear();
         self.slots_seen.clear();
+        self.constants.clear();
         self.deferred_gpu_writes.clear();
         if self.current.capacity() == 0
             && self.pending.capacity() == 0
             && self.heaps_seen.capacity() == 0
             && self.memories_seen.capacity() == 0
             && self.slot_indices.capacity() == 0
+            && self.slot_groups_spare.capacity() == 0
         {
             return;
         }
@@ -7351,6 +7437,8 @@ impl Drop for Batch {
                 memories_seen: std::mem::take(&mut self.memories_seen),
                 slots_seen: std::mem::take(&mut self.slots_seen),
                 slot_indices: std::mem::take(&mut self.slot_indices),
+                slot_groups_spare: std::mem::take(&mut self.slot_groups_spare),
+                constants: std::mem::take(&mut self.constants),
                 deferred_gpu_writes: std::mem::take(&mut self.deferred_gpu_writes),
             });
         }
@@ -7374,7 +7462,8 @@ impl Batch {
             memories_seen: buffers.memories_seen,
             slots_seen: buffers.slots_seen,
             slot_indices: buffers.slot_indices,
-            constants: Default::default(),
+            slot_groups_spare: buffers.slot_groups_spare,
+            constants: buffers.constants,
             deferred_gpu_writes: buffers.deferred_gpu_writes,
         }
     }
@@ -7404,14 +7493,10 @@ impl Batch {
         }
         true
     }
-    /// Whether table slot `index` of `viewed` is to be asked (`false`: it
+    /// Whether table slot `(viewed_ptr, index)` is to be asked (`false`: it
     /// was since the last title write or copy, and [`slot_once`] leaves the
     /// ask out). Counted in [`SLOTS_AGAIN`].
-    fn need_slot(&mut self, viewed: &crate::bindless::Viewed, index: u32) -> bool {
-        self.need_slot_at((std::ptr::from_ref(viewed) as usize, index))
-    }
-
-    /// [`Batch::need_slot`] by the slot's `(viewed_ptr, index)`.
+    #[cfg(test)]
     fn need_slot_at(&mut self, slot: (usize, u32)) -> bool {
         let mode = slot_once();
         if mode == SlotOnce::Off {
@@ -9580,7 +9665,7 @@ impl Meter {
                     })
                     .collect();
                 tracing::info!(
-                    "host list steps per frame (refreshes, slots and snapshot table checks timed one in {SAMPLE_EVERY}; the rest \
+                    "host list steps per frame (refreshes, slots, shader writes, table textures and snapshot table checks timed one in {SAMPLE_EVERY}; the rest \
                      of the phase is the loop and the steps' bookkeeping): {}",
                     parts.join(", ")
                 );
