@@ -8077,6 +8077,28 @@ impl Host {
             ok
         })
     }
+
+    /// Wraps an already-mapped page-aligned title range `[address, address + len)`
+    /// directly via `OpenExistingHeapFromAddress*` when supported by the host
+    /// (e.g. `victory-d3d12`), without remapping the title's virtual pages.
+    pub(crate) fn open_existing_buffer(
+        &self,
+        address: usize,
+        len: usize,
+    ) -> Option<TitleBuffer<ID3D12Resource, HostResidency>> {
+        let page = crate::watch::PAGE;
+        if address == 0
+            || len < page
+            || !address.is_multiple_of(page)
+            || !len.is_multiple_of(page)
+            || address.checked_add(len).is_none()
+        {
+            return None;
+        }
+        self.open_existing_heap_supported()
+            .then(|| open_existing_heap_buffer(&self.device, address, len))
+            .flatten()
+    }
 }
 
 impl HostMemory for Host {

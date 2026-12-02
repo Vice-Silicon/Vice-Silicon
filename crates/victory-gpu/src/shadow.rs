@@ -2958,6 +2958,35 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
     if !crate::texture::committed(address as *const u8, 1) {
         return None;
     }
+    // `VICTORY_PHYSICAL_TILES=1`: loose windows over physical GPU heap pages
+    // read and write those pages in place without remapping title memory (and
+    // `physical_retiled` -> `drop_copy` removes the `LOOSE` entry if the title
+    // unmaps or remaps any page). Drop `LOOSE` before calling into the runtime
+    // lookup to preserve lock order (`xmem` -> `LOOSE`).
+    if crate::alias::physical_tiles() {
+        drop(map);
+        if let Some((phys_start, phys_len, shadow)) =
+            crate::tiled::make_loose(start, len, address, end)
+        {
+            let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) =
+                enclosing_window(&map, LOOSE_SPAN.load(Ordering::Relaxed), address, end)
+            {
+                return Some(existing.clone());
+            }
+            released().remade(phys_start);
+            LOOSE_SPAN.fetch_max(phys_len, Ordering::Relaxed);
+            map.insert((phys_start, phys_len), shadow.clone());
+            changed();
+            return Some(shadow);
+        }
+        map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(shadow) =
+            enclosing_window(&map, LOOSE_SPAN.load(Ordering::Relaxed), address, end)
+        {
+            return Some(shadow.clone());
+        }
+    }
     // Zero-copy instead of a copy per submission, where the whole window is
     // committed: the remap preserves the window's contents by reading every
     // page of it first, so one uncommitted page would fault. The check above
