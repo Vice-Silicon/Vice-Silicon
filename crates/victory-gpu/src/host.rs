@@ -1338,6 +1338,52 @@ pub(crate) mod tests {
 
     use super::*;
 
+    /// `take_reads_for` bounds scanning to `max_slots` (including partial tail
+    /// words across 256-bit chunks), skips the title-memory bitmap when
+    /// `scan_memory` is false, and still clears forgotten slots from both
+    /// bitmaps.
+    #[test]
+    fn take_reads_for_respects_slot_bound_and_memory_flag() {
+        use crate::shadow::{forget_read, forget_reads, take_reads_for, tests::mark_read, view_writes};
+
+        let Some(host) = host() else { return };
+        let _one = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // Drain the setup's forgotten slots before the test writes fresh marks.
+        view_writes(false).expect("plain bitmap");
+        view_writes(true).expect("memory bitmap");
+        let (s_plain, s_mem, s_tail, s_beyond) = (13u32, 275u32, 299u32, 305u32);
+        forget_reads(&[s_plain, s_mem, s_tail, s_beyond]);
+        let _ = take_reads_for(0, false);
+
+        mark_read(false, s_plain);
+        mark_read(true, s_mem);
+        mark_read(false, s_tail);
+        mark_read(false, s_beyond);
+
+        // Bounded at 300 with scan_memory=false: returns s_plain and s_tail,
+        // skips s_mem (memory bitmap) and s_beyond (>= 300).
+        let got = take_reads_for(300, false);
+        assert!(got.contains(&s_plain), "plain slot in range: {got:?}");
+        assert!(got.contains(&s_tail), "tail slot < 300: {got:?}");
+        assert!(!got.contains(&s_mem), "memory slot skipped when scan_memory=false");
+        assert!(!got.contains(&s_beyond), "slot >= max_slots skipped");
+
+        // Growing max_slots to 320 and enabling scan_memory picks up both.
+        let got2 = take_reads_for(320, true);
+        assert!(!got2.contains(&s_plain) && !got2.contains(&s_tail), "reported once");
+        assert!(got2.contains(&s_mem), "memory slot picked up when scan_memory=true");
+        assert!(got2.contains(&s_beyond), "slot picked up once max_slots grows");
+
+        // Forgotten memory slot is cleared even when scan_memory=false.
+        forget_read(s_mem);
+        let _ = take_reads_for(0, false);
+        assert!(!take_reads_for(320, true).contains(&s_mem));
+
+        // Clean up test bits.
+        forget_reads(&[s_plain, s_mem, s_tail, s_beyond]);
+        let _ = take_reads_for(0, false);
+    }
+
     /// Shaders that use title memory mark their reads in their own bitmap:
     /// read marks of both bitmaps are taken, each slot once until it is
     /// forgotten, and a forgotten slot's next read is taken again.
@@ -10557,13 +10603,16 @@ fn advance_retired(done_submission: u64) {
 }
 
 /// Batched [`retire_any`] under one hold of the retired-resources lock.
+/// Boxes the whole vector once rather than boxing each element individually.
 pub(crate) fn retire_all<T: Send + 'static>(resources: Vec<T>) {
     if resources.is_empty() {
         return;
     }
     let at = submissions_done();
-    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-    retired.extend(resources.into_iter().map(|r| (at, Retired(Box::new(r)))));
+    RETIRED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back((at, Retired(Box::new(resources))));
 }
 
 /// Immediately releases all retired objects (tests).

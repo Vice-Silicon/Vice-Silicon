@@ -525,7 +525,11 @@ pub(crate) fn sync_heaps() {
                 else {
                     return None;
                 };
-                Some((start, at, written.take(start as usize, usize::MAX)))
+                if written.clean() {
+                    return None;
+                }
+                let ranges = written.take(start as usize, usize::MAX);
+                (!ranges.is_empty()).then_some((start, at, ranges))
             })
             .collect()
     };

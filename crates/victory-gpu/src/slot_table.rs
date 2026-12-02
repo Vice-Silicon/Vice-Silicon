@@ -82,6 +82,7 @@ impl<T> SlotTable<T> {
         entries[offset].as_ref()
     }
 
+    #[cfg(test)]
     pub(crate) fn get_mut(&mut self, index: &u32) -> Option<&mut T> {
         let index = *index;
         if index >= DENSE_LIMIT {
@@ -125,6 +126,42 @@ impl<T> SlotTable<T> {
         let old = entries[index as usize & (PAGE - 1)].replace(value);
         self.len += usize::from(old.is_none());
         old
+    }
+
+    /// Updates slot `index` in a single page lookup, keeping `len` accurate
+    /// across inserts, in-place edits, replacements, and removals without
+    /// allocating a dense page unless `f` leaves a `Some` value.
+    pub(crate) fn update<R>(&mut self, index: u32, f: impl FnOnce(&mut Option<T>) -> R) -> R {
+        if index >= DENSE_LIMIT {
+            let mut slot = self.far.remove(&index);
+            let out = f(&mut slot);
+            if let Some(value) = slot {
+                self.far.insert(index, value);
+            }
+            return out;
+        }
+        let page = (index >> PAGE_BITS) as usize;
+        let offset = index as usize & (PAGE - 1);
+        if let Some(Some(entries)) = self.pages.get_mut(page) {
+            let slot = &mut entries[offset];
+            let was_some = slot.is_some();
+            let out = f(slot);
+            let is_some = slot.is_some();
+            self.len = self.len + usize::from(is_some) - usize::from(was_some);
+            return out;
+        }
+        let mut slot = None;
+        let out = f(&mut slot);
+        if let Some(value) = slot {
+            if self.pages.len() <= page {
+                self.pages.resize_with(page + 1, || None);
+            }
+            let entries = self.pages[page]
+                .get_or_insert_with(|| std::iter::repeat_with(|| None).take(PAGE).collect());
+            entries[offset] = Some(value);
+            self.len += 1;
+        }
+        out
     }
 
     /// Every entry, in no particular order (the census line of the
@@ -207,6 +244,44 @@ mod tests {
         assert_eq!(std::sync::Arc::strong_count(&counted), 2001);
         drop(table);
         assert_eq!(std::sync::Arc::strong_count(&counted), 1);
+    }
+
+    #[test]
+    fn update_handles_in_place_replace_remove_and_far_without_spurious_pages() {
+        let mut table: SlotTable<u64> = SlotTable::new(true);
+        // No-op on a missing page does not allocate the page.
+        assert_eq!(table.update(513, |slot| slot.take()), None);
+        assert!(table.pages.is_empty());
+        assert_eq!(table.len(), 0);
+
+        // Insert, mutate in place, replace, and remove on a dense slot.
+        table.update(513, |slot| *slot = Some(10));
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.get(&513), Some(&10));
+        table.update(513, |slot| *slot.as_mut().unwrap() += 5);
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.get(&513), Some(&15));
+        let old = table.update(513, |slot| slot.replace(42));
+        assert_eq!(old, Some(15));
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.get(&513), Some(&42));
+        let removed = table.update(513, Option::take);
+        assert_eq!(removed, Some(42));
+        assert_eq!(table.len(), 0);
+        assert_eq!(table.get(&513), None);
+
+        // Far slot (>= DENSE_LIMIT) follows the exact same semantics.
+        let far = DENSE_LIMIT + 7;
+        assert_eq!(table.update(far, Option::take), None);
+        assert_eq!(table.len(), 0);
+        table.update(far, |slot| *slot = Some(99));
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.get(&far), Some(&99));
+        let old_far = table.update(far, |slot| slot.replace(100));
+        assert_eq!(old_far, Some(99));
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.update(far, Option::take), Some(100));
+        assert_eq!(table.len(), 0);
     }
 
     /// The heap sync's pattern (a table of 600,000 slots; batches of 2,048

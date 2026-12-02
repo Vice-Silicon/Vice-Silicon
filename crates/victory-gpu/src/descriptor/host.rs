@@ -260,12 +260,18 @@ impl UploadQueue {
 
 /// Pre-populated null descriptor templates in [`StagingHeap`] (slot 0 for
 /// sampler heaps; slots `0..17` covering every null SRV/UAV kind for view
-/// heaps). Remaining slots hold per-batch templates for repeated views.
+/// heaps). Immediately after them sits a contiguous run of
+/// [`STAGING_NULL_RUN`] copies of slot 0 so consecutive null clears coalesce
+/// into one `CopyDescriptors` range; remaining slots hold per-batch templates
+/// for repeated views.
 const STAGING_NULL_SLOTS: u32 = 17;
+/// Contiguous copies of the canonical null descriptor (slot 0) kept in
+/// [`StagingHeap`] for coalesced range copies.
+const STAGING_NULL_RUN: u32 = 64;
 /// Room for the repeated views of a batch of a heap sync's pages together
-/// (`descriptor::sync_batch_slots`, 512 slots by default); past it a
-/// repeated view is created for each slot.
-const STAGING_TOTAL_SLOTS: u32 = 1_024;
+/// (`descriptor::sync_batch_slots`, 512 slots by default) plus the canonical
+/// null run; past it a repeated view is created for each slot.
+const STAGING_TOTAL_SLOTS: u32 = 1_024 + STAGING_NULL_RUN;
 
 fn fast_heap_sync_value(value: Option<&std::ffi::OsStr>) -> bool {
     value != Some(std::ffi::OsStr::new("0"))
@@ -363,13 +369,15 @@ fn defer_placed(view: &View, mode: PlacedAtOnce) -> bool {
 }
 
 /// CPU-only (`D3D12_DESCRIPTOR_HEAP_FLAG_NONE`) staging heap holding null
-/// templates (`0..STAGING_NULL_SLOTS`) and scratch template slots for
-/// `CopyDescriptorsSimple` during batched heap syncs.
+/// templates (`0..STAGING_NULL_SLOTS`), a contiguous canonical-null run of
+/// [`STAGING_NULL_RUN`] copies of slot 0, and scratch template slots for
+/// `CopyDescriptors` during batched heap syncs.
 struct StagingHeap {
     _heap: ID3D12DescriptorHeap,
     start: usize,
     step: u32,
     kind: DescriptorHeapKind,
+    null_run_start: u32,
     count: u32,
 }
 
@@ -386,11 +394,13 @@ impl StagingHeap {
             .ok()?;
         // SAFETY: live heap.
         let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        let null_run_start = if sampler { 1 } else { STAGING_NULL_SLOTS };
         let staging = Self {
             _heap: heap,
             start,
             step,
             kind,
+            null_run_start,
             count: STAGING_TOTAL_SLOTS,
         };
         if sampler {
@@ -453,6 +463,15 @@ impl StagingHeap {
                 );
             }
         }
+        // Populate `STAGING_NULL_RUN` contiguous copies of slot 0 by doubling.
+        let run = staging.cpu(null_run_start);
+        host.copy_descriptors_simple(kind, 1, run, staging.cpu(0));
+        let mut filled = 1u32;
+        while filled < STAGING_NULL_RUN {
+            let n = filled.min(STAGING_NULL_RUN - filled);
+            host.copy_descriptors_simple(kind, n, staging.cpu(null_run_start + filled), run);
+            filled += n;
+        }
         Some(staging)
     }
 
@@ -460,6 +479,14 @@ impl StagingHeap {
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.start + index as usize * self.step as usize,
         }
+    }
+
+    fn null_run(&self) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.cpu(self.null_run_start)
+    }
+
+    fn templates_start(&self) -> u32 {
+        self.null_run_start + STAGING_NULL_RUN
     }
 }
 
@@ -474,6 +501,9 @@ impl StagingHeap {
 /// most of the batch's time for ~39,000 slots. A run that cannot be read
 /// whole is read a slot at a time.
 fn live_records(stale: &[(u32, [u32; 3])], at: &impl Fn(u32) -> u64) -> Vec<Option<[u32; 3]>> {
+    thread_local! {
+        static LIVE_SPAN_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     let record = |raw: &[u8]| {
         [
             u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
@@ -482,38 +512,43 @@ fn live_records(stale: &[(u32, [u32; 3])], at: &impl Fn(u32) -> u64) -> Vec<Opti
         ]
     };
     let mut live = Vec::with_capacity(stale.len());
-    let mut span: Vec<u8> = Vec::new();
-    let mut k = 0;
-    while k < stale.len() {
-        // A run: the slots after the first that lie within the span from it.
-        let lo = at(stale[k].0);
-        let mut hi = lo + 12;
-        let mut end = k + 1;
-        while let Some(&(i, _)) = stale.get(end) {
-            let a = at(i);
-            if a < lo || a + 12 - lo > SPAN_READ_MAX {
-                break;
+    LIVE_SPAN_BUF.with(|buf| {
+        let mut span = buf.borrow_mut();
+        let mut k = 0;
+        while k < stale.len() {
+            // A run: the slots after the first that lie within the span from it.
+            let lo = at(stale[k].0);
+            let mut hi = lo + 12;
+            let mut end = k + 1;
+            while let Some(&(i, _)) = stale.get(end) {
+                let a = at(i);
+                if a < lo || a + 12 - lo > SPAN_READ_MAX {
+                    break;
+                }
+                hi = hi.max(a + 12);
+                end += 1;
             }
-            hi = hi.max(a + 12);
-            end += 1;
+            let need = (hi - lo) as usize;
+            if span.len() < need {
+                span.resize(need, 0);
+            }
+            let slice = &mut span[..need];
+            if crate::host::read_into(lo as *const u8, slice) {
+                for &(i, _) in &stale[k..end] {
+                    let off = (at(i) - lo) as usize;
+                    live.push(Some(record(&slice[off..off + 12])));
+                }
+            } else {
+                for &(i, _) in &stale[k..end] {
+                    let mut raw = [0u8; 12];
+                    live.push(
+                        crate::host::read_into(at(i) as *const u8, &mut raw).then(|| record(&raw)),
+                    );
+                }
+            }
+            k = end;
         }
-        span.clear();
-        span.resize((hi - lo) as usize, 0);
-        if crate::host::read_into(lo as *const u8, &mut span) {
-            for &(i, _) in &stale[k..end] {
-                let off = (at(i) - lo) as usize;
-                live.push(Some(record(&span[off..off + 12])));
-            }
-        } else {
-            for &(i, _) in &stale[k..end] {
-                let mut raw = [0u8; 12];
-                live.push(
-                    crate::host::read_into(at(i) as *const u8, &mut raw).then(|| record(&raw)),
-                );
-            }
-        }
-        k = end;
-    }
+    });
     live
 }
 
@@ -1244,6 +1279,22 @@ impl HostHeap {
         self.marks.as_ref().map(|(buffer, _)| buffer)
     }
 
+    /// Raw pointer tracked in `Holds::by` (`VICTORY_EVICT_INDEX`) for slot
+    /// `index`: [`HostHeap::evict`] only evicts title slots (`index < count`)
+    /// whose held entry has no buffer shadow/widened source (`src.is_none()`),
+    /// so skipping dynamic slots and buffer views avoids per-slot `SlotIndex`
+    /// hash-map and bitset churn on the 30k+ buffer-view transitions/frame.
+    #[inline]
+    fn evictable_raw(&self, index: u32, held: Option<&Held>) -> Option<usize> {
+        if index >= self.count {
+            return None;
+        }
+        held.and_then(|(r, src)| {
+            src.is_none()
+                .then(|| windows::core::Interface::as_raw(r) as usize)
+        })
+    }
+
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Kept) {
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
@@ -1262,7 +1313,8 @@ impl HostHeap {
             });
             let old = std::mem::replace(slot, resource);
             let new = slot.as_ref().map(|(r, _)| windows::core::Interface::as_raw(r) as usize);
-            kept.moved(index, old.as_ref().map(|(r, _)| windows::core::Interface::as_raw(r) as usize), new);
+            let new_evict = self.evictable_raw(index, slot.as_ref());
+            kept.moved(index, self.evictable_raw(index, old.as_ref()), new_evict);
             self.kept_raw.set(index as usize, new.unwrap_or(0));
             #[cfg(feature = "diagnostics")]
             let slot = kept.slot(index as usize, false).expect("the slot just written");
@@ -1327,6 +1379,9 @@ impl HostHeap {
                     if let (Some(cur), Some((_, new_src))) = (slot.as_mut(), resource) {
                         let same_slice = matches!(
                             (&cur.1, &new_src),
+                            (Some(HeldSource::Buffer), Some(HeldSource::Buffer)) | (None, None)
+                        ) || matches!(
+                            (&cur.1, &new_src),
                             (Some(HeldSource::Shadow(a)), Some(HeldSource::Shadow(b)))
                                 if std::sync::Arc::ptr_eq(a, b)
                         );
@@ -1342,7 +1397,8 @@ impl HostHeap {
                 }
                 let old = std::mem::replace(slot, resource);
                 let new = slot.as_ref().map(|(r, _)| windows::core::Interface::as_raw(r) as usize);
-                kept.moved(index, old.as_ref().map(|(r, _)| windows::core::Interface::as_raw(r) as usize), new);
+                let new_evict = self.evictable_raw(index, slot.as_ref());
+                kept.moved(index, self.evictable_raw(index, old.as_ref()), new_evict);
                 self.kept_raw.set(index as usize, new.unwrap_or(0));
                 #[cfg(feature = "diagnostics")]
                 if let Some((old, _)) = &old
@@ -1849,7 +1905,11 @@ impl HostHeap {
 
         let left = stale_left();
         if fast {
-            let mut stale: Vec<(u32, [u32; 3])> = Vec::new();
+            let mut local_stale: Vec<(u32, [u32; 3])> = Vec::new();
+            let stale: &mut Vec<(u32, [u32; 3])> = match gather {
+                Some(gathered) => gathered,
+                None => &mut local_stale,
+            };
             let all_in_buf =
                 at(first) >= buf_start && at(last - 1).saturating_add(12) <= buf_end;
             let step_usize = step as usize;
@@ -1956,14 +2016,11 @@ impl HostHeap {
                     }
                 }
             }
-            if let Some(gathered) = gather {
-                // Made with the sync's other pages (`make_gathered`).
-                gathered.append(&mut stale);
-            } else if !stale.is_empty() {
+            if !local_stale.is_empty() {
                 if quick_views && !self.sampler {
-                    self.mirror_synced_batch::<true>(&stale, at);
+                    self.mirror_synced_batch::<true>(&local_stale, at);
                 } else {
-                    self.mirror_synced_batch::<false>(&stale, at);
+                    self.mirror_synced_batch::<false>(&local_stale, at);
                 }
             }
         } else {
@@ -2106,7 +2163,10 @@ impl HostHeap {
         let (unique_keys, key_counts, slot_key_idx) = if QUICK {
             key_index(
                 stale,
-                HashMap::with_capacity_and_hasher(stale.len(), crate::census_maps::Hashing::Fold),
+                HashMap::with_capacity_and_hasher(
+                    stale.len() / 2,
+                    crate::census_maps::Hashing::Fold,
+                ),
             )
         } else {
             key_index(stale, HashMap::new())
@@ -2166,16 +2226,68 @@ impl HostHeap {
         let host = host();
 
         let mut again: Vec<u32> = Vec::new();
-        let mut retired = Vec::new();
+        let mut retired = Vec::with_capacity(stale.len());
 
         {
+            struct CopyQueue {
+                dsts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+                srcs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+                counts: Vec<u32>,
+                last_null_end: Option<u32>,
+                has_run: bool,
+            }
+            impl CopyQueue {
+                fn with_capacity(cap: usize) -> Self {
+                    Self {
+                        dsts: Vec::with_capacity(cap),
+                        srcs: Vec::with_capacity(cap),
+                        counts: Vec::with_capacity(cap),
+                        last_null_end: None,
+                        has_run: false,
+                    }
+                }
+                #[inline]
+                fn push_null(
+                    &mut self,
+                    index: u32,
+                    dst: D3D12_CPU_DESCRIPTOR_HANDLE,
+                    null_run_src: D3D12_CPU_DESCRIPTOR_HANDLE,
+                ) {
+                    if self.last_null_end == Some(index)
+                        && let Some(last_count) = self.counts.last_mut()
+                        && *last_count < STAGING_NULL_RUN
+                    {
+                        *last_count += 1;
+                        self.last_null_end = Some(index + 1);
+                        self.has_run = true;
+                    } else {
+                        self.dsts.push(dst);
+                        self.srcs.push(null_run_src);
+                        self.counts.push(1);
+                        self.last_null_end = Some(index + 1);
+                    }
+                }
+                #[inline]
+                fn push_one(
+                    &mut self,
+                    dst: D3D12_CPU_DESCRIPTOR_HANDLE,
+                    src: D3D12_CPU_DESCRIPTOR_HANDLE,
+                ) {
+                    self.last_null_end = None;
+                    self.dsts.push(dst);
+                    self.srcs.push(src);
+                    self.counts.push(1);
+                }
+            }
             let _slots = self.made.all();
             let mut templates: Vec<Option<CachedTemplate>> =
                 (0..unique_keys.len()).map(|_| None).collect();
-            let mut next_template = if self.sampler { 1 } else { STAGING_NULL_SLOTS };
+            let mut next_template = staging.map_or(
+                if self.sampler { 1 } else { STAGING_NULL_SLOTS } + STAGING_NULL_RUN,
+                StagingHeap::templates_start,
+            );
             let mut kept_updates: Vec<(u32, Kept)> = Vec::with_capacity(stale.len());
-            let mut copy_dsts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = Vec::with_capacity(stale.len());
-            let mut copy_srcs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = Vec::with_capacity(stale.len());
+            let mut copies = CopyQueue::with_capacity(stale.len());
             let mut viewed_updates: Vec<(u32, crate::bindless::BatchUpdate<'_>)> = if self.sampler
             {
                 Vec::new()
@@ -2192,17 +2304,22 @@ impl HostHeap {
             // (`VICTORY_VIEW_PROBE=1`).
             let (mut nulled_zeros, mut nulled_records, mut as_before) = (0u64, 0u64, 0u64);
             let probe = crate::descriptor::view_probe();
+            let mut created_count = 0u64;
             let mut created: Vec<u64> = Vec::new();
             let mut create_us = 0u64;
             let make_marked = |view: &View,
                                at: D3D12_CPU_DESCRIPTOR_HANDLE,
                                key: u64,
                                create_us: &mut u64,
+                               created_count: &mut u64,
                                created: &mut Vec<u64>| {
                 let started = std::time::Instant::now();
                 let made = make_marked(view, at);
                 *create_us += started.elapsed().as_micros() as u64;
-                created.push(key);
+                *created_count += 1;
+                if probe {
+                    created.push(key);
+                }
                 made
             };
             let create_resolved = |h: &crate::host::Host,
@@ -2210,6 +2327,7 @@ impl HostHeap {
                                    at: D3D12_CPU_DESCRIPTOR_HANDLE,
                                    key: u64,
                                    create_us: &mut u64,
+                                   created_count: &mut u64,
                                    created: &mut Vec<u64>| {
                 let started = std::time::Instant::now();
                 // SAFETY: live buffer held by `resolved_buf` and slot of our heap.
@@ -2221,7 +2339,10 @@ impl HostHeap {
                     );
                 }
                 *create_us += started.elapsed().as_micros() as u64;
-                created.push(key);
+                *created_count += 1;
+                if probe {
+                    created.push(key);
+                }
             };
             let addr_data = self
                 .addresses
@@ -2274,8 +2395,7 @@ impl HostHeap {
                         self.synced[index as usize].store(0, Ordering::Relaxed);
                         self.made.set(index, 0);
                         if let (Some(_), Some(st)) = (host, staging) {
-                            copy_dsts.push(self.cpu(index));
-                            copy_srcs.push(st.cpu(0));
+                            copies.push_null(index, self.cpu(index), st.null_run());
                         } else if self.sampler {
                             self.null_sampler(index);
                         } else {
@@ -2343,8 +2463,7 @@ impl HostHeap {
                     if !self.sampler && !keep_old {
                         if let (Some(_), Some(st)) = (host, staging) {
                             let null_slot = null_slot_index(false, Some(view));
-                            copy_dsts.push(self.cpu(index));
-                            copy_srcs.push(st.cpu(null_slot));
+                            copies.push_one(self.cpu(index), st.cpu(null_slot));
                         } else {
                             null_for(view, self.cpu(index));
                         }
@@ -2356,8 +2475,7 @@ impl HostHeap {
                     {
                         if let Some(tpl) = &templates[kidx] {
                             from_template += 1;
-                            copy_dsts.push(self.cpu(index));
-                            copy_srcs.push(tpl.src);
+                            copies.push_one(self.cpu(index), tpl.src);
                             (tpl.kept.clone(), None)
                         } else if next_template < st.count {
                             let t = next_template;
@@ -2368,12 +2486,12 @@ impl HostHeap {
                                 st.cpu(t),
                                 key,
                                 &mut create_us,
+                                &mut created_count,
                                 &mut created,
                             );
                             let k = Some(Some((resolved_buf.buffer.clone(), resolved_buf.held())));
                             let src = st.cpu(t);
-                            copy_dsts.push(self.cpu(index));
-                            copy_srcs.push(src);
+                            copies.push_one(self.cpu(index), src);
                             templates[kidx] = Some(CachedTemplate {
                                 src,
                                 kept: k.clone(),
@@ -2388,6 +2506,7 @@ impl HostHeap {
                                 self.cpu(index),
                                 key,
                                 &mut create_us,
+                                &mut created_count,
                                 &mut created,
                             );
                             (
@@ -2402,6 +2521,7 @@ impl HostHeap {
                             self.cpu(index),
                             key,
                             &mut create_us,
+                            &mut created_count,
                             &mut created,
                         );
                         (
@@ -2416,21 +2536,25 @@ impl HostHeap {
                 {
                     if let Some(tpl) = &templates[kidx] {
                         from_template += 1;
-                        copy_dsts.push(self.cpu(index));
-                        copy_srcs.push(tpl.src);
+                        copies.push_one(self.cpu(index), tpl.src);
                         (tpl.kept.clone(), tpl.mark)
                     } else if next_template < st.count {
                         let t = next_template;
                         next_template += 1;
-                        let (k, m) =
-                            make_marked(view, st.cpu(t), key, &mut create_us, &mut created);
+                        let (k, m) = make_marked(
+                            view,
+                            st.cpu(t),
+                            key,
+                            &mut create_us,
+                            &mut created_count,
+                            &mut created,
+                        );
                         let src = if k.is_none() && !self.sampler {
                             st.cpu(null_slot_index(false, Some(view)))
                         } else {
                             st.cpu(t)
                         };
-                        copy_dsts.push(self.cpu(index));
-                        copy_srcs.push(src);
+                        copies.push_one(self.cpu(index), src);
                         templates[kidx] = Some(CachedTemplate {
                             src,
                             kept: k.clone(),
@@ -2439,23 +2563,33 @@ impl HostHeap {
                         });
                         (k, m)
                     } else {
-                        let (k, m) =
-                            make_marked(view, self.cpu(index), key, &mut create_us, &mut created);
+                        let (k, m) = make_marked(
+                            view,
+                            self.cpu(index),
+                            key,
+                            &mut create_us,
+                            &mut created_count,
+                            &mut created,
+                        );
                         if k.is_none() && !self.sampler {
                             let null_slot = null_slot_index(false, Some(view));
-                            copy_dsts.push(self.cpu(index));
-                            copy_srcs.push(st.cpu(null_slot));
+                            copies.push_one(self.cpu(index), st.cpu(null_slot));
                         }
                         (k, m)
                     }
                 } else {
-                    let (k, m) =
-                        make_marked(view, self.cpu(index), key, &mut create_us, &mut created);
+                    let (k, m) = make_marked(
+                        view,
+                        self.cpu(index),
+                        key,
+                        &mut create_us,
+                        &mut created_count,
+                        &mut created,
+                    );
                     if k.is_none() && !self.sampler {
                         if let (Some(_), Some(st)) = (host, staging) {
                             let null_slot = null_slot_index(false, Some(view));
-                            copy_dsts.push(self.cpu(index));
-                            copy_srcs.push(st.cpu(null_slot));
+                            copies.push_one(self.cpu(index), st.cpu(null_slot));
                         } else {
                             null_for(view, self.cpu(index));
                         }
@@ -2497,7 +2631,7 @@ impl HostHeap {
             lap(S::LoopUs, &mut clock);
             {
                 sync_stat(S::Unchanged, unchanged);
-                sync_stat(S::Created, created.len() as u64);
+                sync_stat(S::Created, created_count);
                 sync_stat(S::CreateUs, create_us);
                 sync_stat(S::FromTemplate, from_template);
                 sync_stat(S::Deferred, deferred);
@@ -2505,15 +2639,19 @@ impl HostHeap {
                 sync_stat(S::NulledZeros, nulled_zeros);
                 sync_stat(S::NulledRecords, nulled_records);
                 sync_stat(S::AsBefore, as_before);
-                if crate::descriptor::view_probe() {
+                if probe {
                     sync_stat(S::SeenBefore, crate::descriptor::seen_before(&created));
                 }
             }
             let copying = std::time::Instant::now();
-            if !copy_dsts.is_empty()
+            if !copies.dsts.is_empty()
                 && let (Some(h), Some(st)) = (host, staging)
             {
-                h.copy_descriptors(st.kind, &copy_dsts, &copy_srcs);
+                if copies.has_run {
+                    h.copy_descriptor_ranges(st.kind, &copies.dsts, &copies.srcs, &copies.counts);
+                } else {
+                    h.copy_descriptors(st.kind, &copies.dsts, &copies.srcs);
+                }
             }
 
             sync_stat(S::CopyUs, copying.elapsed().as_micros() as u64);
@@ -3741,6 +3879,15 @@ fn image_words(resource: &[u32; 14], desc: Option<&[u32; 10]>, unordered: bool) 
 /// The title memory a buffer shader or unordered access view reads: its
 /// address and length.
 pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
+    let (address, len, _) = buffer_range_and_align(view)?;
+    Some((address, len))
+}
+
+/// The title memory a buffer shader or unordered access view covers (address,
+/// length) and the host-copy byte alignment required by [`buffer_srv`] /
+/// [`buffer_uav`] (dword/16-byte aligned when lowered via [`raw_structured`],
+/// else element stride).
+fn buffer_range_and_align(view: &View) -> Option<(u64, u64, u64)> {
     let (base, words): (u64, &[u32; 10]) = match view {
         View::Shader(r, Some(desc)) => (
             crate::resource::buffer_bytes(*r as crate::object::This)?.0 as u64,
@@ -3752,11 +3899,11 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
         ),
         View::Unordered(r, _, Some(desc)) => {
             let base = crate::resource::buffer_bytes(*r as crate::object::This)?.0 as u64;
-            return unordered_range(base, desc);
+            return unordered_range_and_align(base, desc);
         }
         View::Placed(true, resource, desc) if resource[0] == 1 => {
             let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-            return unordered_range(base, desc[..10].try_into().ok()?);
+            return unordered_range_and_align(base, desc[..10].try_into().ok()?);
         }
         _ => return None,
     };
@@ -3764,30 +3911,40 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { desc.Anonymous.Buffer };
+    let align = raw_structured_srv_align(
+        u64::from(buffer.StructureByteStride),
+        buffer.NumElements,
+        desc.Format.0,
+    )
+    .map_or_else(|| element.max(1), |(a, _)| a);
     Some((
         base + buffer.FirstElement * element,
         u64::from(buffer.NumElements) * element,
+        align,
     ))
 }
 
 /// The host copy a buffer view's bytes are in (the one its host view
 /// reads, [`crate::shadow::for_view`]) and the view's title range.
 pub(crate) fn view_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
-    let (address, len) = buffer_range(view)?;
-    let (shadow, _) = crate::shadow::for_view(address, len, u64::from(view_stride(view)))?;
+    let (address, len, align) = buffer_range_and_align(view)?;
+    let (shadow, _) = crate::shadow::for_view(address, len, align)?;
     Some((shadow, address, len))
 }
 
-/// [`buffer_range`] of an unordered access view of memory at `base`.
-fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
+/// [`buffer_range_and_align`] of an unordered access view of memory at `base`.
+fn unordered_range_and_align(base: u64, words: &[u32; 10]) -> Option<(u64, u64, u64)> {
     let desc = uav_desc(words);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { desc.Anonymous.Buffer };
     let raw = buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
     let element = buffer_element(buffer.StructureByteStride, raw, desc.Format.0)?;
+    let align = raw_structured_uav_align(u64::from(buffer.StructureByteStride), buffer.NumElements)
+        .map_or_else(|| element.max(1), |(a, _)| a);
     Some((
         base + buffer.FirstElement * element,
         u64::from(buffer.NumElements) * element,
+        align,
     ))
 }
 
@@ -3807,6 +3964,8 @@ enum HeldSource {
         std::sync::Arc<crate::shadow::Widened>,
         std::sync::Arc<crate::shadow::Shadow>,
     ),
+    /// A shared host buffer view (never evicted as a texture by `HostHeap::evict`).
+    Buffer,
 }
 
 /// What a slot made by [`make`] holds, if anything.
@@ -4141,79 +4300,130 @@ fn buffer_srv(
         once!(len, "buffer view of elements without a size");
         return None;
     }
+    let stride = u64::from(buffer.StructureByteStride);
+    let raw_struct = raw_structured_srv_align(stride, buffer.NumElements, desc.Format.0);
     // The copy its own bytes are in, its first element counted from there.
+    // When `raw_structured` lowers this structured SRV to a raw `R32_TYPELESS`
+    // view, only dword (Wine) or 16-byte (native) offset alignment is needed,
+    // letting views inside an enclosing zero-copy aliased heap avoid creating
+    // separate `exact()` shadow copies.
     let start = address + buffer.FirstElement * element;
-    let Some((shadow, own)) =
-        crate::shadow::for_view(start, u64::from(buffer.NumElements) * element, element)
-    else {
+    let bytes = u64::from(buffer.NumElements) * element;
+    let view_align = raw_struct.map_or(element, |(align, _)| align);
+    let Some((shadow, own)) = crate::shadow::for_view(start, bytes, view_align) else {
         #[cfg(feature = "diagnostics")]
         if REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
             tracing::info!(start = format_args!("{start:#x}"), len, element, count = buffer.NumElements, "refused buffer view: no host copy");
         }
         return None;
     };
-    buffer.FirstElement = shadow.offset(start) / element;
-    let (first, count) = (buffer.FirstElement, buffer.NumElements);
-    if !in_buffer(&shadow.buffer, first, count, element) {
-        #[cfg(feature = "diagnostics")]
-        if REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
-            tracing::info!(start = format_args!("{start:#x}"), first, count, element, "refused buffer view: empty or past its copy");
-        }
-        once!(first, count, element, "buffer view empty or past its host copy");
-        return None;
-    }
     let host = host()?;
-    if crate::under_wine()
-        && matches!(desc.Format.0, 6..=8)
-        && let Some(w) = widened_w(desc.Format.0)
-        && let Some(widened) = shadow.widened(start, u64::from(count) * 12, w)
-    {
-        desc.Format = widened_format(desc.Format.0).expect("a three-channel format");
-        buffer.FirstElement = 0;
-        buffer.NumElements = count;
-        let backend_desc = backend_srv(&desc)?;
-        host.create_srv(Some(&widened.buffer), Some(&backend_desc), at);
-        return Some(Some((
-            widened.buffer.clone(),
-            Some(HeldSource::Widened(widened, shadow.clone())),
-        )));
-    }
-    let stride = u64::from(buffer.StructureByteStride);
-    if stride > 0 && raw_structured() {
-        // Scalar and offset-only buffer reads emit `rawBufferLoad` on a raw
-        // handle (`victory_shader::emit`), which D3D12 leaves undefined on a
-        // structured SRV (NVIDIA treats the byte offset as an element index,
-        // hanging `WindNew` loops). NVIDIA, WARP and D3DMetal all read both
-        // raw handles and structured handles accurately from a raw view of the
-        // same bytes; under Wine/D3DMetal any dword-aligned start (`+8B` or
-        // `+680B`) works too, while native D3D12 requires 16-byte alignment.
-        let (byte, dwords) = (first * stride, u64::from(count) * stride / 4);
-        let align = if crate::shader_cache::under_wine() { 4 } else { 16 };
-        match u32::try_from(dwords) {
-            Ok(dwords) if byte.is_multiple_of(align) && stride.is_multiple_of(4) => {
-                desc.Format = DXGI_FORMAT_R32_TYPELESS;
-                desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
-                    FirstElement: byte / 4,
-                    NumElements: dwords,
-                    StructureByteStride: 0,
-                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-                };
+    if let Some((align, dwords)) = raw_struct {
+        let byte = shadow.offset(start);
+        if !byte.is_multiple_of(align) || !in_buffer(&shadow.buffer, byte / 4, dwords, 4) {
+            let (first, count, element) = (byte / 4, dwords, 4u64);
+            #[cfg(feature = "diagnostics")]
+            if REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+                tracing::info!(start = format_args!("{start:#x}"), first, count, element, "refused buffer view: empty or past its copy");
             }
-            _ => once!(byte, stride, "structured buffer view not made raw: unaligned"),
+            once!(first, count, element, "buffer view empty or past its host copy");
+            return None;
+        }
+        desc.Format = DXGI_FORMAT_R32_TYPELESS;
+        desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
+            FirstElement: byte / 4,
+            NumElements: dwords,
+            StructureByteStride: 0,
+            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+        };
+    } else {
+        buffer.FirstElement = shadow.offset(start) / element;
+        let (first, count) = (buffer.FirstElement, buffer.NumElements);
+        if !in_buffer(&shadow.buffer, first, count, element) {
+            #[cfg(feature = "diagnostics")]
+            if REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+                tracing::info!(start = format_args!("{start:#x}"), first, count, element, "refused buffer view: empty or past its copy");
+            }
+            once!(first, count, element, "buffer view empty or past its host copy");
+            return None;
+        }
+        if crate::under_wine()
+            && matches!(desc.Format.0, 6..=8)
+            && let Some(w) = widened_w(desc.Format.0)
+            && let Some(widened) = shadow.widened(start, u64::from(count) * 12, w)
+        {
+            desc.Format = widened_format(desc.Format.0).expect("a three-channel format");
+            buffer.FirstElement = 0;
+            buffer.NumElements = count;
+            let backend_desc = backend_srv(&desc)?;
+            host.create_srv(Some(&widened.buffer), Some(&backend_desc), at);
+            return Some(Some((
+                widened.buffer.clone(),
+                Some(HeldSource::Widened(widened, shadow.clone())),
+            )));
+        }
+        if stride > 0 && raw_structured() {
+            let byte = first * stride;
+            once!(byte, stride, "structured buffer view not made raw: unaligned");
         }
     }
     let backend_desc = backend_srv(&desc)?;
     host.create_srv(Some(&shadow.buffer), Some(&backend_desc), at);
     Some(Some((
         shadow.buffer.clone(),
-        own.then(|| HeldSource::Shadow(shadow)),
+        Some(if own {
+            HeldSource::Shadow(shadow)
+        } else {
+            HeldSource::Buffer
+        }),
     )))
 }
 
-/// Whether structured buffer views are made raw ([`buffer_srv`]): under Wine
-/// (D3DMetal) and on NVIDIA hosts, both of which serve structured-handle and
-/// raw-handle `rawBufferLoad`s from a raw view of the same bytes.
-/// `VICTORY_RAW_STRUCTURED=0` or `=1` overrides.
+/// Alignment and dword count when a structured SRV will be lowered to a raw
+/// `R32_TYPELESS` view ([`raw_structured`]): scalar and offset-only buffer
+/// reads emit `rawBufferLoad` on a raw handle (`victory_shader::emit`), which
+/// D3D12 leaves undefined on a structured SRV (NVIDIA treats the byte offset as
+/// an element index, hanging `WindNew` loops). NVIDIA, WARP and D3DMetal/Metal
+/// all read both raw handles and structured handles accurately from a raw view
+/// of the same bytes; under Wine any dword-aligned start (`+8B` or `+680B`)
+/// works, while native D3D12 requires 16-byte alignment.
+fn raw_structured_srv_align(stride: u64, count: u32, format: i32) -> Option<(u64, u32)> {
+    if stride == 0
+        || !raw_structured()
+        || !stride.is_multiple_of(4)
+        || (crate::under_wine() && matches!(format, 6..=8))
+    {
+        return None;
+    }
+    let bytes = u64::from(count).checked_mul(stride)?;
+    let dwords = u32::try_from(bytes / 4).ok()?;
+    let align = if crate::shader_cache::under_wine() { 4 } else { 16 };
+    Some((align, dwords))
+}
+
+/// Alignment and dword count when a structured UAV will be lowered to a raw
+/// `R32_TYPELESS` view under Wine (`victory-d3d12` / D3DMetal both serve
+/// structured-handle and raw-handle loads, stores, and atomics from a raw UAV
+/// of the same bytes, with 4-byte offset alignment, avoiding `exact()` shadow
+/// copies and marked copy-backs inside zero-copy aliased heaps).
+fn raw_structured_uav_align(stride: u64, count: u32) -> Option<(u64, u32)> {
+    if stride == 0
+        || !crate::shader_cache::under_wine()
+        || !raw_structured()
+        || !stride.is_multiple_of(4)
+    {
+        return None;
+    }
+    let bytes = u64::from(count).checked_mul(stride)?;
+    let dwords = u32::try_from(bytes / 4).ok()?;
+    Some((4, dwords))
+}
+
+/// Whether structured buffer views are made raw ([`buffer_srv`], and under
+/// Wine [`buffer_uav`]): under Wine (D3DMetal / native Metal) and on NVIDIA
+/// hosts, both of which serve structured-handle and raw-handle `rawBufferLoad`s
+/// from a raw view of the same bytes. `VICTORY_RAW_STRUCTURED=0` or `=1`
+/// overrides.
 fn raw_structured() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -4270,20 +4480,41 @@ fn buffer_uav(
         once!(format, "three-channel typed unordered buffer view under Wine");
         return None;
     }
+    let stride = u64::from(buffer.StructureByteStride);
+    let raw_struct = raw_structured_uav_align(stride, buffer.NumElements);
     let start = address + buffer.FirstElement * element;
-    let (shadow, own) = crate::shadow::for_view(start, u64::from(buffer.NumElements) * element, element)?;
+    let bytes = u64::from(buffer.NumElements) * element;
+    let view_align = raw_struct.map_or(element, |(align, _)| align);
+    let (shadow, own) = crate::shadow::for_view(start, bytes, view_align)?;
     // SAFETY: a live buffer.
     let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
         once!("unordered access to a buffer whose host copy shaders cannot write");
         return None;
     }
-    buffer.FirstElement = shadow.offset(start) / element;
-    buffer.CounterOffsetInBytes = 0;
-    let (first, count) = (buffer.FirstElement, buffer.NumElements);
-    if !in_buffer(&shadow.buffer, first, count, element) {
-        once!(first, count, element, "unordered buffer view empty or past its host copy");
-        return None;
+    if let Some((align, dwords)) = raw_struct {
+        let byte = shadow.offset(start);
+        if !byte.is_multiple_of(align) || !in_buffer(&shadow.buffer, byte / 4, dwords, 4) {
+            let (first, count, element) = (byte / 4, dwords, 4u64);
+            once!(first, count, element, "unordered buffer view empty or past its host copy");
+            return None;
+        }
+        desc.Format = DXGI_FORMAT_R32_TYPELESS;
+        desc.Anonymous.Buffer = D3D12_BUFFER_UAV {
+            FirstElement: byte / 4,
+            NumElements: dwords,
+            StructureByteStride: 0,
+            CounterOffsetInBytes: 0,
+            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+        };
+    } else {
+        buffer.FirstElement = shadow.offset(start) / element;
+        buffer.CounterOffsetInBytes = 0;
+        let (first, count) = (buffer.FirstElement, buffer.NumElements);
+        if !in_buffer(&shadow.buffer, first, count, element) {
+            once!(first, count, element, "unordered buffer view empty or past its host copy");
+            return None;
+        }
     }
     let host = host()?;
     if typed_three_channel {
@@ -4307,7 +4538,11 @@ fn buffer_uav(
     MARK.with(|m| m.set(shadow.mark_entry(start)));
     Some(Some((
         shadow.buffer.clone(),
-        own.then(|| HeldSource::Shadow(shadow)),
+        Some(if own {
+            HeldSource::Shadow(shadow)
+        } else {
+            HeldSource::Buffer
+        }),
     )))
 }
 
@@ -5655,6 +5890,132 @@ mod tests {
             "a's slots nulled, b's kept"
         );
         assert_eq!(held[1], held[0], "the same with the index");
+    }
+
+    #[test]
+    fn evict_index_skips_buffer_and_dynamic_slots_while_evicting_textures() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let make_buf = || {
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: plain committed buffer for test handle identity.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: 256,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut buffer,
+                    )
+                    .unwrap();
+            }
+            buffer.unwrap()
+        };
+        let (tex_like, buf_like) = (make_buf(), make_buf());
+        let raw = |r: &ID3D12Resource| windows::core::Interface::as_raw(r) as usize;
+        TEST_EVICT_INDEX.with(|i| i.set(Some(true)));
+        let heap = HostHeap::new(false, 16);
+        TEST_EVICT_INDEX.with(|i| i.set(None));
+        let Some(heap) = heap else {
+            return;
+        };
+        let mut retired = Vec::new();
+        heap.keep_batch(
+            vec![
+                (1, Some((tex_like.clone(), None))),
+                (2, Some((buf_like.clone(), Some(HeldSource::Buffer)))),
+                (heap.count, Some((tex_like.clone(), None))),
+            ],
+            &mut retired,
+        );
+        {
+            let kept = heap.kept.lock().unwrap();
+            let by = kept.by.as_ref().expect("evict index enabled");
+            assert_eq!(by.slots(raw(&tex_like)), [1]);
+            assert!(
+                by.slots(raw(&buf_like)).is_empty(),
+                "shared buffer views must not populate SlotIndex"
+            );
+        }
+        heap.evict(&std::collections::HashSet::from([raw(&tex_like), raw(&buf_like)]));
+        let kept = heap.kept.lock().unwrap();
+        assert!(kept.get(1).is_none(), "evictable title slot is nulled");
+        assert!(
+            kept.get(2).is_some(),
+            "buffer view slot is never evicted as a texture"
+        );
+        assert!(
+            kept.get(heap.count as usize).is_some(),
+            "dynamic slot is not evicted"
+        );
+    }
+
+    #[test]
+    fn mirror_synced_batch_coalesces_long_null_runs_across_staging_chunk_boundary() {
+        const COUNT: u32 = STAGING_NULL_RUN * 2 + 22;
+        let Some(heap) = HostHeap::new(false, COUNT + 16) else {
+            return;
+        };
+        let ring = private_memory(65_536);
+        let ring_at = ring.as_ptr() as u64;
+        let _ = crate::shadow::find(ring_at, 65_536);
+        let mut rec = [0u32; 8];
+        let desc = [ring_at as u32, (ring_at >> 32) as u32, 256, 0];
+        crate::descriptor::create_cbv(std::ptr::null(), &desc, rec.as_mut_ptr() as u64);
+        let valid = [rec[0], rec[1], rec[2]];
+
+        let mem = private_memory((COUNT as usize + 16) * 32);
+        let start = mem.as_ptr() as u64;
+        let write_rec = |mem: &mut [u8], i: u32, r: [u32; 3]| {
+            for (k, w) in r.iter().enumerate() {
+                mem[i as usize * 32 + 4 * k..i as usize * 32 + 4 * k + 4]
+                    .copy_from_slice(&w.to_le_bytes());
+            }
+        };
+        for i in 0..COUNT + 2 {
+            write_rec(mem, i, valid);
+        }
+        let mut gathered = Vec::new();
+        heap.sync_slots_bytes_gathered(0, COUNT + 2, start, 32, start, mem, &mut gathered);
+        heap.make_gathered(&mut gathered, start, 32);
+        for i in 0..COUNT + 2 {
+            assert!(heap.made(i), "slot {i} should be populated");
+        }
+
+        // Overwrite a contiguous run spanning > 2 * STAGING_NULL_RUN slots with
+        // foreign bytes while keeping bookend slots valid.
+        for i in 1..=COUNT {
+            write_rec(mem, i, [0xDEAD_BEEF, i, 1]);
+        }
+        heap.sync_slots_bytes_gathered(0, COUNT + 2, start, 32, start, mem, &mut gathered);
+        assert_eq!(gathered.len(), COUNT as usize);
+        heap.make_gathered(&mut gathered, start, 32);
+
+        assert!(heap.made(0), "leading bookend stays valid");
+        assert!(heap.made(COUNT + 1), "trailing bookend stays valid");
+        for i in 1..=COUNT {
+            assert!(!heap.made(i), "slot {i} must be cleared");
+            assert!(!heap.kept(i), "slot {i} must release its held resource");
+            assert_eq!(heap.viewed.range_at(i), None, "slot {i} must clear bindless");
+        }
     }
 
     #[test]
@@ -7782,5 +8143,380 @@ void main(uint3 id : SV_DispatchThreadID) {
             0x2000_0000 + 170 + 343, // MUBUF structured [2] + 12
         ];
         assert_eq!(got, expected);
+    }
+
+    /// End-to-end test that structured SRVs and (under Wine) structured UAVs
+    /// placed at a 256-byte-aligned offset that is NOT a multiple of their
+    /// `StructureByteStride` (`680`) reuse the parent buffer's host shadow
+    /// without allocating an `exact()` copy (`buffer_srv`, `buffer_uav`,
+    /// `quick::resolve_buffer`, and `view_copy` all agree), and that raw loads,
+    /// structured loads, raw stores, structured stores, and structured atomics
+    /// all read and write the exact expected offsets inside the parent buffer.
+    #[test]
+    fn structured_srv_and_uav_at_unaligned_stride_offset_reuse_parent_shadow() {
+        use crate::pipeline::{Shader, Translated, host::HostPipeline};
+        use victory_shader::native::{ComputeIo, StageIo};
+        use victory_shader::{
+            Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource,
+            emit, io, ir, resource, structure,
+        };
+        use windows::core::Interface;
+
+        let Some(host) = host() else {
+            return;
+        };
+        let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL_6_6,
+        };
+        // SAFETY: valid feature support query.
+        let ok = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_SHADER_MODEL,
+                (&raw mut sm).cast(),
+                size_of_val(&sm) as u32,
+            )
+        };
+        if ok.is_err() || sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
+            return;
+        }
+
+        // Shader: reads SRV (stride 680) via raw MUBUF @ 0xC4, SMEM @ 0xC4,
+        // and structured [2]+12; writes UAV (stride 680) via raw MUBUF @ 0xC4,
+        // raw MUBUF @ 0xC8 (SMEM value), structured [2]+12, and structured
+        // buffer_atomic_add(+7) at [1]+8.
+        let code_words: &[u32] = &[
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (SRV slot 0)
+            0xBE86_0301, // s_mov_b32 s6, s1
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0xF408_0303,
+            0xFA00_0000, // s_load_dwordx4 s[12:15], s[6:7], 0x0 (UAV slot 1)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF420_0404,
+            0xFA00_00C4, // s_buffer_load_dword s16, s[8:11], 0xC4
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E08_0210, // v_mov_b32 v4, s16
+            0xE030_00C4,
+            0x8002_0100, // buffer_load_dword v1, off, s[8:11], 0 offset:0xC4
+            0x7E04_0282, // v_mov_b32 v2, 2
+            0xE030_200C,
+            0x8002_0302, // buffer_load_dword v3, v2, s[8:11], 0 idxen offset:12
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xE070_00C4,
+            0x8003_0100, // buffer_store_dword v1, off, s[12:15], 0 offset:0xC4
+            0xE070_00C8,
+            0x8003_0400, // buffer_store_dword v4, off, s[12:15], 0 offset:0xC8
+            0xE070_200C,
+            0x8003_0302, // buffer_store_dword v3, v2, s[12:15], 0 idxen offset:12
+            0x7E0A_0287, // v_mov_b32 v5, 7
+            0x7E0C_0281, // v_mov_b32 v6, 1
+            0xE0C8_2008,
+            0x8003_0506, // buffer_atomic_add v5, v6, s[12:15], 0 idxen offset:8
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: (0..2)
+                .map(|slot| RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: slot,
+                    slot,
+                })
+                .collect(),
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 680,
+                    dwords: 4,
+                    user_data: 0,
+                    slot: 0,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 680,
+                    dwords: 4,
+                    user_data: 1,
+                    slot: 1,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 2 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: code_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let mut container = vec![0; 32];
+        container[..4].copy_from_slice(b"DXBC");
+        container[20..24].copy_from_slice(&1u32.to_le_bytes());
+        container[24..28].copy_from_slice(&32u32.to_le_bytes());
+        let c = Container::parse(&container).unwrap();
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let hs = emit::emit(&c, &native, &p, &st, &io, &res).unwrap();
+        let ud_spec = hs.user_data.clone();
+        let shader = Shader::for_test(
+            "compute",
+            Translated {
+                host: hs,
+                used: native.used,
+                used_written: Vec::new(),
+                write_unknown: true,
+                threads: None,
+            },
+        );
+        let Some(hp) = HostPipeline::new(&[shader], None, |_, _| {}) else {
+            panic!("synthetic structured-SRV/UAV pipeline");
+        };
+
+        // 16 KiB parent buffer; SRV starts at +256B and UAV starts at +4352B
+        // (both 256-byte aligned, neither a multiple of stride 680).
+        const BYTES_LEN: usize = 16384;
+        const SRV_OFF: usize = 256;
+        const UAV_OFF: usize = 4352;
+        const STRIDE: u32 = 680;
+        const COUNT: u32 = 4;
+        let mut backing: Vec<u32> = (0..(BYTES_LEN / 4) as u32)
+            .map(|i| 0x3000_0000 + i)
+            .collect();
+        let mem = backing.as_mut_ptr();
+        crate::shadow::register(mem as usize, mem as u64, BYTES_LEN as u64);
+        let parent_shadow =
+            crate::shadow::find(mem as u64, BYTES_LEN as u64).expect("registered parent shadow");
+
+        // Verify `view_copy` and `quick::resolve` agree with `buffer_srv`
+        // and `buffer_uav` on reusing `parent_shadow` (no `exact()` copy).
+        let srv_addr = mem as u64 + SRV_OFF as u64;
+        let uav_addr = mem as u64 + UAV_OFF as u64;
+        let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: COUNT,
+                    StructureByteStride: STRIDE,
+                    Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                },
+            },
+        };
+        let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: COUNT,
+                    StructureByteStride: STRIDE,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                },
+            },
+        };
+        let mut placed_srv_words = [0u32; 16];
+        // SAFETY: `D3D12_SHADER_RESOURCE_VIEW_DESC` is 40 bytes (10 `u32`s) of POD.
+        placed_srv_words[..10].copy_from_slice(&unsafe {
+            std::ptr::from_ref(&srv_desc).cast::<[u32; 10]>().read_unaligned()
+        });
+        placed_srv_words[10] = srv_addr as u32;
+        placed_srv_words[11] = (srv_addr >> 32) as u32;
+        let mut buf_res = [0u32; 14];
+        buf_res[0] = 1;
+        let srv_view = View::Placed(false, buf_res, placed_srv_words);
+
+        let mut placed_uav_words = [0u32; 16];
+        // SAFETY: `D3D12_UNORDERED_ACCESS_VIEW_DESC` is 40 bytes (10 `u32`s) of POD.
+        placed_uav_words[..10].copy_from_slice(&unsafe {
+            std::ptr::from_ref(&uav_desc).cast::<[u32; 10]>().read_unaligned()
+        });
+        placed_uav_words[10] = uav_addr as u32;
+        placed_uav_words[11] = (uav_addr >> 32) as u32;
+        let uav_view = View::Placed(true, buf_res, placed_uav_words);
+
+        if raw_structured_srv_align(u64::from(STRIDE), COUNT, 0).is_some() {
+            let (vc_srv, addr, len) = view_copy(&srv_view).expect("view_copy srv");
+            assert_eq!((addr, len), (srv_addr, u64::from(COUNT) * u64::from(STRIDE)));
+            assert!(
+                std::sync::Arc::ptr_eq(&vc_srv, &parent_shadow),
+                "raw-lowered structured SRV view_copy must reuse parent shadow"
+            );
+            let quick_srv = quick::resolve(&srv_view).expect("quick::resolve");
+            assert!(quick_srv.held().is_none(), "quick::resolve must not allocate exact() copy");
+            assert_eq!(
+                quick_srv.buffer.as_raw(),
+                parent_shadow.buffer.as_raw(),
+                "quick::resolve must reuse parent shadow buffer"
+            );
+        }
+        if raw_structured_uav_align(u64::from(STRIDE), COUNT).is_some() {
+            let (vc_uav, addr, len) = view_copy(&uav_view).expect("view_copy uav");
+            assert_eq!((addr, len), (uav_addr, u64::from(COUNT) * u64::from(STRIDE)));
+            assert!(
+                std::sync::Arc::ptr_eq(&vc_uav, &parent_shadow),
+                "raw-lowered structured UAV view_copy must reuse parent shadow"
+            );
+        }
+
+        // SAFETY: shader-visible heap with 2 slots.
+        let d3d_heap: ID3D12DescriptorHeap = unsafe {
+            host.device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        // SAFETY: live descriptor heap.
+        let cpu = unsafe { d3d_heap.GetCPUDescriptorHandleForHeapStart() };
+        // SAFETY: plain device query.
+        let step = unsafe {
+            host.device
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        } as usize;
+
+        let srv_kept = buffer_srv(srv_addr, u64::from(COUNT) * u64::from(STRIDE), srv_desc, cpu)
+            .expect("buffer_srv succeeds")
+            .expect("holds shadow buffer");
+        if raw_structured_srv_align(u64::from(STRIDE), COUNT, 0).is_some() {
+            assert!(srv_kept.1.is_none(), "buffer_srv must not allocate exact() copy");
+            assert_eq!(srv_kept.0.as_raw(), parent_shadow.buffer.as_raw());
+        }
+
+        let uav_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: cpu.ptr + step,
+        };
+        let uav_kept = buffer_uav(uav_addr, u64::from(COUNT) * u64::from(STRIDE), uav_desc, uav_cpu)
+            .expect("buffer_uav succeeds")
+            .expect("holds uav buffer");
+        let uav_resource = uav_kept.0.clone();
+        let uav_reused_parent = raw_structured_uav_align(u64::from(STRIDE), COUNT).is_some();
+        if uav_reused_parent {
+            assert!(uav_kept.1.is_none(), "buffer_uav must not allocate exact() copy");
+            assert_eq!(uav_kept.0.as_raw(), parent_shadow.buffer.as_raw());
+        }
+
+        let list = host.new_list().unwrap();
+        parent_shadow.refresh(&list, mem as u64, BYTES_LEN as u64);
+        if let Some(HeldSource::Shadow(own_srv)) = &srv_kept.1 {
+            own_srv.refresh(&list, srv_addr, u64::from(COUNT) * u64::from(STRIDE));
+        }
+        if let Some(HeldSource::Shadow(own_uav)) = &uav_kept.1 {
+            own_uav.refresh(&list, uav_addr, u64::from(COUNT) * u64::from(STRIDE));
+        }
+
+        let mut ud = vec![0u32; hp.stages[0].user_data.map_or(1, |(_, n)| n as usize)];
+        for u in &ud_spec {
+            ud[u.index as usize] = 32 * u32::from(u.slot);
+        }
+        let (readback_src_off, readback_len) = match &uav_kept.1 {
+            Some(HeldSource::Shadow(own_uav)) => {
+                (own_uav.offset(uav_addr), u64::from(COUNT) * u64::from(STRIDE))
+            }
+            _ => (0, BYTES_LEN as u64),
+        };
+        let (readback, rb_ptr) = list.readback(host, readback_len).unwrap();
+        // SAFETY: open list with heap, root signature, constants, and PSO bound.
+        unsafe {
+            list.list.SetDescriptorHeaps(&[Some(d3d_heap.clone())]);
+            list.list.SetComputeRootSignature(&hp.root);
+            list.list
+                .SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+            list.list.SetPipelineState(&hp.pso);
+            list.list.Dispatch(1, 1, 1);
+            crate::backend::HostCommands::buffer_barrier(
+                &list,
+                &uav_resource,
+                crate::backend::BufferState::UnorderedAccess,
+                crate::backend::BufferState::CopySource,
+            );
+            list.list.CopyBufferRegion(
+                &readback,
+                0,
+                &uav_resource,
+                readback_src_off,
+                readback_len,
+            );
+        }
+        list.close();
+        host.execute(&[&list]);
+
+        // SAFETY: plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        // SAFETY: GPU execution finished; readback holds `readback_len / 4` dwords.
+        let got = unsafe { std::slice::from_raw_parts(rb_ptr.cast::<u32>(), (readback_len / 4) as usize) };
+        let base_dword = if uav_reused_parent { UAV_OFF / 4 } else { 0 };
+        let srv_base_dword = (SRV_OFF / 4) as u32;
+        let expect_raw_c4 = 0x3000_0000 + srv_base_dword + (0xC4 / 4);
+        let expect_struct_2_12 = 0x3000_0000 + srv_base_dword + (2 * STRIDE + 12) / 4;
+        let atomic_initial = 0x3000_0000 + (UAV_OFF as u32 + STRIDE + 8) / 4;
+
+        if uav_reused_parent {
+            // Raw-handle stores onto a structured UAV are only defined when
+            // `buffer_uav` lowered the structured UAV to a raw view (Wine).
+            assert_eq!(got[base_dword + (0xC4 / 4)], expect_raw_c4, "MUBUF raw store @ +0xC4");
+            assert_eq!(got[base_dword + (0xC8 / 4)], expect_raw_c4, "SMEM raw value stored @ +0xC8");
+        }
+        assert_eq!(
+            got[base_dword + ((2 * STRIDE + 12) / 4) as usize],
+            expect_struct_2_12,
+            "MUBUF structured store @ [2]+12"
+        );
+        assert_eq!(
+            got[base_dword + ((STRIDE + 8) / 4) as usize],
+            atomic_initial + 7,
+            "MUBUF structured atomic_add @ [1]+8"
+        );
+        if uav_reused_parent {
+            // Confirm untouched sentinel before UAV range was not corrupted.
+            assert_eq!(got[base_dword - 1], 0x3000_0000 + (base_dword - 1) as u32);
+        }
+
+        drop((srv_kept, uav_kept, uav_resource, parent_shadow));
+        crate::shadow::unregister(mem as usize, mem as u64);
+        drop(backing);
+    }
+
+    #[test]
+    fn raw_structured_alignment_rejects_unaligned_stride_overflow_and_three_channel_format() {
+        assert_eq!(raw_structured_srv_align(0, 4, 0), None);
+        assert_eq!(raw_structured_srv_align(6, 4, 0), None);
+        assert_eq!(raw_structured_srv_align(680, u32::MAX, 0), None);
+        assert_eq!(raw_structured_uav_align(0, 4), None);
+        assert_eq!(raw_structured_uav_align(6, 4), None);
+        assert_eq!(raw_structured_uav_align(680, u32::MAX), None);
+        if crate::under_wine() {
+            assert_eq!(raw_structured_srv_align(12, 4, 6), None);
+            assert_eq!(raw_structured_srv_align(12, 4, 7), None);
+            assert_eq!(raw_structured_srv_align(12, 4, 8), None);
+        }
+        if raw_structured() {
+            let expected_align = if crate::shader_cache::under_wine() { 4 } else { 16 };
+            assert_eq!(raw_structured_srv_align(680, 4, 0), Some((expected_align, 680)));
+            if crate::shader_cache::under_wine() {
+                assert_eq!(raw_structured_uav_align(680, 4), Some((4, 680)));
+            } else {
+                assert_eq!(raw_structured_uav_align(680, 4), None);
+            }
+        } else {
+            assert_eq!(raw_structured_srv_align(680, 4, 0), None);
+            assert_eq!(raw_structured_uav_align(680, 4), None);
+        }
     }
 }

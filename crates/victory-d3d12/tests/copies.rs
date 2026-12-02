@@ -659,3 +659,192 @@ fn r32_uint_bits_copied_into_rgb9e5_come_back_as_they_were() {
         );
     }
 }
+
+/// A 3-D texture in the default heap, in the copy-destination state.
+fn texture3d(
+    device: &ID3D12Device,
+    width: u32,
+    height: u32,
+    depth: u16,
+    mips: u16,
+    format: DXGI_FORMAT,
+) -> ID3D12Resource {
+    let mut r: Option<ID3D12Resource> = None;
+    // SAFETY: plain D3D12 call with descriptions that outlive it.
+    unsafe {
+        device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                    Width: u64::from(width),
+                    Height: height,
+                    DepthOrArraySize: depth,
+                    MipLevels: mips,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut r,
+            )
+            .expect("a 3D texture");
+    }
+    r.expect("a 3D texture")
+}
+
+/// `CopyTextureRegion` texture-to-texture with `pSrcBox = None` on a 3-D
+/// texture must copy all depth slices (`depth >> mip`, at least 1), not just
+/// `z = 0`.
+#[test]
+fn copy_texture_region_3d_without_box_copies_every_depth_slice() {
+    let Some(device) = device() else {
+        eprintln!("no Metal device (winemetal not installed): skipped");
+        return;
+    };
+    const W: u32 = 8;
+    const H: u32 = 4;
+    const D: u32 = 4;
+    const MIPS: u16 = 2;
+    const PITCH: u32 = 256;
+
+    let mip_dims = |m: u32| ((W >> m).max(1), (H >> m).max(1), (D >> m).max(1));
+    let mip0_bytes = u64::from(PITCH) * u64::from(H) * u64::from(D);
+    let mip1_bytes = u64::from(PITCH) * u64::from(H >> 1) * u64::from(D >> 1);
+    let total_bytes = mip0_bytes + mip1_bytes;
+    let mip_offset = |m: u32| if m == 0 { 0 } else { mip0_bytes };
+
+    let src_val = |m: u32, z: u32, y: u32, x: u32| -> u32 {
+        0xA000_0000 | (m << 20) | (z << 12) | (y << 6) | x
+    };
+    let sentinel = |m: u32, z: u32, y: u32, x: u32| -> u32 {
+        0xDEAD_0000 | (m << 12) | (z << 8) | (y << 4) | x
+    };
+
+    let up_src = buffer(
+        &device,
+        D3D12_HEAP_TYPE_UPLOAD,
+        total_bytes,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+    );
+    let up_dst_init = buffer(
+        &device,
+        D3D12_HEAP_TYPE_UPLOAD,
+        total_bytes,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+    );
+    let back = buffer(
+        &device,
+        D3D12_HEAP_TYPE_READBACK,
+        total_bytes,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+
+    // SAFETY: mapped upload buffers; writes stay inside `total_bytes`.
+    unsafe {
+        let mut ps = std::ptr::null_mut();
+        let mut pd = std::ptr::null_mut();
+        up_src.Map(0, None, Some(&mut ps)).expect("mapped src");
+        up_dst_init
+            .Map(0, None, Some(&mut pd))
+            .expect("mapped dst init");
+        for m in 0..u32::from(MIPS) {
+            let (mw, mh, md) = mip_dims(m);
+            let base = mip_offset(m) as usize;
+            let slice_bytes = (PITCH * mh) as usize;
+            for z in 0..md {
+                for y in 0..mh {
+                    for x in 0..mw {
+                        let off = base + (z as usize) * slice_bytes + (y * PITCH + x * 4) as usize;
+                        ps.cast::<u8>()
+                            .add(off)
+                            .cast::<u32>()
+                            .write_unaligned(src_val(m, z, y, x));
+                        pd.cast::<u8>()
+                            .add(off)
+                            .cast::<u32>()
+                            .write_unaligned(sentinel(m, z, y, x));
+                    }
+                }
+            }
+        }
+        up_src.Unmap(0, None);
+        up_dst_init.Unmap(0, None);
+    }
+
+    let src = texture3d(&device, W, H, D as u16, MIPS, DXGI_FORMAT_R32_UINT);
+    let dst = texture3d(&device, W, H, D as u16, MIPS, DXGI_FORMAT_R32_UINT);
+    let fp = |m: u32| {
+        let (mw, mh, md) = mip_dims(m);
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: mip_offset(m),
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: DXGI_FORMAT_R32_UINT,
+                Width: mw,
+                Height: mh,
+                Depth: md,
+                RowPitch: PITCH,
+            },
+        }
+    };
+
+    run(&device, |list| {
+        // SAFETY: open command list and live resources.
+        unsafe {
+            for m in 0..u32::from(MIPS) {
+                list.CopyTextureRegion(&sub(&src, m), 0, 0, 0, &placed(&up_src, fp(m)), None);
+                list.CopyTextureRegion(&sub(&dst, m), 0, 0, 0, &placed(&up_dst_init, fp(m)), None);
+            }
+            list.ResourceBarrier(&[transition(
+                &src,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            // Texture -> texture copy without pSrcBox: must copy all depth slices.
+            for m in 0..u32::from(MIPS) {
+                list.CopyTextureRegion(&sub(&dst, m), 0, 0, 0, &sub(&src, m), None);
+            }
+            list.ResourceBarrier(&[transition(
+                &dst,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            for m in 0..u32::from(MIPS) {
+                list.CopyTextureRegion(&placed(&back, fp(m)), 0, 0, 0, &sub(&dst, m), None);
+            }
+        }
+    });
+
+    // SAFETY: mapped readback buffer after GPU fence completion.
+    unsafe {
+        let mut p = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut p)).expect("mapped readback");
+        for m in 0..u32::from(MIPS) {
+            let (mw, mh, md) = mip_dims(m);
+            let base = mip_offset(m) as usize;
+            let slice_bytes = (PITCH * mh) as usize;
+            for z in 0..md {
+                for y in 0..mh {
+                    for x in 0..mw {
+                        let off = base + (z as usize) * slice_bytes + (y * PITCH + x * 4) as usize;
+                        let got = p.cast::<u8>().add(off).cast::<u32>().read_unaligned();
+                        let want = src_val(m, z, y, x);
+                        assert_eq!(
+                            got, want,
+                            "mip {m} texel ({x},{y},{z}) mismatch (got {got:#010x}, want {want:#010x})"
+                        );
+                    }
+                }
+            }
+        }
+        back.Unmap(0, None);
+    }
+}

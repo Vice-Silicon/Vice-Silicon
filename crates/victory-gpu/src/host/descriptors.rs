@@ -367,6 +367,33 @@ impl HostDescriptors for Host {
         }
     }
 
+    fn copy_descriptor_ranges(
+        &self,
+        kind: DescriptorHeapKind,
+        dsts: &[D3D12_CPU_DESCRIPTOR_HANDLE],
+        srcs: &[D3D12_CPU_DESCRIPTOR_HANDLE],
+        counts: &[u32],
+    ) {
+        if dsts.is_empty() {
+            return;
+        }
+        debug_assert_eq!(dsts.len(), srcs.len());
+        debug_assert_eq!(dsts.len(), counts.len());
+        let n = dsts.len().min(srcs.len()).min(counts.len()) as u32;
+        // SAFETY: callers provide valid CPU descriptor ranges of matching lengths and heap types.
+        unsafe {
+            self.device.CopyDescriptors(
+                n,
+                dsts.as_ptr(),
+                Some(counts.as_ptr()),
+                n,
+                srcs.as_ptr(),
+                Some(counts.as_ptr()),
+                d3d_heap_kind(kind),
+            );
+        }
+    }
+
     fn copy_descriptors_simple(
         &self,
         kind: DescriptorHeapKind,

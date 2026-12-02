@@ -1226,6 +1226,21 @@ pub(crate) trait HostDescriptors: Send + Sync {
         srcs: &[Self::CpuDescriptor],
     );
 
+    /// Copies contiguous descriptor ranges `(dsts[i], srcs[i], counts[i])`.
+    fn copy_descriptor_ranges(
+        &self,
+        kind: DescriptorHeapKind,
+        dsts: &[Self::CpuDescriptor],
+        srcs: &[Self::CpuDescriptor],
+        counts: &[u32],
+    ) {
+        for ((&dst, &src), &count) in dsts.iter().zip(srcs).zip(counts) {
+            if count > 0 {
+                self.copy_descriptors_simple(kind, count, dst, src);
+            }
+        }
+    }
+
     /// Copies `count` contiguous descriptor slots starting at `src_start` into
     /// `dst_start`.
     fn copy_descriptors_simple(
