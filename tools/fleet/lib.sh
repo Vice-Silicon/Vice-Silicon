@@ -425,7 +425,7 @@ time_limit_hours() { # DEFAULT
     jq -rs --argjson d "$1" '
         sort as $s | ($s | length) as $n
         | if $n < 3 then $d
-          else ($s[[($n * 0.9 | floor), $n - 1] | min] * 3 / 3600 | ceil)
+          else ($s[[($n * 0.9 | ceil) - 1, $n - 1] | min] * 3 / 3600 | ceil)
                | if . < 2 then 2 elif . > 12 then 12 else . end end'
 }
 
