@@ -4407,6 +4407,38 @@ pub(crate) fn near(va: u64) -> String {
     text
 }
 
+/// A refresh batch of `work`'s copies is about to run (`flush_work_now`):
+/// counted by kind (`VICTORY_REFRESH_KINDS`, `crate::refresh_kinds`).
+pub(crate) fn note_refresh_batch(work: &[(Arc<Shadow>, crate::ranges::Ranges)]) {
+    use crate::refresh_kinds::{Kind, Refresh};
+    if !crate::refresh_kinds::on() {
+        return;
+    }
+    let items: Vec<Refresh> = {
+        let windows = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        work.iter()
+            .map(|(s, ranges)| {
+                let loose = windows
+                    .get(&(s.start, s.len))
+                    .is_some_and(|w| Arc::ptr_eq(w, s));
+                Refresh {
+                    kind: if s.aliased {
+                        Kind::Aliased
+                    } else if loose {
+                        Kind::Loose
+                    } else {
+                        Kind::Buffer
+                    },
+                    start: s.start,
+                    end: s.start + s.len,
+                    bytes: ranges.iter().map(|(from, to)| (to - from) as u64).sum(),
+                }
+            })
+            .collect()
+    };
+    crate::refresh_kinds::record(&items);
+}
+
 #[cfg(test)]
 mod arena_tests;
 #[cfg(test)]

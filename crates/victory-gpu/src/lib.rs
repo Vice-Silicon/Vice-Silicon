@@ -128,6 +128,8 @@ pub mod replay;
 pub mod resource;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
+mod refresh_kinds;
+#[cfg(any(windows, test))]
 mod rewritten;
 pub mod root;
 #[cfg(windows)]
