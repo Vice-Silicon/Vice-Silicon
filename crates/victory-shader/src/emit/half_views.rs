@@ -166,13 +166,6 @@ impl<'a> Lower<'a> {
             .then(|| (rp.slot, a.offset / 4 + u32::from(*first)))
     }
 
-    /// The byte stride of the buffer view at heap index `index`, from the
-    /// view-stride table (`t`[`VIEW_STRIDES`]).
-    pub(super) fn stride_at(&mut self, index: V) -> V {
-        let word = self.view_word(index);
-        self.stride_from_word(word)
-    }
-
     /// Extracts the byte stride from a loaded `VIEW_STRIDES` dword.
     pub(super) fn stride_from_word(&mut self, word: V) -> V {
         let bits = self.s.m.i32(Self::stride_bits());

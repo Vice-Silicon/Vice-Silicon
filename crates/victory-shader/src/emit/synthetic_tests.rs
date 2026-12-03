@@ -1520,21 +1520,6 @@ fn branch_and_phi_compute_survives_local_cse_on_gpu() {
     // block, a divergent if/else diamond producing phis, and post-merge raw
     // UAV output. Exercises bounded local CSE end-to-end through DXIL,
     // reflection, Metal/D3DMetal, and WARP.
-/// Scalar `i32` identity folding (`+ 0`, `| 0`) and inverse `i32 <-> f32`
-/// bitcast elimination preserve raw bit patterns (`+0`, `-0`, NaN with
-/// payload, `±Inf`, and subnormals) on Metal both outside and inside a
-/// lane-guarded store.
-#[test]
-fn scalar_fold_and_inverse_bitcast_preserve_special_float_bits_on_metal() {
-    use victory_metal::{
-        CommandBufferStatus, Compute, DescriptorEntry, Msc, STORAGE_SHARED, USAGE_READ,
-        USAGE_WRITE, Winemetal, bind,
-    };
-    use windows::Win32::Graphics::Direct3D12::*;
-    let (Some(wm), Some(msc)) = (Winemetal::get(), Msc::get()) else {
-        eprintln!("winemetal or victorymsc is not installed: skipped");
-        return;
-    };
     let words = [
         0xBE84_0300, // s_mov_b32 s4, s0
         0xBE85_0380, // s_mov_b32 s5, 0
@@ -1543,7 +1528,6 @@ fn scalar_fold_and_inverse_bitcast_preserve_special_float_bits_on_metal() {
         0xF408_0A02,
         0xFA00_0040, // s_load_dwordx4 s[40:43], s[4:5], 0x40
         0x3420_0084, // v_lshlrev_b32 v16, 4, v0
-        0x1628_00B0, // v_mul_u32_u24 v20, 48, v0
         0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
         0xE038_1000,
         0x8005_0C10, // buffer_load_dwordx4 v[12:15], v16, s[20:23], 0 offen
@@ -1640,6 +1624,36 @@ fn scalar_fold_and_inverse_bitcast_preserve_special_float_bits_on_metal() {
         ran += 1;
     }
     assert!(ran > 0, "no device");
+}
+
+/// Scalar `i32` identity folding (`+ 0`, `| 0`) and inverse `i32 <-> f32`
+/// bitcast elimination preserve raw bit patterns (`+0`, `-0`, NaN with
+/// payload, `±Inf`, and subnormals) on Metal both outside and inside a
+/// lane-guarded store.
+#[test]
+fn scalar_fold_and_inverse_bitcast_preserve_special_float_bits_on_metal() {
+    use victory_metal::{
+        CommandBufferStatus, Compute, DescriptorEntry, Msc, STORAGE_SHARED, USAGE_READ,
+        USAGE_WRITE, Winemetal, bind,
+    };
+    use windows::Win32::Graphics::Direct3D12::*;
+    let (Some(wm), Some(msc)) = (Winemetal::get(), Msc::get()) else {
+        eprintln!("winemetal or victorymsc is not installed: skipped");
+        return;
+    };
+    let words = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0502,
+        0xFA00_0020, // s_load_dwordx4 s[20:23], s[4:5], 0x20
+        0xF408_0A02,
+        0xFA00_0040, // s_load_dwordx4 s[40:43], s[4:5], 0x40
+        0x3420_0084, // v_lshlrev_b32 v16, 4, v0
+        0x1628_00B0, // v_mul_u32_u24 v20, 48, v0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE038_1000,
+        0x8005_0C10, // buffer_load_dwordx4 v[12:15], v16, s[20:23], 0 offen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
         // Exercise i32 identity folding before inverse f32<->i32 bitcast stores:
         0x4A18_1880, // v_add_nc_u32 v12, 0, v12
         0x381A_1A80, // v_or_b32 v13, 0, v13

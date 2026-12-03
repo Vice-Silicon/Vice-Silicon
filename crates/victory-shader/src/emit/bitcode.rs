@@ -2007,12 +2007,6 @@ mod tests {
         let src = m.function("dx.op.src_i32", src_ty, Some(Attr::ReadOnly), false);
         let pure_ty = m.func_ty(i32t, vec![i32t]);
         let pure = m.function("dx.op.pure", pure_ty, Some(Attr::ReadNone), false);
-    fn i32_identities_constant_select_and_inverse_bitcasts_fold() {
-        let (mut m, b, sink) = module(1);
-        let entry = b[0];
-        let (i32t, f32t, i16t, i1t, void) = (m.int(32), m.float(), m.int(16), m.int(1), m.void());
-        let src_ty = m.func_ty(i32t, vec![]);
-        let src = m.function("dx.op.src_i32", src_ty, Some(Attr::ReadOnly), false);
         let src_f_ty = m.func_ty(f32t, vec![]);
         let src_f = m.function("dx.op.src_f32", src_f_ty, Some(Attr::ReadOnly), false);
         let sink_f_ty = m.func_ty(void, vec![f32t]);
@@ -2110,6 +2104,62 @@ mod tests {
         assert_ne!(cross_cmp, entry_eq.unwrap(), "no cross-block Cmp CSE");
         let _ = m.call(next, sink, vec![cross_add]);
         m.terminate(next, Term::Ret);
+        let _ = m.write();
+    }
+
+    /// The written bytes are pinned (anew when the writer began to drop
+    /// unread values: the module's last call became one with effects).
+    #[test]
+    fn written_bytes_unchanged() {
+        for ((regs, stages, read), len, hash) in [
+            ((64, 64, 64), 38_956, 0xf0d5_9e83_b39d_a635),
+            ((128, 256, 32), 252_532, 0x5961_0d0b_12c3_4414),
+        ] {
+            let bytes = synthetic(regs, stages, read).write();
+            assert_eq!((bytes.len(), fnv(&bytes)), (len, hash), "{regs}x{stages}");
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark: cargo test --release -p victory-shader bitcode -- --ignored --nocapture"]
+    fn bench_write() {
+        for (regs, stages, read) in [(64, 64, 64), (128, 256, 32), (256, 512, 256)] {
+            let runs = 5;
+            let tb = std::time::Instant::now();
+            let mut m = Module::default();
+            for _ in 0..runs {
+                m = std::hint::black_box(synthetic(regs, stages, read));
+            }
+            let per_build = tb.elapsed() / runs;
+            let bytes = m.write();
+            let t = std::time::Instant::now();
+            for _ in 0..runs {
+                std::hint::black_box(m.write());
+            }
+            let per = t.elapsed() / runs;
+            println!(
+                "build+write {regs} regs x {stages} stages ({} insts): build {per_build:?}, write {per:?}, {} bytes, fnv {:#018x}",
+                m.insts.len(),
+                bytes.len(),
+                fnv(&bytes)
+            );
+        }
+    }
+    #[test]
+    fn i32_identities_constant_select_and_inverse_bitcasts_fold() {
+        let (mut m, b, sink) = module(1);
+        let entry = b[0];
+        let (i32t, f32t, i16t, i1t, void) = (m.int(32), m.float(), m.int(16), m.int(1), m.void());
+        let src_ty = m.func_ty(i32t, vec![]);
+        let src = m.function("dx.op.src_i32", src_ty, Some(Attr::ReadOnly), false);
+        let src_f_ty = m.func_ty(f32t, vec![]);
+        let src_f = m.function("dx.op.src_f32", src_f_ty, Some(Attr::ReadOnly), false);
+        let sink_f_ty = m.func_ty(void, vec![f32t]);
+        let sink_f = m.function("dx.op.sink_f32", sink_f_ty, Some(Attr::NoUnwind), false);
+
+        let x = m.call(entry, src, vec![]);
+        let y = m.call(entry, src, vec![]);
+        let xf = m.call(entry, src_f, vec![]);
         let (zero, ones, one) = (m.i32(0), m.i32(u32::MAX), m.i32(1));
 
         // i32 identity folding preserves the operand directly.
@@ -2185,44 +2235,5 @@ mod tests {
         assert!(!plan.live[i_xf_as_i as usize]);
         assert!(plan.live[i_shared_f as usize]);
         let _ = m.write();
-    }
-
-    /// The written bytes are pinned (anew when the writer began to drop
-    /// unread values: the module's last call became one with effects).
-    #[test]
-    fn written_bytes_unchanged() {
-        for ((regs, stages, read), len, hash) in [
-            ((64, 64, 64), 38_956, 0xf0d5_9e83_b39d_a635),
-            ((128, 256, 32), 252_532, 0x5961_0d0b_12c3_4414),
-        ] {
-            let bytes = synthetic(regs, stages, read).write();
-            assert_eq!((bytes.len(), fnv(&bytes)), (len, hash), "{regs}x{stages}");
-        }
-    }
-
-    #[test]
-    #[ignore = "benchmark: cargo test --release -p victory-shader bitcode -- --ignored --nocapture"]
-    fn bench_write() {
-        for (regs, stages, read) in [(64, 64, 64), (128, 256, 32), (256, 512, 256)] {
-            let runs = 5;
-            let tb = std::time::Instant::now();
-            let mut m = Module::default();
-            for _ in 0..runs {
-                m = std::hint::black_box(synthetic(regs, stages, read));
-            }
-            let per_build = tb.elapsed() / runs;
-            let bytes = m.write();
-            let t = std::time::Instant::now();
-            for _ in 0..runs {
-                std::hint::black_box(m.write());
-            }
-            let per = t.elapsed() / runs;
-            println!(
-                "build+write {regs} regs x {stages} stages ({} insts): build {per_build:?}, write {per:?}, {} bytes, fnv {:#018x}",
-                m.insts.len(),
-                bytes.len(),
-                fnv(&bytes)
-            );
-        }
     }
 }

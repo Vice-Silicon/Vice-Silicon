@@ -8611,6 +8611,9 @@ fn ds_permute_b32_rotation_in_halves_separates_halves_and_falls_back_on_partial_
             }
         }
     }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// Emits a `Shape::Half(Op::AddH)` reduction of `v3` into `s15` with identity
 /// `ident` (placed in `v8`) and high-half source lane `hi` (`0..64`). Includes
 /// `s_mov_b32 s18, 0` inside the section so `Lower::sections` keeps
