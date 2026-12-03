@@ -3448,6 +3448,48 @@ fn backend_sampler(desc: &D3D12_SAMPLER_DESC) -> SamplerDesc {
     }
 }
 
+/// The most detailed mip a texture view reads (diagnostics,
+/// `crate::resource::reach_census`): its `MostDetailedMip`, raised by its
+/// `ResourceMinLODClamp`; 0 for views without mips.
+#[cfg(feature = "diagnostics")]
+fn first_mip(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u32 {
+    // SAFETY: each arm reads only the union member matching `desc.ViewDimension`.
+    let (most, clamp) = unsafe {
+        match desc.ViewDimension {
+            D3D12_SRV_DIMENSION_TEXTURE1D => {
+                let t = desc.Anonymous.Texture1D;
+                (t.MostDetailedMip, t.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY => {
+                let t = desc.Anonymous.Texture1DArray;
+                (t.MostDetailedMip, t.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2D => {
+                let t = desc.Anonymous.Texture2D;
+                (t.MostDetailedMip, t.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                let t = desc.Anonymous.Texture2DArray;
+                (t.MostDetailedMip, t.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE3D => {
+                let t = desc.Anonymous.Texture3D;
+                (t.MostDetailedMip, t.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBE => {
+                let t = desc.Anonymous.TextureCube;
+                (t.MostDetailedMip, t.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+                let t = desc.Anonymous.TextureCubeArray;
+                (t.MostDetailedMip, t.ResourceMinLODClamp)
+            }
+            _ => (0, 0.0),
+        }
+    };
+    most.max(clamp.max(0.0).floor() as u32)
+}
+
 fn backend_srv(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> Option<SrvDesc> {
     // SAFETY: each branch reads only the union member matching `desc.ViewDimension`.
     let view = unsafe {
@@ -4780,6 +4822,8 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                 if !fits(&copy, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
+                #[cfg(feature = "diagnostics")]
+                copy.note_reached(desc.as_ref().map_or(0, first_mip));
                 let backend_desc = match desc.as_ref() {
                     Some(d) => Some(backend_srv(d)?),
                     None => None,
