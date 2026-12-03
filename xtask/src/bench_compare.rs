@@ -42,7 +42,7 @@ fn number_after(text: &str, from: usize, key: &str) -> Option<(f64, usize)> {
     Some((rest[..end].parse().ok()?, at))
 }
 
-/// A report's run, `None` if the device was removed (left out).
+/// A report's run, `None` if the device was removed or the timings are unusable.
 fn parse(name: &str, text: &str) -> Option<Run> {
     if text.contains("\"device_removed\": true") || text.contains("\"device_removed\":true") {
         return None;
@@ -51,6 +51,9 @@ fn parse(name: &str, text: &str) -> Option<Run> {
     let ms = text.find("\"frame_ms\"")?;
     let median = number_after(text, ms, "median")?.0;
     let p95 = number_after(text, ms, "p95")?.0;
+    if !median.is_finite() || median <= 0.0 || !p95.is_finite() || p95 <= 0.0 {
+        return None;
+    }
     let draws = text
         .find("\"draws\"")
         .and_then(|at| number_after(text, at, "avg"))
@@ -123,7 +126,7 @@ fn side(dir: &Path, side: char, expected_frames: Option<u64>) -> Result<Vec<Run>
         let text =
             std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
         let Some(run) = parse(&name, &text) else {
-            println!("  {name}: device removed or no frame times, left out");
+            println!("  {name}: device removed or no usable frame times, left out");
             continue;
         };
         if let Some(expected) = expected_frames
@@ -217,6 +220,20 @@ mod tests {
         assert_eq!(parse("A3.json", &older).unwrap().draws, None);
         let gone = REPORT.replace("\"device_removed\": false", "\"device_removed\": true");
         assert_eq!(parse("A2.json", &gone), None);
+    }
+
+    #[test]
+    fn leaves_out_unusable_frame_times() {
+        for (median, p95) in [
+            ("0.000", "0.000"),
+            ("-1", "390.250"),
+            ("1e999", "390.250"),
+            ("338.500", "0.000"),
+            ("338.500", "1e999"),
+        ] {
+            let report = REPORT.replace("338.500", median).replace("390.250", p95);
+            assert_eq!(parse("A1.json", &report), None, "{median} ms, p95 {p95}");
+        }
     }
 
     #[test]
