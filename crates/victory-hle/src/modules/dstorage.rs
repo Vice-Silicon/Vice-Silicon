@@ -29,6 +29,9 @@ use victory_formats::bcpack::{self, Tables};
 
 use super::xasync::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put, text};
+
+#[path = "dstorage_waits.rs"]
+mod waits;
 use crate::{HleModule, hle_export};
 
 /// The factory interface Grand Theft Auto VI asks for.
@@ -621,12 +624,25 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     if result == E_PENDING
         && let Some(scheduler) = scheduler()
     {
-        let released = scheduler.lock().note_poll(index);
+        let asked = waits::on().then(std::time::Instant::now);
+        let mut lanes = scheduler.lock();
+        if let Some(asked) = asked {
+            waits::add(&waits::POLL_LOCK_NS, asked);
+            lanes.wait_polled(this as usize, index);
+        }
+        let released = lanes.note_poll(index);
+        drop(lanes);
         if released > 0 {
             // The queue had held work; the workers must wake for it or the
             // title polls this entry forever.
             scheduler.work.notify_all();
         }
+    } else if result != E_PENDING
+        && waits::on()
+        && waits::ACTIVE.load(Ordering::Relaxed)
+        && let Some(scheduler) = scheduler()
+    {
+        scheduler.lock().wait_done(this as usize, index);
     }
     result
 }
@@ -709,6 +725,8 @@ struct Lanes {
     polls: u64,
     polling_since: Option<std::time::Instant>,
     said_polling: bool,
+    /// `VICTORY_DSTORAGE_WAITS`: the polled status followed, and the waits.
+    waiting: waits::Book,
 }
 
 /// A queue's requests in the scheduler.
@@ -780,6 +798,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     polls: 0,
                     polling_since: None,
                     said_polling: false,
+                    waiting: waits::Book::default(),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -818,6 +837,9 @@ fn watch(scheduler: &'static Scheduler) {
         let mut lanes = scheduler.lock();
         let released = lanes.release_held(hold_delay());
         lanes.report_stuck();
+        if waits::on() {
+            lanes.waiting.report();
+        }
         drop(lanes);
         // A Submit that never came: the reads started anyway, so the
         // workers must be woken for them.
@@ -877,6 +899,72 @@ impl Lanes {
         // The title is waiting on this entry: whatever reads stand in front
         // of it must run, or nothing after them ever will.
         self.release_held(std::time::Duration::ZERO)
+    }
+
+    /// `VICTORY_DSTORAGE_WAITS`: the title polled entry `index` of `array`
+    /// while it was pending. A new entry starts a wait, with where it
+    /// stands: its queue's reads in front of it and the other queues'.
+    fn wait_polled(&mut self, array: usize, index: u32) {
+        if let Some(w) = self.waiting.wait.as_mut()
+            && w.is(array, index)
+        {
+            w.polled();
+            return;
+        }
+        self.waiting.end(false);
+        let place = self
+            .lanes
+            .iter()
+            .find_map(|(&id, lane)| {
+                lane.statuses
+                    .iter()
+                    .find(|(_, s)| s.array as usize == array && s.index == index)
+                    .map(|&(seq, _)| (id, seq, lane.class))
+            })
+            .map(|(id, seq, class)| {
+                let mut p = waits::Place {
+                    lane: id,
+                    seq,
+                    class,
+                    ..waits::Place::default()
+                };
+                for (&other, lane) in &self.lanes {
+                    for (s, r) in &lane.reads {
+                        let bytes = u64::from(r.destination_size);
+                        if other != id {
+                            p.others += 1;
+                            p.others_bytes += bytes;
+                        } else if *s < seq {
+                            p.ahead += 1;
+                            p.ahead_bytes += bytes;
+                        }
+                    }
+                    if other == id {
+                        p.running = lane.running.range(..seq).count() as u64;
+                    }
+                }
+                p
+            });
+        self.waiting.wait = Some(waits::Wait::new(
+            array,
+            index,
+            place,
+            self.staged,
+            self.waiting.refused,
+        ));
+        waits::ACTIVE.store(true, Ordering::Relaxed);
+    }
+
+    /// `VICTORY_DSTORAGE_WAITS`: the title saw entry `index` of `array` done.
+    fn wait_done(&mut self, array: usize, index: u32) {
+        if self
+            .waiting
+            .wait
+            .as_ref()
+            .is_some_and(|w| w.is(array, index))
+        {
+            self.waiting.end(true);
+        }
     }
 
     /// Says what the queues hold when nothing has moved for [`STUCK`], every
@@ -946,7 +1034,11 @@ fn work(scheduler: &'static Scheduler) {
         drop(lanes);
         let started = std::time::Instant::now();
         let result = execute(&job.request, &mut input);
+        let locking = waits::on().then(std::time::Instant::now);
         lanes = scheduler.lock();
+        if let Some(locking) = locking {
+            waits::add(&waits::WORKER_LOCK_NS, locking);
+        }
         lanes.finish(&job, result);
         lanes.count(&job, started);
         if std::mem::take(&mut lanes.starved) {
@@ -983,6 +1075,24 @@ impl Lanes {
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
             let inflating = INFLATING.swap(0, Ordering::Relaxed) as f64 / 1e9;
             let inflated = INFLATED.swap(0, Ordering::Relaxed);
+            if waits::on() {
+                let secs = elapsed.as_secs_f64();
+                tracing::info!(
+                    "dstorage: last {secs:.1} s (VICTORY_DSTORAGE_WAITS): {} requests, {:.1} MB/s; \
+                     workers busy {:.2}, reading {:.2}, zlib {:.2} ({} MB), BCPack {:.2} ({} MB); \
+                     staging refusals {}, page destinations {}, reads waiting {waiting}",
+                    *requests,
+                    *bytes as f64 / secs / 1e6,
+                    busy.as_secs_f64() / secs,
+                    reading / secs,
+                    inflating / secs,
+                    inflated / 1_000_000,
+                    self.bcpack.1.as_secs_f64() / secs,
+                    self.bcpack.0 / 1_000_000,
+                    self.refused,
+                    self.pages,
+                );
+            }
             tracing::debug!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
@@ -1021,6 +1131,7 @@ impl Lanes {
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
+            self.waiting.refused += 1;
             return None;
         }
         lane.reads.pop_front();
@@ -1032,6 +1143,9 @@ impl Lanes {
         self.lane_now[class] = lane.clock;
         lane.clock += size;
         self.moved();
+        if let Some(w) = self.waiting.wait.as_mut() {
+            w.started(id, seq, u64::from(request.destination_size));
+        }
         Some(Job {
             lane: id,
             seq,
@@ -1238,6 +1352,17 @@ impl Lane {
                 .store(first.unwrap_or(S_OK), Ordering::Release);
         }
     }
+}
+
+/// Writes `data` into the title's physical pages (`VICTORY_DSTORAGE_WAITS`
+/// times it).
+fn write_pages(pages: &[usize], offset: usize, data: &[u8]) -> bool {
+    let writing = waits::on().then(std::time::Instant::now);
+    let written = super::xmem::write_physical(pages, offset, data);
+    if let Some(writing) = writing {
+        waits::add(&waits::PAGE_WRITE_NS, writing);
+    }
+    written
 }
 
 /// Bytes reserved for a file input and for the intermediate decoded by
@@ -1578,9 +1703,16 @@ fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
         source
     };
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+        Some(tables) => {
+            let decoding = waits::on().then(std::time::Instant::now);
+            let decoded = bcpack::decode(bc, &source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string()));
+            if let Some(decoding) = decoding {
+                waits::add(&waits::BCPACK_NS, decoding);
+            }
+            decoded
+        }
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
@@ -1608,6 +1740,9 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
         INVALID_DATA
     });
     INFLATING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    if waits::on() {
+        waits::add(&waits::INFLATE_NS, started);
+    }
     if let Ok(n) = inflated {
         INFLATED.fetch_add(n as u64, Ordering::Relaxed);
     }
@@ -1707,6 +1842,9 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let started = std::time::Instant::now();
     let result = read_exact_at(out, request.offset, |out, offset| files.read_at(out, offset));
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    if waits::on() {
+        waits::add(&waits::READ_NS, started);
+    }
     result
 }
 
@@ -1767,7 +1905,7 @@ fn into_destination(
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
     let mut pages = list();
-    if super::xmem::write_physical(&pages, offset, &data[..n]) {
+    if write_pages(&pages, offset, &data[..n]) {
         return Ok(());
     }
     // Page number 0 is no page (numbers start at 0x10_0000): a list naming
@@ -1781,7 +1919,7 @@ fn into_destination(
         rereads += 1;
         std::thread::sleep(std::time::Duration::from_millis(1));
         pages = list();
-        if !pages.contains(&0) && super::xmem::write_physical(&pages, offset, &data[..n]) {
+        if !pages.contains(&0) && write_pages(&pages, offset, &data[..n]) {
             let late = LATE_LISTS.fetch_add(1, Ordering::Relaxed) + 1;
             if late.is_power_of_two() {
                 tracing::info!(
@@ -2599,6 +2737,7 @@ mod tests {
             polls: 0,
             polling_since: None,
             said_polling: false,
+            waiting: waits::Book::default(),
         }
     }
 
@@ -2698,6 +2837,48 @@ mod tests {
         assert_eq!(result(array.cast(), 0), INVALID_DATA);
         // SAFETY: our event.
         unsafe { CloseHandle(event) };
+    }
+
+    /// `VICTORY_DSTORAGE_WAITS`: a polled status knows its queue's reads in
+    /// front of it and the other queues', and counts each start as one or
+    /// the other.
+    #[test]
+    fn a_polled_status_knows_the_reads_in_front_of_it_and_the_others() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(1, 64));
+        l.lanes.insert(1, Lane::new(1, 64));
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        read(&mut l, 0, 0, 100);
+        read(&mut l, 0, 0, 100);
+        add_ref_instance(array);
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Status(Status {
+            array,
+            index: 0,
+            event: 0,
+        }));
+        read(&mut l, 0, 0, 100); // behind the status: not what it waits on
+        read(&mut l, 1, 0, 300);
+        l.submit(0);
+        l.submit(1);
+        l.wait_polled(array as usize, 0);
+        let (place, _, _) = l.waiting.wait.as_ref().unwrap().seen();
+        let place = place.unwrap();
+        assert_eq!(
+            (place.lane, place.ahead, place.ahead_bytes, place.running),
+            (0, 2, 200, 0)
+        );
+        assert_eq!((place.others, place.others_bytes), (1, 300));
+        let jobs: Vec<Job> = (0..4).map(|_| l.start().unwrap()).collect();
+        let (_, own, other) = l.waiting.wait.as_ref().unwrap().seen();
+        assert_eq!((own, other), ((2, 200), (2, 400)));
+        // Polling again is the same wait; the title seeing it done ends it.
+        l.wait_polled(array as usize, 0);
+        assert!(l.waiting.wait.is_some());
+        l.wait_done(array as usize, 0);
+        assert!(l.waiting.wait.is_none());
+        for job in &jobs {
+            l.finish(job, Ok(()));
+        }
     }
 
     #[test]
