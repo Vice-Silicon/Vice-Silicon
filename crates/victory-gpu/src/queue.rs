@@ -2096,6 +2096,8 @@ fn show(
 ) {
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(windows)]
+    crate::slow_frames::presented(frame, &crate::host::SLOW_PHASE_NAMES);
+    #[cfg(windows)]
     account_frame(frame, drained);
     #[cfg(not(windows))]
     let _ = (planes, found, sdr_alternate, drained);

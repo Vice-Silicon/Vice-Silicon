@@ -1000,12 +1000,10 @@ impl Staging {
     /// changed since the last time (and is mapped at all), and the
     /// subresources that changed (only those are detiled and to be copied).
     pub(crate) fn refresh(&self) -> Option<Upload> {
-        use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
         let (read, buffer) = self.refresh_now(Self::detile);
-        let preparing = &crate::host::PREPARING;
-        preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
-        preparing[3].fetch_add(read as u64, Relaxed);
+        crate::host::note_preparing(2, started.elapsed().as_micros() as u64);
+        crate::host::note_preparing(3, read as u64);
         buffer
     }
 
