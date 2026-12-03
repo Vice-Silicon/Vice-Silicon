@@ -717,19 +717,22 @@ impl Default for Walk {
 }
 
 /// A texture of a [`Walk`], and what the walk found of it: its host
-/// texture, its staging, and the staging's clean marks
-/// ([`crate::texture::Staging::clean_marks`]).
+/// texture, its staging, its clean marks
+/// ([`crate::texture::Staging::clean_marks`]), and its title memory range
+/// (`Staging::memory_range`, cached so [`Walk::collect_checked`] can verify
+/// clean entries without upgrading weak references).
 struct Walked {
     resource: usize,
     copy: Option<std::sync::Weak<crate::resource::HostTexture>>,
     staging: Option<std::sync::Weak<crate::texture::Staging>>,
     clean: Option<(u32, Arc<AtomicBool>)>,
+    range: Option<(usize, usize)>,
 }
 
 impl Walked {
     /// Its host texture went: found again when next asked.
     fn forget_made(&mut self) {
-        (self.copy, self.staging, self.clean) = (None, None, None);
+        (self.copy, self.staging, self.clean, self.range) = (None, None, None, None);
     }
 }
 
@@ -742,6 +745,7 @@ impl Walk {
                 copy: None,
                 staging: None,
                 clean: None,
+                range: None,
             });
         }
     }
@@ -815,6 +819,7 @@ impl Walk {
                     };
                     e.staging = Some(Arc::downgrade(&s));
                     e.clean = s.clean_marks();
+                    e.range = Some(s.memory_range());
                     s
                 }
             };
@@ -822,6 +827,97 @@ impl Walk {
                 work.push((staging, texture));
             }
         }
+    }
+
+    /// Like [`Self::collect`], but checks every active texture source's title
+    /// memory range against `conflicts` — including textures whose clean
+    /// tracker currently says clean, because an in-flight submission's
+    /// copy-back can dirty them when it lands.
+    fn collect_checked(
+        &mut self,
+        checked: &mut PtrSet<*const crate::texture::Staging>,
+        staged: &mut PtrSet<*const crate::texture::Staging>,
+        work: &mut Vec<(
+            Arc<crate::texture::Staging>,
+            Arc<crate::resource::HostTexture>,
+        )>,
+        conflicts: &mut impl FnMut(usize, usize) -> bool,
+    ) -> Result<(), ()> {
+        let give_ups = crate::resource::GIVE_UPS.load(Acquire);
+        if give_ups != self.give_ups {
+            self.give_ups = give_ups;
+            for e in &mut self.entries {
+                if e.copy
+                    .as_ref()
+                    .is_some_and(|w| w.upgrade().is_none_or(|t| t.is_given_up()))
+                {
+                    e.forget_made();
+                }
+            }
+        }
+        for e in &mut self.entries {
+            // Fast path for warm, currently-clean entries: verify their cached
+            // title range with zero Weak::upgrade / Arc refcount traffic when
+            // disjoint from the in-flight writes.
+            if let (Some((bit, force)), Some((address, len))) = (&e.clean, e.range)
+                && crate::watch::clean_bit(Some(*bit))
+                && !force.load(Acquire)
+            {
+                if !conflicts(address, len) {
+                    continue;
+                }
+                if let Some(t) = e.copy.as_ref().and_then(std::sync::Weak::upgrade)
+                    && !t.is_given_up()
+                {
+                    if t.used_recently() && !t.host_written.load(Relaxed) {
+                        return Err(());
+                    }
+                    continue;
+                }
+                e.forget_made();
+            }
+            let texture = match e.copy.as_ref().and_then(std::sync::Weak::upgrade) {
+                Some(t) if !t.is_given_up() => t,
+                _ => {
+                    e.forget_made();
+                    let Some(t) = crate::resource::made_copy(e.resource as This) else {
+                        continue;
+                    };
+                    e.copy = Some(Arc::downgrade(&t));
+                    t
+                }
+            };
+            if !texture.used_recently() || texture.host_written.load(Relaxed) {
+                continue;
+            }
+            let staging = match e.staging.as_ref().and_then(std::sync::Weak::upgrade) {
+                Some(s) => s,
+                None => {
+                    let Some(s) = crate::texture::staging(e.resource as This, &texture.texture)
+                    else {
+                        continue;
+                    };
+                    e.staging = Some(Arc::downgrade(&s));
+                    e.clean = s.clean_marks();
+                    e.range = Some(s.memory_range());
+                    s
+                }
+            };
+            let ptr = Arc::as_ptr(&staging);
+            if checked.insert(ptr) {
+                let (address, len) = staging.memory_range();
+                if conflicts(address, len) {
+                    return Err(());
+                }
+            }
+            let is_clean = e.clean.as_ref().is_some_and(|(bit, force)| {
+                crate::watch::clean_bit(Some(*bit)) && !force.load(Acquire)
+            });
+            if !is_clean && staging.maybe_changed() && staged.insert(ptr) {
+                work.push((staging, texture));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1669,14 +1765,96 @@ pub(crate) fn uploads(
     uploads_for_slot(0, heaps, textures)
 }
 
+/// A texture upload candidate: its staging state and host texture copy.
+pub(crate) type UploadItem = (Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>);
+
+/// Checks every potential texture upload source in `heaps` (including
+/// currently-clean textures, since an in-flight copy-back can dirty their
+/// title memory) against `conflicts`, collecting the verified upload work in
+/// the same pass.
+///
+/// Returns `Err(())` when any active heap texture source overlaps `conflicts`
+/// (the caller must land the in-flight submission and then run the normal
+/// upload walk). Returns `Ok(work)` with the exact verified [`UploadItem`]
+/// pairs to refresh when all heap sources are disjoint from the in-flight
+/// writes.
+pub(crate) fn collect_checked_work(
+    heaps: &[Arc<Viewed>],
+    textures: &[UploadItem],
+    mut conflicts: impl FnMut(usize, usize) -> bool,
+) -> Result<Vec<UploadItem>, ()> {
+    let mut work: Vec<UploadItem> = Vec::new();
+    let mut staged = PtrSet::with_capacity_and_hasher(textures.len(), Default::default());
+    for (staging, copy) in textures {
+        if copy.host_written.load(Relaxed) {
+            continue;
+        }
+        if staged.insert(Arc::as_ptr(staging)) {
+            work.push((staging.clone(), copy.clone()));
+        }
+    }
+    let mut checked = PtrSet::default();
+    let mut done = PtrSet::default();
+    let mut walked = PtrSet::default();
+    for viewed in heaps {
+        if !walked.insert(Arc::as_ptr(viewed)) {
+            continue;
+        }
+        let mut inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(walk) = inner.walk.as_mut() {
+            walk.collect_checked(&mut checked, &mut staged, &mut work, &mut conflicts)?;
+            continue;
+        }
+        for &r in inner.textures.keys() {
+            if !done.insert(r) {
+                continue;
+            }
+            let Some(texture) = crate::resource::made_copy(r as This) else {
+                continue;
+            };
+            if !texture.used_recently() || texture.host_written.load(Relaxed) {
+                continue;
+            }
+            let Some(staging) = crate::texture::staging(r as This, &texture.texture) else {
+                continue;
+            };
+            let ptr = Arc::as_ptr(&staging);
+            if checked.insert(ptr) {
+                let (address, len) = staging.memory_range();
+                if conflicts(address, len) {
+                    return Err(());
+                }
+            }
+            if staged.insert(ptr) {
+                work.push((staging, texture));
+            }
+        }
+    }
+    Ok(work)
+}
+
 /// [`uploads`] using upload slot `slot % MAX_FLIGHTS_CAP` so
 /// `VICTORY_PREP_AHEAD` / `VICTORY_MAX_FLIGHTS` keeps each in-flight
 /// submission's upload command list and staging buffers isolated while earlier
 /// flights are still executing on the GPU.
+#[cfg(test)]
 pub(crate) fn uploads_for_slot(
     slot: usize,
     heaps: &[Arc<Viewed>],
     textures: &[(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)],
+) -> Option<Uploads> {
+    uploads_for_slot_with_work(slot, heaps, textures, None)
+}
+
+/// [`uploads_for_slot`], optionally reusing pre-verified `precollected` upload
+/// work collected under `heaps`' locks by [`collect_checked_work`] so a
+/// `VICTORY_PREP_AHEAD=ranges` preparation refreshes only the sources it
+/// already checked against the in-flight submission's writes.
+pub(crate) fn uploads_for_slot_with_work(
+    slot: usize,
+    heaps: &[Arc<Viewed>],
+    textures: &[UploadItem],
+    precollected: Option<Vec<UploadItem>>,
 ) -> Option<Uploads> {
     #[cfg(feature = "diagnostics")]
     use crate::copystat::{C, time_texture_upload};
@@ -1691,7 +1869,10 @@ pub(crate) fn uploads_for_slot(
         crate::texture::recycle_slot(slot);
         // Nothing to bring up, and the list holds nothing of the last
         // submission to let go of: it stays as it is.
-        if heaps.is_empty() && textures.is_empty() && !guard.1 && !crate::heap_worker::has_ready() {
+        let nothing_queued = precollected
+            .as_ref()
+            .map_or(heaps.is_empty() && textures.is_empty(), Vec::is_empty);
+        if nothing_queued && !guard.1 && !crate::heap_worker::has_ready() {
             return None;
         }
         let list = match guard.0.take() {
@@ -1721,68 +1902,78 @@ pub(crate) fn uploads_for_slot(
     drop(setup);
     #[cfg(feature = "diagnostics")]
     let selecting = time_texture_upload(C::UploadSelectUs);
-    // What to bring up: the textures lists read through tables, and those
-    // the heaps view that shaders read lately. Collected under the heaps'
-    // locks and brought up without them, several at a time: reading title
-    // memory, detiling and making staging buffers took half the submitting
-    // thread in a new shot, and title threads setting views waited on the
-    // lock meanwhile (run evict5).
-    let mut work: Vec<(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)> = Vec::new();
-    let mut staged = PtrSet::with_capacity_and_hasher(textures.len(), Default::default());
-    for (staging, copy) in textures {
-        // A host copy wrote it in a submission made before this one (it
-        // was not when the list was recorded).
-        if copy.host_written.load(Relaxed) {
-            continue;
-        }
-        if staged.insert(Arc::as_ptr(staging)) {
-            work.push((staging.clone(), copy.clone()));
-        }
-    }
     let worker_on = crate::heap_worker::on();
-    let mut done = PtrSet::default();
-    let mut walked = PtrSet::default();
-    if !worker_on {
-        for viewed in heaps {
-            let mut inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(walk) = inner.walk.as_mut() {
-                // A heap several lists of the submission ran: walked once.
-                if walked.insert(Arc::as_ptr(viewed)) {
-                    walk.collect(&mut staged, &mut work);
-                }
+    let (work, mut staged) = if let Some(work) = precollected {
+        let mut staged = PtrSet::with_capacity_and_hasher(work.len(), Default::default());
+        for (staging, _) in &work {
+            staged.insert(Arc::as_ptr(staging));
+        }
+        (work, staged)
+    } else {
+        // What to bring up: the textures lists read through tables, and those
+        // the heaps view that shaders read lately. Collected under the heaps'
+        // locks and brought up without them, several at a time: reading title
+        // memory, detiling and making staging buffers took half the submitting
+        // thread in a new shot, and title threads setting views waited on the
+        // lock meanwhile (run evict5).
+        let mut work: Vec<(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)> =
+            Vec::new();
+        let mut staged = PtrSet::with_capacity_and_hasher(textures.len(), Default::default());
+        for (staging, copy) in textures {
+            // A host copy wrote it in a submission made before this one (it
+            // was not when the list was recorded).
+            if copy.host_written.load(Relaxed) {
                 continue;
             }
-            for &r in inner.textures.keys() {
-                if !done.insert(r) {
+            if staged.insert(Arc::as_ptr(staging)) {
+                work.push((staging.clone(), copy.clone()));
+            }
+        }
+        let mut done = PtrSet::default();
+        let mut walked = PtrSet::default();
+        if !worker_on {
+            for viewed in heaps {
+                let mut inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(walk) = inner.walk.as_mut() {
+                    // A heap several lists of the submission ran: walked once.
+                    if walked.insert(Arc::as_ptr(viewed)) {
+                        walk.collect(&mut staged, &mut work);
+                    }
                     continue;
                 }
-                // Not made (given up, or never read): nothing to bring up.
-                let Some(texture) = crate::resource::made_copy(r as This) else {
-                    continue;
-                };
-                // Only what shaders read lately (the eviction pass's stamps):
-                // the heaps view thousands of textures a frame never reads, and
-                // bringing each up whenever its pages change re-uploaded about
-                // 4 GB in 30-46 world frames (runs evict2, noevict1).
-                // shortcut: a texture read again after a gap is brought up after
-                // the submission that read it, which can see bytes one refresh
-                // old (a slot the title rewrites is made fresh anyway); upload on
-                // the mark itself if that shows.
-                if !texture.used_recently() {
-                    continue;
-                }
-                // Its contents are the host's since a host copy wrote it.
-                if texture.host_written.load(Relaxed) {
-                    continue;
-                }
-                if let Some(staging) = crate::texture::staging(r as This, &texture.texture)
-                    && staged.insert(Arc::as_ptr(&staging))
-                {
-                    work.push((staging, texture));
+                for &r in inner.textures.keys() {
+                    if !done.insert(r) {
+                        continue;
+                    }
+                    // Not made (given up, or never read): nothing to bring up.
+                    let Some(texture) = crate::resource::made_copy(r as This) else {
+                        continue;
+                    };
+                    // Only what shaders read lately (the eviction pass's stamps):
+                    // the heaps view thousands of textures a frame never reads, and
+                    // bringing each up whenever its pages change re-uploaded about
+                    // 4 GB in 30-46 world frames (runs evict2, noevict1).
+                    // shortcut: a texture read again after a gap is brought up after
+                    // the submission that read it, which can see bytes one refresh
+                    // old (a slot the title rewrites is made fresh anyway); upload on
+                    // the mark itself if that shows.
+                    if !texture.used_recently() {
+                        continue;
+                    }
+                    // Its contents are the host's since a host copy wrote it.
+                    if texture.host_written.load(Relaxed) {
+                        continue;
+                    }
+                    if let Some(staging) = crate::texture::staging(r as This, &texture.texture)
+                        && staged.insert(Arc::as_ptr(&staging))
+                    {
+                        work.push((staging, texture));
+                    }
                 }
             }
         }
-    }
+        (work, staged)
+    };
     let mut recorded = false;
     // The textures copied into stay alive in `work` until recorded.
     let mut readable = Vec::new();
