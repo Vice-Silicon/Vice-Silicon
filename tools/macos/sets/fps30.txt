@@ -47,9 +47,11 @@ VICTORY_TYPED_AS_RAW=1
 # stops guarding the heap's pages, which is part of step 3.
 VICTORY_DESCRIPTOR_STORES=1
 
-# Step 3: copies read in place already carry no write guard. #1110's
+# Step 3: copies read in place already carry no write guard, and pages
+# guarded already are committed without the guard lock (#1119). #1110's
 # counters say which flights land early and why, and #1108 splits the
 # refreshes that are left. Both only count.
+VICTORY_GUARD_FAST=1
 VICTORY_LAND_WHY=1
 VICTORY_REFRESH_SPLIT=1
 # Frames whose preparing runs over 33 ms get a line saying what they did.
