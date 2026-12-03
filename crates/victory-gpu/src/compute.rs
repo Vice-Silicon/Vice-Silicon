@@ -21,7 +21,6 @@ pub(crate) enum Param<'a> {
     /// `count` 32-bit constants in `b{register}`.
     Constants { register: u32, count: u32 },
     /// A root constant buffer view in `b{register}, space{space}`.
-    #[cfg(test)]
     Cbv { register: u32, space: u32 },
     /// A root shader resource view in `t{register}, space{space}`.
     Srv { register: u32, space: u32 },
@@ -77,6 +76,16 @@ pub(crate) fn pipeline(
     flags: u32,
     params: &[Param],
 ) -> Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+    pipeline_with_digest(source, name, flags, params).map(|(root, pso, _)| (root, pso))
+}
+
+/// Also returns the bytes the Metal backend uses to label a compute pass.
+pub(crate) fn pipeline_with_digest(
+    source: &str,
+    name: PCSTR,
+    flags: u32,
+    params: &[Param],
+) -> Result<(ID3D12RootSignature, ID3D12PipelineState, Option<[u8; 8]>)> {
     let host = crate::host::host().ok_or_else(Error::empty)?;
     let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -123,7 +132,11 @@ pub(crate) fn pipeline(
     // replay's reports call it (`VICTORY_RECORD`).
     // SAFETY: the caller's name, a string that ends with a NUL.
     crate::host::name(&pso, || format!("victory: {}", unsafe { name.display() }));
-    Ok((root, pso))
+    Ok((
+        root,
+        pso,
+        cs_bytes.get(4..12).and_then(|b| b.try_into().ok()),
+    ))
 }
 
 pub(crate) fn root_signature(device: &ID3D12Device, params: &[Param]) -> Result<ID3D12RootSignature> {
@@ -160,7 +173,12 @@ fn serialize_root_signature(params: &[Param]) -> Result<ID3DBlob> {
             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                 ShaderRegister: register,
                 RegisterSpace: space,
-                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                Flags: if kind == D3D12_ROOT_PARAMETER_TYPE_CBV {
+                    // A mapped header can be filled after recording its address.
+                    D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                } else {
+                    D3D12_ROOT_DESCRIPTOR_FLAG_NONE
+                },
             },
         },
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
@@ -190,7 +208,6 @@ fn serialize_root_signature(params: &[Param]) -> Result<ID3DBlob> {
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
-            #[cfg(test)]
             Param::Cbv { register, space } => {
                 descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, register, space)
             }

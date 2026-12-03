@@ -285,6 +285,9 @@ pub(crate) const GROUP_SOURCES: usize = 8;
 /// `budget` bytes `64..320`).
 const GROUP_SOURCE: &str = r#"
 cbuffer Params : register(b0) { uint flags; uint widest; };
+#ifdef ACTIVE_GROUP_TILES
+cbuffer Header : register(b1) { uint jobCount; };
+#endif
 StructuredBuffer<uint> jobs : register(t0);
 RWByteAddressBuffer dest : register(u0);
 RWByteAddressBuffer budget : register(u1);
@@ -373,6 +376,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (lane == 0u) {
         left = BUDGET - min(budgetWords[0], BUDGET);
     }
+#ifdef ACTIVE_GROUP_TILES
+    // The address is bound while recording. The count is read when the
+    // list runs, after the CPU has finished writing the table.
+    uint count = min(jobCount, 512u);
+    uint take_rest = flags & 2u;
+    uint tiles = (count + 63u) / 64u;
+#else
     uint count = min(jobs[0], 512u);
     uint take_rest = flags & 2u;
     // Every tile a table holds: the count is read from memory, which the
@@ -380,6 +390,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     // that (fxc refuses them in a loop up to it). Tiles past the count
     // only wait at them.
     uint tiles = 8u;
+#endif
     for (uint tile = 0u; tile < tiles; tile++) {
         uint j = tile * 64u + lane;
         uint head = 0u;
@@ -426,10 +437,11 @@ void main(uint3 id : SV_DispatchThreadID) {
 
 /// The group pass's root signature and pipeline ([`GROUP_SOURCE`]): root
 /// constants (flags, widest), the table, `dest`, the budget as bytes and as
-/// words, the eight sources.
+/// words, the eight sources, and the active variant's view of the header.
 struct GroupClamp {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    active_tiles: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -441,25 +453,10 @@ fn group_clamp() -> Option<&'static GroupClamp> {
     static CLAMP: std::sync::OnceLock<Option<GroupClamp>> = std::sync::OnceLock::new();
     CLAMP
         .get_or_init(|| {
-            use crate::compute::Param;
-            let mut params = vec![
-                Param::Constants {
-                    register: 0,
-                    count: 2,
-                },
-                Param::Srv {
-                    register: 0,
-                    space: 0,
-                },
-                Param::Uav { register: 0 },
-                Param::Uav { register: 1 },
-                Param::Uav { register: 2 },
-            ];
-            let sources =
-                (1..=GROUP_SOURCES as u32).map(|register| Param::Srv { register, space: 0 });
-            params.extend(sources);
-            match crate::compute::pipeline(GROUP_SOURCE, s!("clamp groups"), 0, &params) {
-                Ok((root, pso)) => Some(GroupClamp { root, pso }),
+            // A/B control on hosts that can build both variants.
+            let active = crate::switch::on_by_default("VICTORY_CLAMP_ACTIVE_TILES");
+            match prefer_active_tiles(active, make_group_clamp) {
+                Ok(clamp) => Some(clamp),
                 Err(e) => {
                     tracing::warn!(
                         error = %e,
@@ -470,6 +467,62 @@ fn group_clamp() -> Option<&'static GroupClamp> {
             }
         })
         .as_ref()
+}
+
+fn prefer_active_tiles<T, E>(
+    active: bool,
+    mut build: impl FnMut(bool) -> Result<T, E>,
+) -> Result<T, E> {
+    if active && let Ok(clamp) = build(true) {
+        return Ok(clamp);
+    }
+    build(false)
+}
+
+fn make_group_clamp(active_tiles: bool) -> windows::core::Result<GroupClamp> {
+    use crate::compute::Param;
+    let mut params = vec![
+        Param::Constants {
+            register: 0,
+            count: 2,
+        },
+        Param::Srv {
+            register: 0,
+            space: 0,
+        },
+        Param::Uav { register: 0 },
+        Param::Uav { register: 1 },
+        Param::Uav { register: 2 },
+    ];
+    params.extend((1..=GROUP_SOURCES as u32).map(|register| Param::Srv { register, space: 0 }));
+    let active_source;
+    let (source, name) = if active_tiles {
+        params.push(Param::Cbv {
+            register: 1,
+            space: 0,
+        });
+        active_source = format!("#define ACTIVE_GROUP_TILES\n{GROUP_SOURCE}");
+        (active_source.as_str(), s!("clamp groups active tiles"))
+    } else {
+        (GROUP_SOURCE, s!("clamp groups"))
+    };
+    let (root, pso, digest) = crate::compute::pipeline_with_digest(source, name, 0, &params)
+        .inspect_err(|e| {
+            if active_tiles {
+                tracing::info!(error = %e, "active clamp tiles unavailable");
+            }
+        })?;
+    if (cfg!(feature = "diagnostics") || crate::switch::on("VICTORY_D3D12_PROFILE"))
+        && let Some(digest) = digest
+    {
+        let label: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        tracing::info!(active_tiles, digest = %label, "group clamp pipeline");
+    }
+    Ok(GroupClamp {
+        root,
+        pso,
+        active_tiles,
+    })
 }
 
 /// The group pass's job for a record of `kind` and `stride` bytes at word
@@ -495,7 +548,7 @@ pub(crate) fn groupable(kind: u32, stride: u32, max: u32, counted: bool) -> bool
 /// budget at `budget`, reading the eight `sources` (host addresses of title
 /// buffers' copies, the first repeated where there are fewer). Replaces the
 /// list's compute root signature and pipeline. False if the pass is not
-/// available.
+/// available. `table` comes from the list's 256-byte-aligned upload scratch.
 ///
 /// With `cmd7` (narrow clamp sync, [`clamp_sync_enabled`]) the barriers are
 /// global ones and `out` stays common (`before` is not read). The one
@@ -513,9 +566,9 @@ pub(crate) fn record_group(
     table: u64,
     sources: &[u64; GROUP_SOURCES],
 ) -> bool {
-    if group_clamp().is_none() {
+    let Some(clamp) = group_clamp() else {
         return false;
-    }
+    };
     // SAFETY: an open list; our buffer.
     unsafe {
         // Earlier shader writes (the title's argument passes) first.
@@ -540,7 +593,7 @@ pub(crate) fn record_group(
             l.ResourceBarrier(&barriers);
             note_barriers(barriers.len());
         }
-        dispatch_group(l, out.GetGPUVirtualAddress(), budget, table, sources);
+        dispatch_group(clamp, l, out.GetGPUVirtualAddress(), budget, table, sources);
         GROUPS[0].fetch_add(1, Ordering::Relaxed);
         if let Some(cmd7) = cmd7 {
             global_barrier(
@@ -566,15 +619,13 @@ pub(crate) fn record_group(
 /// `out` (unordered access), with no barrier: [`record_group`]'s, or a
 /// prelude's batch ([`record_batch`]).
 fn dispatch_group(
+    c: &GroupClamp,
     l: &ID3D12GraphicsCommandList,
     out: u64,
     budget: u64,
     table: u64,
     sources: &[u64; GROUP_SOURCES],
 ) {
-    let Some(c) = group_clamp() else {
-        return;
-    };
     let constants = [u32::from(indirect_rest()) << 1, widest()];
     // SAFETY: an open list; our root signature, pipeline and buffers; title
     // buffers' copies the list keeps, read in the common state (promoted).
@@ -588,6 +639,12 @@ fn dispatch_group(
         l.SetComputeRootUnorderedAccessView(4, budget);
         for (i, &source) in sources.iter().enumerate() {
             l.SetComputeRootShaderResourceView(5 + i as u32, source);
+        }
+        if c.active_tiles {
+            debug_assert!(
+                table.is_multiple_of(u64::from(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT))
+            );
+            l.SetComputeRootConstantBufferView(5 + GROUP_SOURCES as u32, table);
         }
         l.Dispatch(1, 1, 1);
     }
@@ -1343,9 +1400,9 @@ pub(crate) fn record_batch(
     };
     let widest = widest();
     let rest = indirect_rest();
-    let grouped = groups_enabled() && group_available();
+    let grouped = groups_enabled().then(group_clamp).flatten();
     // The buffers' host addresses and bytes, where group passes write.
-    let outs: Vec<(u64, u64)> = if grouped {
+    let outs: Vec<(u64, u64)> = if grouped.is_some() {
         buffers
             .iter()
             // SAFETY: plain queries on live buffers.
@@ -1399,8 +1456,8 @@ pub(crate) fn record_batch(
                 note_barriers(1);
             }
             dispatched = true;
-            let run = grouped.then(|| prelude_run(&clamps[at..], &outs)).flatten();
-            if let Some((taken, out, sources, jobs)) = run
+            if let Some(group) = grouped
+                && let Some((taken, out, sources, jobs)) = prelude_run(&clamps[at..], &outs)
                 && let Some((table_gpu, words)) = table(GROUP_TABLE)
             {
                 let words = words.cast::<u32>();
@@ -1410,7 +1467,7 @@ pub(crate) fn record_batch(
                         words.add(4 + 4 * i + k).write_volatile(word);
                     }
                 }
-                dispatch_group(cmd, out, budget, table_gpu, &sources);
+                dispatch_group(group, cmd, out, budget, table_gpu, &sources);
                 GROUPS[6].fetch_add(1, Ordering::Relaxed);
                 GROUPS[7].fetch_add(jobs.len() as u64, Ordering::Relaxed);
                 single = false;
@@ -2864,6 +2921,186 @@ void main() {
             super::GROUP_SOURCE.contains(&tiles),
             "every tile a table holds, a constant"
         );
+    }
+
+    #[test]
+    fn group_clamp_falls_back_to_fixed_tiles() {
+        use super::prefer_active_tiles;
+        let mut tried = Vec::new();
+        let built = prefer_active_tiles(true, |active| {
+            tried.push(active);
+            if active {
+                Err("active rejected")
+            } else {
+                Ok("fixed")
+            }
+        });
+        assert_eq!(built, Ok("fixed"));
+        assert_eq!(tried, [true, false]);
+
+        for enabled in [false, true] {
+            tried.clear();
+            let built = prefer_active_tiles(enabled, |active| {
+                tried.push(active);
+                Ok::<_, ()>(active)
+            });
+            assert_eq!(built, Ok(enabled));
+            assert_eq!(tried, [enabled]);
+        }
+    }
+
+    /// Force both PSOs, including on hosts that would otherwise fall back.
+    /// The table is at a nonzero aligned offset and its count is filled only
+    /// after closing the list. Check the entire output, including padding,
+    /// untouched slots and both budget policies at tile boundaries.
+    #[test]
+    #[ignore = "requires a D3D12 host that can build the active-tile pipeline"]
+    fn group_tiles_read_the_final_count_and_preserve_budget_order() {
+        use super::*;
+        let host = host().expect("GPU host for forced group clamp variants");
+        let fixed = make_group_clamp(false).expect("fixed group clamp pipeline");
+        let active = make_group_clamp(true).expect("active group clamp pipeline");
+        const MARK: u32 = 0x5a5a_a5a5;
+        let jobs = GROUP_JOBS as usize;
+        let bytes = u64::from(GROUP_SLOT);
+        let slot_words = bytes as usize / 4;
+        let output_words = (jobs + 2) * slot_words;
+        let alignment = u64::from(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+        let (table, table_ptr) = host.upload_buffer(alignment + GROUP_TABLE).unwrap();
+        let (source, source_ptr) = host.upload_buffer(jobs as u64 * bytes).unwrap();
+        let (out, out_ptr) = host.shared_buffer(output_words as u64 * 4).unwrap();
+        let (budget, budget_ptr) = host.shared_buffer(512).unwrap();
+        // SAFETY: GPU addresses from live buffers. Leave one alignment unit
+        // before the header to exercise root CBV offset handling.
+        let (table_gpu, source_gpu, out_gpu, budget_gpu, table_ptr) = unsafe {
+            (
+                table.GetGPUVirtualAddress() + alignment,
+                source.GetGPUVirtualAddress(),
+                out.GetGPUVirtualAddress(),
+                budget.GetGPUVirtualAddress(),
+                table_ptr.add(alignment as usize).cast::<u32>(),
+            )
+        };
+        let cases = [
+            (0, 20, [7, 1, 21], 7),
+            (1, 24, [4, 1, 22], 4),
+            (0, 16, [3, 1, 23], 3),
+            (2, 20, [0, 1, 1], 0),
+            (10, 32, [1, 0, 0], 128),
+            (1, 20, [1 << 22, 16, 25], 1 << 26),
+            (2, 12, [1, 2, 1], 128),
+            (10, 16, [1, 9, 8], 128),
+        ];
+        let records: Vec<_> = (0..jobs)
+            .map(|i| {
+                let (kind, stride, prefix, cost) = cases[i % cases.len()];
+                let mut raw = std::array::from_fn::<_, 8, _>(|w| (8 * i + w + 91) as u32);
+                raw[..3].copy_from_slice(&prefix);
+                let job = group_job(
+                    (i % 8) as u32,
+                    kind,
+                    stride,
+                    (i * slot_words) as u32,
+                    (i as u32 + 1) * GROUP_SLOT,
+                );
+                // SAFETY: these tables are mapped and no list is running.
+                unsafe {
+                    for (w, &word) in raw.iter().enumerate() {
+                        source_ptr
+                            .cast::<u32>()
+                            .add(i * slot_words + w)
+                            .write_volatile(word);
+                    }
+                    for (w, &word) in job.iter().enumerate() {
+                        table_ptr.add(4 + i * 4 + w).write_volatile(word);
+                    }
+                }
+                if kind == 10 {
+                    raw[1..3].fill(1);
+                }
+                (kind, stride as usize / 4, raw, cost)
+            })
+            .collect();
+        assert!(
+            records
+                .iter()
+                .map(|record| u64::from(record.3))
+                .sum::<u64>()
+                > u64::from(u32::MAX)
+        );
+
+        let runs = [
+            (0, BUDGET + 1),
+            (1, BUDGET),
+            (63, BUDGET - 10),
+            (64, 0),
+            (65, BUDGET - 10),
+            (127, 0),
+            (128, BUDGET - 10),
+            (511, 0),
+            (512, BUDGET - 10),
+            (513, BUDGET / 2),
+        ];
+        for rest in [false, true] {
+            let lists = [host.new_list().unwrap(), host.new_list().unwrap()];
+            for (count, used) in runs {
+                let mut expected = vec![MARK; output_words];
+                let mut left = BUDGET - used.min(BUDGET);
+                for (i, &(kind, words, mut raw, cost)) in
+                    records.iter().take(count as usize).enumerate()
+                {
+                    if cost <= left {
+                        left -= cost;
+                    } else {
+                        raw[..if kind <= 1 { 2 } else { 3 }].fill(0);
+                        if rest {
+                            left = 0;
+                        }
+                    }
+                    let start = (i + 1) * slot_words;
+                    expected[start..start + words].copy_from_slice(&raw[..words]);
+                }
+                for (clamp, list) in [&fixed, &active].into_iter().zip(&lists) {
+                    // SAFETY: the previous execution waited; these are mapped
+                    // buffers of ours. No shader touches the table or source.
+                    unsafe {
+                        table_ptr.write_volatile(0);
+                        budget_ptr.cast::<u32>().write_volatile(used);
+                        for i in 0..output_words {
+                            out_ptr.cast::<u32>().add(i).write_volatile(MARK);
+                        }
+                    }
+                    with_indirect_rest(rest, || {
+                        dispatch_group(
+                            clamp,
+                            &list.list,
+                            out_gpu,
+                            budget_gpu,
+                            table_gpu,
+                            &[source_gpu; GROUP_SOURCES],
+                        );
+                    });
+                    list.close();
+                    // SAFETY: published to mapped upload memory before execute.
+                    unsafe { table_ptr.write_volatile(count) };
+                    host.execute(&[list]);
+                    // SAFETY: GPU writes are complete, mapped pointers are live.
+                    unsafe {
+                        assert_eq!(budget_ptr.cast::<u32>().read_volatile(), BUDGET - left);
+                        for (i, &word) in expected.iter().enumerate() {
+                            assert_eq!(
+                                out_ptr.cast::<u32>().add(i).read_volatile(),
+                                word,
+                                "word {i}, count {count}, rest {rest}, active {}",
+                                clamp.active_tiles
+                            );
+                        }
+                    }
+                    list.reset();
+                }
+            }
+        }
+        assert_eq!(host.log_messages(), None);
     }
 
     /// The executions the world frame clamps inline come after the compute
