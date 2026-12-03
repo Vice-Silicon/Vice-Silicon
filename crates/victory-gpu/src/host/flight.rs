@@ -823,6 +823,7 @@ pub(crate) fn log_frame(frames: f64) {
     {
         tracing::info!("{line}");
     }
+    crate::refresh_split::log(frames);
     if flights == 0 {
         return;
     }

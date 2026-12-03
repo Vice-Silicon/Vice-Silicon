@@ -1475,6 +1475,10 @@ impl Shadow {
         if ranges.is_empty() {
             return;
         }
+        // One copy's refresh (VICTORY_REFRESH_SPLIT): its own time, and the
+        // parts below count only inside it.
+        let _refreshing = crate::refresh_split::refreshing(ranges.len());
+        use crate::refresh_split::{Count, Part, count_in_refresh, time_in_refresh};
         if self.aliased {
             if self.has_widened.load(Ordering::Acquire) {
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -1493,9 +1497,13 @@ impl Shadow {
         }
         // Most copies are clean; the lock is only for the ones that are not.
         if self.clean() {
+            count_in_refresh(Count::Clean, 1);
             return;
         }
-        let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
+        let _source = {
+            let _t = time_in_refresh(Part::SourceLock);
+            self.widened_source.lock().unwrap_or_else(|e| e.into_inner())
+        };
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let clipped: Vec<(usize, usize)> = ranges
             .iter()
@@ -1529,7 +1537,11 @@ impl Shadow {
                 .filter(|&(a, e)| a < to && e > from)
                 .collect();
             copied[i] = if busy.is_empty() {
-                self.update_untracked(from, to)
+                let _t = time_in_refresh(Part::Copy);
+                count_in_refresh(Count::Runs, 1);
+                let n = self.update_untracked(from, to);
+                count_in_refresh(Count::Bytes, n as u64);
+                n
             } else {
                 // Around ranges shaders are writing: the gaps, each as below
                 // (in the world most submissions have such ranges; copying the
@@ -1587,17 +1599,24 @@ impl Shadow {
         let Some(t) = &self.tracked else {
             return;
         };
-        for &(from, to) in ranges {
-            if from >= to {
-                continue;
-            }
-            for (a, b) in t.take_retaken(from, to) {
-                self.forget_sums(a, b);
+        use crate::refresh_split::{Count, Part, count_in_refresh, time_in_refresh};
+        {
+            let _t = time_in_refresh(Part::Retaken);
+            for &(from, to) in ranges {
+                if from >= to {
+                    continue;
+                }
+                for (a, b) in t.take_retaken(from, to) {
+                    self.forget_sums(a, b);
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        let splits = t.take_split_many(ranges);
+        let splits = {
+            let _t = time_in_refresh(Part::Split);
+            t.take_split_many(ranges)
+        };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WatchUs, started.elapsed().as_micros() as u64);
         let start = self.start as usize;
@@ -1615,12 +1634,19 @@ impl Shadow {
             let mut sync_before = |a: usize, b: usize| {
                 let before = if busy { before.as_mut() } else { None };
                 if let Some(before) = before {
+                    let _t = time_in_refresh(Part::Snapshot);
                     self.sync_snapshot_in(before, a, b);
                 }
             };
             let mut bytes = 0;
             for (a, b) in runs {
-                bytes += self.copy(a, b);
+                let n = {
+                    let _t = time_in_refresh(Part::Copy);
+                    self.copy(a, b)
+                };
+                count_in_refresh(Count::Runs, 1);
+                count_in_refresh(Count::Bytes, n as u64);
+                bytes += n;
                 sync_before(a, b);
             }
             for (a, b) in unmapped {
@@ -1638,7 +1664,13 @@ impl Shadow {
             for (a, b) in t.untracked(from, to) {
                 #[cfg(feature = "diagnostics")]
                 let started = std::time::Instant::now();
-                bytes += self.copy(a, b);
+                let n = {
+                    let _t = time_in_refresh(Part::Copy);
+                    self.copy(a, b)
+                };
+                count_in_refresh(Count::Runs, 1);
+                count_in_refresh(Count::Bytes, n as u64);
+                bytes += n;
                 sync_before(a, b);
                 #[cfg(feature = "diagnostics")]
                 {

@@ -7813,6 +7813,13 @@ impl Batch {
         }
         // Its copies by kind (VICTORY_REFRESH_KINDS).
         crate::shadow::note_refresh_batch(&work);
+        // Its wall time and neighbours (VICTORY_REFRESH_SPLIT).
+        let _batch = crate::refresh_split::batch(
+            work.iter()
+                .enumerate()
+                .flat_map(|(i, (_, ranges))| ranges.as_slice().iter().map(move |&r| (i, r))),
+            false,
+        );
         #[cfg(feature = "diagnostics")]
         let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::FlushUs);
         let report_refreshes = crate::shadow::refresh_report_enabled();
@@ -7829,6 +7836,7 @@ impl Batch {
                 remaining == 0
             })
         {
+            crate::refresh_split::count(crate::refresh_split::Count::Parallel, 1);
             type RefreshOut = Vec<(usize, usize, usize, u64)>;
             let results: Vec<Mutex<RefreshOut>> =
                 (0..work.len()).map(|_| Mutex::default()).collect();
