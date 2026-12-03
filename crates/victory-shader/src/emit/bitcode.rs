@@ -450,10 +450,52 @@ impl Module {
             })
         {
             return prev;
+        if matches!(self.types[ty.0 as usize], TypeDef::Int(32)) {
+            let av = self.int_value(a).map(|x| x as u32);
+            let bv = self.int_value(b).map(|x| x as u32);
+            match op {
+                Bin::Add | Bin::Or | Bin::Xor => {
+                    if bv == Some(0) {
+                        return a;
+                    }
+                    if av == Some(0) {
+                        return b;
+                    }
+                }
+                Bin::Sub => {
+                    if bv == Some(0) {
+                        return a;
+                    }
+                }
+                Bin::And => {
+                    if bv == Some(u32::MAX) {
+                        return a;
+                    }
+                    if av == Some(u32::MAX) {
+                        return b;
+                    }
+                }
+                _ => {}
+            }
         }
         self.push(block, ty, Op::Bin(op, a, b))
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
+        if op == Cast::Bitcast
+            && matches!(self.types[to.0 as usize], TypeDef::Float | TypeDef::Int(32))
+        {
+            let from = self.type_of(v);
+            if from == to {
+                return v;
+            }
+            if matches!(self.types[from.0 as usize], TypeDef::Float | TypeDef::Int(32))
+                && let V::Inst(prev) = v
+                && let Op::Cast(Cast::Bitcast, orig) = self.insts[prev as usize].op
+                && self.type_of(orig) == to
+            {
+                return orig;
+            }
+        }
         self.push(block, to, Op::Cast(op, v))
     }
     pub fn cmp(&mut self, block: usize, pred: u8, a: V, b: V) -> V {
@@ -469,6 +511,11 @@ impl Module {
         self.push(block, t, Op::Cmp(pred, a, b))
     }
     pub fn select(&mut self, block: usize, c: V, t: V, f: V) -> V {
+        if matches!(self.types[self.type_of(c).0 as usize], TypeDef::Int(1))
+            && let Some(cond) = self.int_value(c)
+        {
+            return if cond != 0 { t } else { f };
+        }
         let ty = self.type_of(t);
         self.push(block, ty, Op::Select(c, t, f))
     }
@@ -1959,6 +2006,12 @@ mod tests {
         let src = m.function("dx.op.src_i32", src_ty, Some(Attr::ReadOnly), false);
         let pure_ty = m.func_ty(i32t, vec![i32t]);
         let pure = m.function("dx.op.pure", pure_ty, Some(Attr::ReadNone), false);
+    fn i32_identities_constant_select_and_inverse_bitcasts_fold() {
+        let (mut m, b, sink) = module(1);
+        let entry = b[0];
+        let (i32t, f32t, i16t, i1t, void) = (m.int(32), m.float(), m.int(16), m.int(1), m.void());
+        let src_ty = m.func_ty(i32t, vec![]);
+        let src = m.function("dx.op.src_i32", src_ty, Some(Attr::ReadOnly), false);
         let src_f_ty = m.func_ty(f32t, vec![]);
         let src_f = m.function("dx.op.src_f32", src_f_ty, Some(Attr::ReadOnly), false);
         let sink_f_ty = m.func_ty(void, vec![f32t]);
@@ -2056,6 +2109,80 @@ mod tests {
         assert_ne!(cross_cmp, entry_eq.unwrap(), "no cross-block Cmp CSE");
         let _ = m.call(next, sink, vec![cross_add]);
         m.terminate(next, Term::Ret);
+        let (zero, ones, one) = (m.i32(0), m.i32(u32::MAX), m.i32(1));
+
+        // i32 identity folding preserves the operand directly.
+        assert_eq!(m.bin(entry, Bin::Add, x, zero), x);
+        assert_eq!(m.bin(entry, Bin::Add, zero, x), x);
+        assert_eq!(m.bin(entry, Bin::Sub, x, zero), x);
+        assert_eq!(m.bin(entry, Bin::And, x, ones), x);
+        assert_eq!(m.bin(entry, Bin::And, ones, x), x);
+        assert_eq!(m.bin(entry, Bin::Or, x, zero), x);
+        assert_eq!(m.bin(entry, Bin::Or, zero, x), x);
+        assert_eq!(m.bin(entry, Bin::Xor, x, zero), x);
+        assert_eq!(m.bin(entry, Bin::Xor, zero, x), x);
+
+        // Non-identities and non-i32 widths stay emitted.
+        let neg = m.bin(entry, Bin::Sub, zero, x);
+        assert_ne!(neg, x);
+        let cleared = m.bin(entry, Bin::And, x, zero);
+        assert_ne!(cleared, zero);
+        let fzero = m.f32(0);
+        let fadd = m.bin(entry, Bin::Add, xf, fzero);
+        assert_ne!(fadd, xf);
+        let x16 = m.cast(entry, Cast::Trunc, x, i16t);
+        let zero16 = m.int_const(i16t, 0);
+        let add16 = m.bin(entry, Bin::Add, x16, zero16);
+        assert_ne!(add16, x16);
+
+        // Constant i1 select folds; undef and dynamic conditions stay emitted.
+        let t = m.bool(true);
+        let f = m.bool(false);
+        let u = m.undef(i1t);
+        let dyn_c = m.cmp(entry, pred::EQ, x, one);
+        assert_eq!(m.select(entry, t, x, y), x);
+        assert_eq!(m.select(entry, f, x, y), y);
+        let sel_u = m.select(entry, u, x, y);
+        let sel_d = m.select(entry, dyn_c, x, y);
+        assert!(matches!(sel_u, V::Inst(_)) && sel_u != x && sel_u != y);
+        assert!(matches!(sel_d, V::Inst(_)) && sel_d != x && sel_d != y);
+
+        // Inverse i32 <-> f32 bitcasts collapse in both directions; intermediate
+        // survives if another sink reads it.
+        let x_as_f = m.cast(entry, Cast::Bitcast, x, f32t);
+        assert_eq!(m.cast(entry, Cast::Bitcast, x_as_f, i32t), x);
+        let xf_as_i = m.cast(entry, Cast::Bitcast, xf, i32t);
+        assert_eq!(m.cast(entry, Cast::Bitcast, xf_as_i, f32t), xf);
+        let shared_f = m.cast(entry, Cast::Bitcast, y, f32t);
+        let roundtrip_y = m.cast(entry, Cast::Bitcast, shared_f, i32t);
+        assert_eq!(roundtrip_y, y);
+        let _ = m.call(entry, sink_f, vec![shared_f]);
+
+        // Numeric casts must not fold even when types round-trip.
+        let as_fp = m.cast(entry, Cast::SiToFp, x, f32t);
+        let back_i = m.cast(entry, Cast::FpToSi, as_fp, i32t);
+        assert_ne!(back_i, x);
+
+        let _ = m.call(entry, sink, vec![neg]);
+        let _ = m.call(entry, sink, vec![cleared]);
+        let _ = m.call(entry, sink, vec![sel_u]);
+        let _ = m.call(entry, sink, vec![sel_d]);
+        let _ = m.call(entry, sink, vec![back_i]);
+        let _ = m.call(entry, sink, vec![roundtrip_y]);
+        let _ = m.call(entry, sink_f, vec![fadd]);
+        let zext16 = m.cast(entry, Cast::ZExt, add16, i32t);
+        let _ = m.call(entry, sink, vec![zext16]);
+        m.terminate(entry, Term::Ret);
+
+        let plan = m.plan();
+        // `x_as_f` and `xf_as_i` have no remaining live users and are dead;
+        // `shared_f` is still read by `sink_f` and stays live.
+        let V::Inst(i_x_as_f) = x_as_f else { unreachable!() };
+        let V::Inst(i_xf_as_i) = xf_as_i else { unreachable!() };
+        let V::Inst(i_shared_f) = shared_f else { unreachable!() };
+        assert!(!plan.live[i_x_as_f as usize]);
+        assert!(!plan.live[i_xf_as_i as usize]);
+        assert!(plan.live[i_shared_f as usize]);
         let _ = m.write();
     }
 
