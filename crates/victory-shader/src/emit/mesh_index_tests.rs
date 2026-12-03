@@ -401,6 +401,232 @@ mod gpu {
         .map_err(|e| format!("draw: {e}"))
     }
 
+    /// A mesh shader of one triangle whose three vertices' positions are
+    /// elements 0-2 of the typed SRV in the table at user data 0 (s8).
+    fn typed_position_ms(raw: bool) -> HostShader {
+        use crate::native::{ResourceType, UsedResource};
+        let mut words: Vec<u32> = vec![
+            0xD765_0001, // v_mbcnt_lo_u32_b32 v1, -1, 0
+            0x0001_00C1,
+            s_mov_b32(4, 8),    // s_mov_b32 s4, s8
+            s_mov_b32(5, 0x80), // s_mov_b32 s5, 0
+            0xF408_0302,
+            0xFA00_0000, // s_load_dwordx4 s[12:15], s[4:5], 0x0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE00C_2000,
+            0x8003_0401, // buffer_load_format_xyzw v[4:7], v1, s[12:15], 0 idxen
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            v_cmp_gt_u32_imm(3, 1),
+            s_and_saveexec_b32(16, VCC_LO),
+            s_cbranch_execz(2),
+            0xF800_08CF, // exp pos0 v4, v5, v6, v7 done
+            0x0706_0504,
+            s_mov_b32(EXEC_LO, 16),
+            0x7E12_02FF,
+            TRIANGLE, // v_mov_b32 v9, word
+            v_cmp_eq_u32_imm(0, 1),
+            s_and_saveexec_b32(16, VCC_LO),
+            s_cbranch_execz(2),
+            0xF800_0941, // exp prim v9, off, off, off done
+            0x0000_0009,
+            s_mov_b32(EXEC_LO, 16),
+        ];
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 10,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Ms(MeshIo {
+                outputs: vec![],
+                clip_cntl: 0,
+                threads: 32,
+                max_vertices: 3,
+                max_primitives: 1,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let position = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        };
+        let osg1 = container::signature(&[position], false);
+        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        crate::emit::typed_raw::with_typed_as_raw(raw, || {
+            let c = Container::parse(&bytes).expect("container");
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).expect("ir");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+            let io = io::raise(&p, &native).expect("io");
+            emit(&c, &native, &p, &st, &io, &res).expect("emit")
+        })
+    }
+
+    /// Mesh shaders load typed views made raw (`VICTORY_TYPED_AS_RAW`):
+    /// a triangle whose positions come from the view, in every format
+    /// that holds positions, covers what it covers through the host's own
+    /// typed view of R32G32B32A32_FLOAT.
+    #[test]
+    fn mesh_shaders_load_typed_views_made_raw() {
+        use crate::emit::host::{DrawBuffer, View, view_strides, with_draw_buffers};
+        use crate::emit::typed_raw::{layout, numeric, typed_raw_format};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        let _one = crate::emit::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no SM 6.6 hardware device; skipped");
+            return;
+        };
+        let ps = constant_color_ps();
+        let run = |ms: &HostShader, buffer: DrawBuffer| -> Vec<bool> {
+            let root = host
+                .root_signature_for(&[(ms, D3D12_SHADER_VISIBILITY_MESH)])
+                .expect("root signature");
+            let pso = host
+                .mesh_pipeline_with(&root, &ms.dxil, &ps)
+                .expect("mesh pipeline");
+            let view = View::TypedAt {
+                data: &[],
+                format: buffer.format,
+                bytes: buffer.bytes,
+                first: buffer.first,
+                count: buffer.count,
+                uav: false,
+                raw: buffer.raw,
+            };
+            let mut roots = vec![(
+                0,
+                Root::Constants(vec![0; ms.user_data_dwords().max(1) as usize]),
+            )];
+            if ms.root_srvs.contains(&crate::emit::VIEW_STRIDES) {
+                roots.push((
+                    1,
+                    Root::View {
+                        srv: true,
+                        data: view_strides(&[view]),
+                    },
+                ));
+            }
+            let texels = with_draw_buffers(vec![buffer], || {
+                host.draw(
+                    &root,
+                    &pso,
+                    &Draw {
+                        roots,
+                        textures: &[],
+                        samplers: &[],
+                        vertices: &[],
+                        stride: 0,
+                        size: (16, 16),
+                        mesh_groups: 1,
+                    },
+                )
+            })
+            .expect("draw");
+            texels.iter().map(|t| *t == LIT_COLOR).collect()
+        };
+        let positions = |low: f32| [[low, low], [low, 1.0], [1.0, low]];
+        let reference = |low: f32| {
+            let mut data = vec![0u32; 8];
+            for p in positions(low) {
+                data.extend([p[0], p[1], 0.5, 1.0].map(f32::to_bits));
+            }
+            data.resize(160, 0);
+            run(
+                &typed_position_ms(false),
+                DrawBuffer {
+                    data,
+                    format: DXGI_FORMAT(2),
+                    bytes: 16,
+                    first: 2,
+                    count: 32,
+                    raw: false,
+                },
+            )
+        };
+        let (plain, positive) = (reference(-1.0), reference(0.0));
+        assert!(
+            plain.iter().any(|&c| c) && positive.iter().any(|&c| c),
+            "the reference triangles cover pixels"
+        );
+        let ms = typed_position_ms(true);
+        let mut ran = 0;
+        for dxgi in 0..100u32 {
+            let Some(f) = typed_raw_format(dxgi) else {
+                continue;
+            };
+            // Positions need two channels of numbers between 0 and 1, and a
+            // depth inside the volume: three channels, or the missing 0.
+            if matches!(f.numeric, numeric::UINT | numeric::SINT) || f.widths().len() < 2 {
+                continue;
+            }
+            let low = if matches!(f.numeric, numeric::UNORM) || f.layout == layout::R11G11B10 {
+                0.0
+            } else {
+                -1.0
+            };
+            let mut bytes = vec![0u8; 2 * f.element as usize];
+            for p in positions(low) {
+                bytes.extend(crate::emit::typed_raw_tests::model_store(
+                    f,
+                    [p[0], p[1], 0.5, 1.0].map(f32::to_bits),
+                ));
+            }
+            bytes.resize(40 * f.element as usize, 0);
+            bytes.resize(bytes.len().next_multiple_of(4), 0);
+            let data: Vec<u32> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| u32::from_le_bytes(*b))
+                .collect();
+            let got = run(
+                &ms,
+                DrawBuffer {
+                    data,
+                    format: DXGI_FORMAT(dxgi as i32),
+                    bytes: f.element,
+                    first: 2,
+                    count: 32,
+                    raw: true,
+                },
+            );
+            let want = if low == 0.0 { &positive } else { &plain };
+            assert_eq!(&got, want, "format {dxgi}: the pixels the triangle covers");
+            ran += 1;
+        }
+        eprintln!("{ran} formats ran");
+        assert!(ran > 0);
+    }
+
     /// Diagnostic & regression probe on live hardware (Apple Silicon D3DMetal
     /// under Wine, or native D3D12) covering all three mesh-index cases:
     /// culled OOB indices, non-culled indices >= vertex count, and zero-vertex

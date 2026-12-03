@@ -8,8 +8,7 @@ use std::collections::{BTreeSet, HashSet};
 use super::super::bitcode::{Attr, Bin, Term, V, pred};
 use super::{
     Fields, Inst, Lower, Operand, Reg, Role, RootType, Site, Source, TYPED_F32_PROPS,
-    TYPED_I32_PROPS, TYPED_U32_PROPS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES,
-    Value, Why,
+    TYPED_I32_PROPS, TYPED_U32_PROPS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDES, Value, Why,
 };
 
 impl<'a> Lower<'a> {
@@ -167,9 +166,16 @@ impl<'a> Lower<'a> {
             .then(|| (rp.slot, a.offset / 4 + u32::from(*first)))
     }
 
+    /// The byte stride of the buffer view at heap index `index`, from the
+    /// view-stride table (`t`[`VIEW_STRIDES`]).
+    pub(super) fn stride_at(&mut self, index: V) -> V {
+        let word = self.view_word(index);
+        self.stride_from_word(word)
+    }
+
     /// Extracts the byte stride from a loaded `VIEW_STRIDES` dword.
     pub(super) fn stride_from_word(&mut self, word: V) -> V {
-        let bits = self.s.m.i32(VIEW_STRIDE_BITS);
+        let bits = self.s.m.i32(Self::stride_bits());
         self.s.m.bin(self.cur, Bin::And, word, bits)
     }
 

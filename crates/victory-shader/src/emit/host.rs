@@ -1109,6 +1109,36 @@ pub enum Root {
     UavData(Vec<u32>),
 }
 
+/// A typed buffer view for [`Host::draw`]'s heap, after its textures
+/// ([`with_draw_buffers`]): `count` elements of `bytes` bytes in `format`
+/// from element `first` of a buffer holding `data`, or with `raw` the raw
+/// view the host makes of it with typed views made raw.
+#[cfg(test)]
+#[derive(Clone)]
+pub struct DrawBuffer {
+    pub data: Vec<u32>,
+    pub format: DXGI_FORMAT,
+    pub bytes: u32,
+    pub first: u32,
+    pub count: u32,
+    pub raw: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static DRAW_BUFFERS: std::cell::RefCell<Vec<DrawBuffer>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with `buffers` in the view heap of this thread's
+/// [`Host::draw`]s, after their textures.
+#[cfg(test)]
+pub fn with_draw_buffers<R>(buffers: Vec<DrawBuffer>, f: impl FnOnce() -> R) -> R {
+    let before = DRAW_BUFFERS.with(|b| b.replace(buffers));
+    let r = f();
+    DRAW_BUFFERS.with(|b| b.replace(before));
+    r
+}
+
 /// Bindings for [`Host::draw`]: root arguments and the heap contents.
 #[cfg(test)]
 pub struct Draw<'a> {
@@ -1220,7 +1250,8 @@ impl Host {
             let views: ID3D12DescriptorHeap = dev
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: d.textures.len().max(1) as u32,
+                    NumDescriptors: (d.textures.len() + DRAW_BUFFERS.with(|b| b.borrow().len()))
+                        .max(1) as u32,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     ..Default::default()
                 })
@@ -1305,6 +1336,63 @@ impl Host {
                 at.ptr += i * sampler_size;
                 dev.CreateSampler(s, at);
             }
+            // An upload buffer holding these dwords.
+            let upload_words = |data: &[u32]| -> Result<ID3D12Resource, String> {
+                let b = make(
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    &buf_desc(((data.len() * 4).next_multiple_of(256)) as u64),
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                )?;
+                let mut p = std::ptr::null_mut();
+                b.Map(0, None, Some(&mut p)).map_err(err)?;
+                std::ptr::copy_nonoverlapping(data.as_ptr(), p.cast::<u32>(), data.len());
+                b.Unmap(0, None);
+                Ok(b)
+            };
+            for (j, b) in DRAW_BUFFERS
+                .with(|b| b.borrow().clone())
+                .into_iter()
+                .enumerate()
+            {
+                let buffer = upload_words(&b.data)?;
+                let (format, first, count, flags) = if b.raw {
+                    let start = u64::from(b.first) * u64::from(b.bytes);
+                    let v =
+                        super::typed_raw_view(b.format.0 as u32, start, b.count, raw_view_align())
+                            .ok_or("a typed view the shader cannot read raw")?;
+                    (
+                        DXGI_FORMAT_R32_TYPELESS,
+                        v.start / 4,
+                        (v.len / 4) as u32,
+                        D3D12_BUFFER_SRV_FLAG_RAW,
+                    )
+                } else {
+                    (
+                        b.format,
+                        u64::from(b.first),
+                        b.count,
+                        D3D12_BUFFER_SRV_FLAG_NONE,
+                    )
+                };
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: first,
+                            NumElements: count,
+                            StructureByteStride: 0,
+                            Flags: flags,
+                        },
+                    },
+                };
+                let mut at = views.GetCPUDescriptorHandleForHeapStart();
+                at.ptr += (d.textures.len() + j) * view_size;
+                dev.CreateShaderResourceView(&buffer, Some(&desc), at);
+                keep.push(buffer);
+            }
             let vb = if d.vertices.is_empty() {
                 None
             } else {
@@ -1344,6 +1432,11 @@ impl Host {
                         let mut at = heap.GetGPUDescriptorHandleForHeapStart();
                         at.ptr += (index * size) as u64;
                         list.SetGraphicsRootDescriptorTable(*param, at);
+                    }
+                    Root::View { srv: true, data } => {
+                        let b = upload_words(data)?;
+                        list.SetGraphicsRootShaderResourceView(*param, b.GetGPUVirtualAddress());
+                        keep.push(b);
                     }
                     Root::View { .. } | Root::Uav(_) | Root::UavData(_) => {
                         return Err("root views in a draw".into());
@@ -1500,6 +1593,20 @@ pub enum View<'a> {
     Cbv(&'a [u32]),
     /// A buffer SRV over these dwords.
     Buffer { data: &'a [u32], stride: Stride },
+    /// A typed view of `count` elements of `bytes` bytes in `format` from
+    /// element `first` of a buffer holding `data`: an SRV, or with `uav`
+    /// a UAV, read back whole like the UAVs. With `raw` the view is made
+    /// as the host makes it with typed views made raw
+    /// ([`super::typed_raw_view`]): a raw view of the same bytes.
+    TypedAt {
+        data: &'a [u32],
+        format: DXGI_FORMAT,
+        bytes: u32,
+        first: u32,
+        count: u32,
+        uav: bool,
+        raw: bool,
+    },
     /// Title memory: a buffer holding these dwords viewed raw, as an SRV at
     /// its index and a UAV at the next (whose entry is [`View::Pair`]),
     /// read back like the UAVs.
@@ -1534,15 +1641,53 @@ pub fn view_strides(views: &[View]) -> Vec<u32> {
     views
         .iter()
         .map(|v| match *v {
-            View::Buffer { stride: Stride::Raw, .. } | View::RawUav(_) => 4,
-            View::Buffer { stride: Stride::Typed, .. } => 16,
-            View::Buffer { stride: Stride::Structured(n), .. } => n,
-            View::Buffer { stride: Stride::Format(f, n), .. } | View::TypedUav(f, _, n) => n | kind(f),
+            View::Buffer {
+                stride: Stride::Raw,
+                ..
+            }
+            | View::RawUav(_) => 4,
+            View::Buffer {
+                stride: Stride::Typed,
+                ..
+            } => 16,
+            View::Buffer {
+                stride: Stride::Structured(n),
+                ..
+            } => n,
+            View::Buffer {
+                stride: Stride::Format(f, n),
+                ..
+            }
+            | View::TypedUav(f, _, n) => n | kind(f),
+            View::TypedAt {
+                format,
+                bytes,
+                first,
+                count,
+                raw,
+                ..
+            } => {
+                let bits = if raw {
+                    let start = u64::from(first) * u64::from(bytes);
+                    super::typed_raw_view(format.0 as u32, start, count, raw_view_align())
+                        .map_or(0, |v| v.bits)
+                } else {
+                    0
+                };
+                bytes | kind(format) | bits
+            }
             View::HalfUav(_) => 8,
             View::HalfUintUav(_) => 8 | super::VIEW_INTEGER,
             _ => 0,
         })
         .collect()
+}
+
+/// Where a raw view may start in its buffer: any dword under Wine (our
+/// D3D12, D3DMetal), 16 bytes elsewhere.
+#[cfg(test)]
+pub fn raw_view_align() -> u64 {
+    if under_wine() { 4 } else { 16 }
 }
 
 /// How [`View::Buffer`] is viewed.
@@ -2008,6 +2153,106 @@ impl Host {
                         };
                         dev.CreateShaderResourceView(&b, Some(&desc), at);
                         keep.push(b);
+                    }
+                    View::TypedAt {
+                        data,
+                        format,
+                        bytes,
+                        first,
+                        count,
+                        uav,
+                        raw,
+                    } => {
+                        let n = data.len() as u32;
+                        let size = u64::from(n) * 4;
+                        let flags = if uav {
+                            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                        } else {
+                            D3D12_RESOURCE_FLAG_NONE
+                        };
+                        let b = make(
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            &buffer(size, flags),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        let up = upload(data)?;
+                        list.CopyBufferRegion(&b, 0, &up, 0, size);
+                        list.ResourceBarrier(&[transition(
+                            &b,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            if uav {
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                            } else {
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                    | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                            },
+                        )]);
+                        keep.push(up);
+                        // The view as the title asks for it, or the raw
+                        // view the host makes of it.
+                        let (format, first, count, raw) = if raw {
+                            let start = u64::from(first) * u64::from(bytes);
+                            let v = super::typed_raw_view(
+                                format.0 as u32,
+                                start,
+                                count,
+                                raw_view_align(),
+                            )
+                            .ok_or("a typed view the shader cannot read raw")?;
+                            (
+                                DXGI_FORMAT_R32_TYPELESS,
+                                v.start / 4,
+                                (v.len / 4) as u32,
+                                true,
+                            )
+                        } else {
+                            (format, u64::from(first), count, false)
+                        };
+                        if uav {
+                            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                                Format: format,
+                                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                    Buffer: D3D12_BUFFER_UAV {
+                                        FirstElement: first,
+                                        NumElements: count,
+                                        Flags: if raw {
+                                            D3D12_BUFFER_UAV_FLAG_RAW
+                                        } else {
+                                            D3D12_BUFFER_UAV_FLAG_NONE
+                                        },
+                                        ..Default::default()
+                                    },
+                                },
+                            };
+                            dev.CreateUnorderedAccessView(&b, None, Some(&desc), at);
+                            let rb = make(
+                                D3D12_HEAP_TYPE_READBACK,
+                                &buffer(size, D3D12_RESOURCE_FLAG_NONE),
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                            )?;
+                            uavs.push((b, None, n, rb));
+                        } else {
+                            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: format,
+                                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Buffer: D3D12_BUFFER_SRV {
+                                        FirstElement: first,
+                                        NumElements: count,
+                                        StructureByteStride: 0,
+                                        Flags: if raw {
+                                            D3D12_BUFFER_SRV_FLAG_RAW
+                                        } else {
+                                            D3D12_BUFFER_SRV_FLAG_NONE
+                                        },
+                                    },
+                                },
+                            };
+                            dev.CreateShaderResourceView(&b, Some(&desc), at);
+                            keep.push(b);
+                        }
                     }
                     View::Memory(_) | View::NullPair => {
                         let n = match *v {

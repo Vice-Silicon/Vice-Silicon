@@ -9829,6 +9829,7 @@ impl Meter {
             crate::shadow::log_refreshed(report_frames);
             log_in_place_whole(report_frames);
             crate::tiled::log_made(report_frames);
+            crate::descriptor::host::log_typed_raw(report_frames);
             crate::direct::log_frame(report_frames);
             crate::alias::log_unaliased();
             {

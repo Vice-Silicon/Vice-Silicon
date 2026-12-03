@@ -4628,6 +4628,11 @@ uint ps() : SV_Target { return 1; }
     /// format-correct w through the host descriptor.
     #[test]
     fn three_channel_typed_srvs_reach_shaders_with_their_own_stride() {
+        // (Typed views made raw are read by translated shaders only:
+        // this test's own typed shader reads nothing through one.)
+        if victory_shader::emit::typed_as_raw() {
+            return;
+        }
         if !crate::under_wine() {
             return;
         }
@@ -7766,6 +7771,104 @@ void main(uint3 id : SV_DispatchThreadID) {
         });
         crate::host::wait_for_releases();
         assert!(shown.upgrade().is_none(), "released after retirement");
+    }
+
+    /// With `VICTORY_TYPED_AS_RAW=1`, a typed buffer view of title memory is
+    /// a raw view of the title buffer's own copy wherever it starts (no
+    /// texture buffer, no copy of its own), shader and unordered views
+    /// alike, and its view-stride word says how the shader converts it.
+    /// Without the switch nothing to check.
+    #[test]
+    fn typed_views_made_raw_are_their_buffers() {
+        use victory_shader::emit::typed_raw::{
+            VIEW_RAW_LAYOUT_SHIFT, VIEW_RAW_PHASE_SHIFT, VIEW_TYPED_RAW, layout,
+        };
+        if !victory_shader::emit::typed_as_raw() {
+            eprintln!("typed views made raw: VICTORY_TYPED_AS_RAW=1 is not set; nothing to check");
+            return;
+        }
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let src = buffer(1 << 16);
+        let (bytes, _) = crate::resource::buffer_bytes(src).unwrap();
+        let start = bytes as u64;
+        let copy = crate::shadow::find(start, 1 << 16).expect("the buffer's copy");
+        // SAFETY: a live buffer.
+        let writable = unsafe { copy.buffer.GetDesc() }.Flags.0
+            & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0
+            != 0;
+        // SAFETY: a plain CPU-side heap of one view.
+        let cpu: ID3D12DescriptorHeap = unsafe {
+            host.device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+        }
+        .unwrap();
+        // SAFETY: a live heap.
+        let at = unsafe { cpu.GetCPUDescriptorHandleForHeapStart() };
+        let made = crate::descriptor::host::typed_raw_made();
+        // R32_UINT 100 bytes in, R16G16B16A16_FLOAT 104 bytes in (off
+        // a 16-byte boundary), R16_UINT 6 bytes in (off a dword): the
+        // raw view starts on a dword under Wine, 16 bytes elsewhere,
+        // and the phase is the rest.
+        let align = if crate::under_wine() { 4 } else { 16 };
+        for (format, offset, shape) in [
+            (42, 100, layout::X32),
+            (10, 104, layout::X16 + 3),
+            (57, 6, layout::X16),
+        ] {
+            let phase = ((start + offset) % align) as u32;
+            for uav in [false, true] {
+                if uav && !writable {
+                    continue;
+                }
+                let (buffer, own, bits) = crate::descriptor::host::typed_raw_for_tests(
+                    format,
+                    start + offset,
+                    16,
+                    uav,
+                    at,
+                )
+                .expect("a typed view made raw");
+                assert!(
+                    buffer == copy.buffer && !own,
+                    "format {format}: on the buffer's own copy"
+                );
+                assert_ne!(bits & VIEW_TYPED_RAW, 0);
+                assert_eq!(
+                    bits >> VIEW_RAW_PHASE_SHIFT & 0xF,
+                    phase,
+                    "format {format}: its phase"
+                );
+                assert_eq!(
+                    bits >> VIEW_RAW_LAYOUT_SHIFT & 0xF,
+                    shape,
+                    "format {format}: its layout"
+                );
+            }
+        }
+        assert!(crate::descriptor::host::typed_raw_made() > made);
+        // A title's placed typed view (R32_UINT, 16 elements, 100 bytes
+        // in) through the standard path: the buffer's copy.
+        let resource: [u32; 14] = [1, 0, 0, 0, 1 << 16, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+        let mut desc = [0u32; 16];
+        desc[..10].copy_from_slice(&[42, 1, 5768, 0, 0, 0, 16, 0, 0, 0]);
+        (desc[10], desc[11]) = (((start + 100) as u32), ((start + 100) >> 32) as u32);
+        let view = View::Placed(false, resource, desc);
+        let made = crate::descriptor::host::make_view(&view, at).expect("a view");
+        // SAFETY: a live buffer.
+        let width = unsafe { made.GetDesc() }.Width;
+        assert_eq!(width, 1 << 16, "the buffer's copy");
+        assert_ne!(
+            crate::descriptor::host::stride_word(&view) & VIEW_TYPED_RAW,
+            0
+        );
+        let (found, address, len) = crate::descriptor::host::view_copy(&view).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&found, &copy) && (address, len) == (start + 100, 64));
     }
 
     #[test]

@@ -74,13 +74,25 @@ fn build() -> &'static [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        key(
+        let k = key(
             victory_shader::SOURCE_HASH,
             ENCODING,
             limit,
             host_wave32(),
             victory_shader::emit::thread_ticket(),
-        )
+        );
+        // Typed buffer views read and written as raw views
+        // (`VICTORY_TYPED_AS_RAW`): entries of their own, the others' keys
+        // unchanged.
+        if victory_shader::emit::typed_as_raw() {
+            tracing::info!("typed buffer views are made raw views, converted in the shaders (VICTORY_TYPED_AS_RAW)");
+            let mut h = blake3::Hasher::new();
+            h.update(&k);
+            h.update(b"typed as raw");
+            *h.finalize().as_bytes()
+        } else {
+            k
+        }
     })
 }
 

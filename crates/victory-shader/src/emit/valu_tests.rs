@@ -3397,6 +3397,11 @@ fn a_format_load_read_as_halves_loads_the_integer() {
             v.validate(&mut dxil).expect("DXIL validation failed");
         }
     }
+    // With typed views made raw (`VICTORY_TYPED_AS_RAW`) no view is named:
+    // the shader takes a 16-bit channel's bits from the title's own view.
+    let as_halves_raw =
+        super::typed_raw::with_typed_as_raw(true, || lowered(&[&load[..], &[half]].concat()));
+    assert!(as_halves_raw.half_views.is_empty());
     // Element 0 of an R16_UINT buffer holds the half 1.0 (0x3c00).
     let data = [0x0000_3c00u32, 0];
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -3439,6 +3444,56 @@ fn a_format_load_read_as_halves_loads_the_integer() {
                 out[0][0],
                 1.0f32.to_bits(),
                 "{label}, {name}: the half read as an integer's bits"
+            );
+        }
+        // Made raw, a float view (the title's) and an integer one alike.
+        for format in [
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_FLOAT,
+            DXGI_FORMAT_R16_UINT,
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_SNORM,
+        ] {
+            let shader = &as_halves_raw;
+            let (root, pso) = host
+                .compute_pipeline(shader)
+                .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+            let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            let views = [
+                View::TypedAt {
+                    data: &data,
+                    format,
+                    bytes: 2,
+                    first: 0,
+                    count: 2,
+                    uav: false,
+                    raw: true,
+                },
+                View::RawUav(1),
+            ];
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(ud)),
+                            (
+                                1,
+                                Root::View {
+                                    srv: true,
+                                    data: super::host::view_strides(&views),
+                                },
+                            ),
+                        ],
+                        views: &views,
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+            assert_eq!(
+                out[0][0],
+                1.0f32.to_bits(),
+                "{label}, {format:?} made raw: the half's bits"
             );
         }
         ran += 1;

@@ -290,6 +290,10 @@ mod synthetic_tests;
 mod msc_tests;
 #[cfg(test)]
 mod typed_buffer_tests;
+#[cfg(all(test, windows))]
+mod typed_raw_tests;
+pub mod typed_raw;
+pub use typed_raw::{TypedRawView, typed_as_raw, typed_raw_format, typed_raw_view};
 #[cfg(windows)]
 pub mod validator;
 #[cfg(all(test, windows))]
