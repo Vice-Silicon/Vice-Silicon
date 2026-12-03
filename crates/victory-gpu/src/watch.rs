@@ -474,6 +474,18 @@ fn note_opened_under_lock(page: usize) {
     }
 }
 
+thread_local! {
+    /// `VICTORY_GUARD_FAST_CHECK`: the pages this thread's refresh committed
+    /// without the guard lock, for the compare after its copy.
+    static FAST_COMMITTED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The pages this thread committed without the guard lock since the last
+/// call (`VICTORY_GUARD_FAST_CHECK`).
+pub(crate) fn take_fast_committed() -> Vec<usize> {
+    FAST_COMMITTED.with_borrow_mut(std::mem::take)
+}
+
 /// A fault on the block `page` by the thread holding the guard lock: write
 /// access back now, marked changed before the lock is released.
 // shortcut: assumes a read-only block this thread writes while holding the
@@ -494,6 +506,29 @@ struct Held {
     since: std::time::Instant,
     #[cfg(feature = "diagnostics")]
     line: u32,
+}
+
+/// `VICTORY_GUARD_FAST`: pages that may no longer be `READY`, and every
+/// page showing the same memory as one of them (under the guard lock, before
+/// the change touches them).
+fn unready(g: &Guards, pages: impl IntoIterator<Item = usize>) {
+    if !crate::guard_fast::on() {
+        return;
+    }
+    for page in pages {
+        crate::guard_fast::unready(page);
+        for &other in g.alias_of.get(&page).into_iter().flatten() {
+            crate::guard_fast::unready(other);
+        }
+    }
+}
+
+/// Whether page `page` is as the guard pass finds a page guarded already:
+/// guarded, not being guarded, opened or written by the kernel, and every
+/// page showing the same memory guarded and quiet too (under the guard lock).
+fn ready_now(g: &Guards, page: usize) -> bool {
+    let quiet = |p: usize| g.protected.contains(&p) && !g.guarding.contains_key(&p) && !is_opening(g, p) && !is_busy(g, p);
+    quiet(page) && g.alias_of.get(&page).is_none_or(|links| links.iter().all(|&a| quiet(a)))
 }
 
 #[track_caller]
@@ -537,6 +572,7 @@ impl Held {
                 let page = slot.swap(0, AcqRel);
                 if page != 0 {
                     self.protected.remove(&page);
+                    unready(self, [page]);
                     if let Some(op) = self.guarding.get_mut(&page) {
                         op.reopen = true;
                         op.skip_commit = true;
@@ -839,6 +875,7 @@ impl Drop for Tracked {
                 if g.protected.remove(&page) {
                     to_open.push(page);
                 }
+                unready(&g, [page]);
                 if let Some(op) = g.guarding.get_mut(&page) {
                     op.reopen = true;
                     op.skip_commit = true;
@@ -1026,6 +1063,12 @@ impl Tracked {
         let mut unmapped = Vec::new();
         let mut taken: BTreeSet<usize> = BTreeSet::new();
         let mut out: Vec<(Runs, Runs)> = Vec::with_capacity(ranges.len());
+        // Pages already guarded, committed without the guard lock (VICTORY_GUARD_FAST).
+        let (fast, whole) = if crate::guard_fast::on() {
+            self.commit_ready(&whole)
+        } else {
+            (Vec::new(), whole)
+        };
         if whole.is_empty() {
             for (i, &(from, to)) in clipped.iter().enumerate() {
                 out.push(split_runs(&pages[i], from, to, &unmapped));
@@ -1039,7 +1082,7 @@ impl Tracked {
         let mut g = guards();
         #[cfg(feature = "diagnostics")]
         drop(waited);
-        let mut committed: BTreeSet<usize> = BTreeSet::new();
+        let mut committed: BTreeSet<usize> = fast.into_iter().collect();
         protect_with_aliases(&mut g, &whole, &[], true, Some(&mut unmapped), |pages| {
             let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
             for &page in pages {
@@ -1104,6 +1147,14 @@ impl Tracked {
         let end = first + pages[first..].partition_point(|&p| p < end_whole);
         let whole = &pages[first..end];
         let mut unmapped = Vec::new();
+        // Pages already guarded, committed without the guard lock (VICTORY_GUARD_FAST).
+        let rest;
+        let whole = if crate::guard_fast::on() {
+            rest = self.commit_ready(whole).1;
+            &rest[..]
+        } else {
+            whole
+        };
         if !whole.is_empty() {
             #[cfg(feature = "diagnostics")]
             let waited = Timed(std::time::Instant::now(), crate::copystat::C::GuardWaitUs);
@@ -1124,6 +1175,88 @@ impl Tracked {
         }
         unmapped.sort_unstable();
         split_runs(&pages, from, to, &unmapped)
+    }
+
+    /// `VICTORY_GUARD_FAST`: commits whole pages `whole` without the guard
+    /// lock if every one reads `READY`: under this tracker's changed lock and
+    /// then its saved bytes' (the nesting `taken_many` keeps), each page whose
+    /// word is still the word read first is cleared from both. Returns the
+    /// pages so committed and those left to the locked way (all of them when
+    /// one was not `READY`; else those whose word moved meanwhile).
+    ///
+    /// The fault handler clears a page's word under the guard lock before it
+    /// marks the page changed in each tracker, under that tracker's changed
+    /// lock: a page this clears either kept its word through the clearing
+    /// (and a later fault marks it again after), or is left changed.
+    fn commit_ready(&self, whole: &[usize]) -> (Vec<usize>, Vec<usize>) {
+        use crate::guard_fast::{Count, READY, count, word};
+        if whole.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let words: Vec<u32> = whole.iter().map(|&p| word(p)).collect();
+        if words.iter().any(|w| w & READY == 0) {
+            count(Count::Locked, 1);
+            return (Vec::new(), whole.to_vec());
+        }
+        let (mut committed, mut left) = (Vec::with_capacity(whole.len()), Vec::new());
+        {
+            let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut saved = self.changed.1.lock().unwrap_or_else(|e| e.into_inner());
+            for (&page, &w0) in whole.iter().zip(&words) {
+                if word(page) == w0 {
+                    changed.remove(&page);
+                    saved.bytes.remove(&page);
+                    committed.push((page, w0));
+                } else {
+                    left.push(page);
+                }
+            }
+            set_dirty(self.changed.2, !changed.is_empty());
+        }
+        count(Count::Fast, 1);
+        count(Count::FastPages, committed.len() as u64);
+        count(Count::Raced, left.len() as u64);
+        if crate::guard_fast::shadow_on() {
+            // Each page committed whose word did not move since must be one
+            // the locked pass finds guarded already.
+            let g = guards();
+            for &(page, w0) in &committed {
+                if word(page) == w0 {
+                    count(Count::Shadowed, 1);
+                    if !ready_now(&g, page) {
+                        count(Count::Disagreed, 1);
+                    }
+                }
+            }
+        }
+        let committed: Vec<usize> = committed.into_iter().map(|(p, _)| p).collect();
+        if crate::guard_fast::check_on() {
+            FAST_COMMITTED.with_borrow_mut(|f| f.extend(committed.iter().copied()));
+        }
+        (committed, left)
+    }
+
+    /// `f(page)` for each of `pages` that is guarded, clean in this tracker,
+    /// tracked, and not being guarded, opened or written by the kernel: all
+    /// under the guard lock, so no title write lands while `f` reads it
+    /// (`VICTORY_GUARD_FAST_CHECK`).
+    pub(crate) fn for_guarded_clean(&self, pages: &[usize], mut f: impl FnMut(usize)) {
+        if pages.is_empty() {
+            return;
+        }
+        let g = guards();
+        let changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+        for &p in pages {
+            if g.protected.contains(&p)
+                && !g.guarding.contains_key(&p)
+                && !is_opening(&g, p)
+                && !is_busy(&g, p)
+                && !changed.contains(&p)
+                && !self.is_untracked(p)
+            {
+                f(p);
+            }
+        }
     }
 
     /// Whether page `page` (a page number) changed since it was taken.
@@ -1277,6 +1410,8 @@ fn protect_with_aliases(
     if primary.is_empty() {
         return Vec::new();
     }
+    #[cfg(test)]
+    tests::PASSES.with(|n| n.set(n.get() + 1));
 
     let mut prim: Vec<usize> = primary.to_vec();
     prim.sort_unstable();
@@ -1338,6 +1473,15 @@ fn protect_with_aliases(
         }
     }
 
+    if crate::guard_fast::on() {
+        // Found guarded already; with aliases unchecked (`protect`) a page
+        // may still show memory an unguarded alias writes: asked again.
+        for &p in &already_ready {
+            if ready_now(g, p) {
+                crate::guard_fast::ready(p);
+            }
+        }
+    }
     causes::protect_asked(already_ready.len(), candidates.len());
     if !already_ready.is_empty() {
         on_commit(&already_ready);
@@ -1350,6 +1494,7 @@ fn protect_with_aliases(
         return all_taken;
     }
 
+    unready(g, candidates.iter().copied());
     let op_id = g.next_guard_op;
     g.next_guard_op = g.next_guard_op.wrapping_add(1).max(1);
     for &page in &candidates {
@@ -1512,11 +1657,19 @@ fn protect_with_aliases(
     // page in `newly_taken` could fault and reopen while unlocked, only for
     // the caller to clear its dirty flag afterwards.
     if !newly_taken.is_empty() {
+        if crate::guard_fast::on() {
+            for &p in &newly_taken {
+                if ready_now(g, p) {
+                    crate::guard_fast::ready(p);
+                }
+            }
+        }
         on_commit(&newly_taken);
         all_taken.extend(newly_taken);
     }
 
     if !reopen_cancelled.is_empty() {
+        unready(g, reopen_cancelled.iter().copied());
         open_sorted_pages(g, &reopen_cancelled);
     }
     GUARDING_CV.notify_all();
@@ -1701,6 +1854,7 @@ fn changed(g: &mut Held, first: usize, last: usize, save: bool, why: Open) -> bo
         }
     }
     let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
+    unready(g, to_open.iter().copied().chain(others.iter().copied()));
     cancel_guarding_aliases(g, &others);
     #[cfg(feature = "diagnostics")]
     {
@@ -1789,6 +1943,7 @@ pub fn writing(at: usize, len: usize) -> Writing {
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     let mut g = guards();
     g.busy.push((first, last));
+    unready(&g, first..last);
     causes::own_bytes(len);
     loop {
         changed(&mut g, first, last, true, Open::Own(causes::own()));
@@ -1848,6 +2003,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) -> Writing {
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     let mut g = guards();
     g.busy.push((first, last));
+    unready(&g, first..last);
     loop {
         remapped(&mut g, first, last);
         if g.guarding.range(first..last).next().is_some() {
@@ -1885,6 +2041,7 @@ pub(crate) fn allocation_len(at: usize) -> usize {
 
 /// [`title_memory_remapped`] of pages `[first, last)`, under the guard lock.
 fn remapped(g: &mut Held, first: usize, last: usize) {
+    unready(g, first..last);
     // What it showed is gone already: nothing to keep.
     changed(g, first, last, false, Open::Remap);
     mark_retaken(g, first, last);
@@ -2055,6 +2212,7 @@ fn mark_written_guarded(g: &mut Held, first: usize, last: usize, open: &[usize],
     for page in open {
         g.protected.remove(page);
     }
+    unready(g, open.iter().copied());
     causes::opened(why, open.len());
     causes::kept_guarded(g.protected.range(first..last).count());
     let others: Vec<usize> = g
@@ -2199,6 +2357,8 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
                     links.push(y);
                 }
                 mirror.insert_link(x, y);
+                crate::guard_fast::unready(x);
+                crate::guard_fast::unready(y);
             }
         }
         ALIAS_COUNT.store(mirror.map.len(), Ordering::Release);
@@ -2773,6 +2933,43 @@ pub(crate) mod tests {
         }
     }
 
+    /// `VICTORY_GUARD_FAST` (with its shadow check): two copies on one
+    /// guard page. The first take guards it (a pass); the second copy then
+    /// commits it without the guard lock (no pass), the shadow check agreeing.
+    /// A title write opens the page: neither copy's take is fast then, the
+    /// first guards it again, and the second commits fast again.
+    #[test]
+    fn a_page_guarded_already_is_committed_without_the_guard_lock() {
+        use crate::guard_fast::{Count, counted};
+        crate::guard_fast::set_for_test(Some(true));
+        let p = pool(1);
+        let half = PAGE / 2;
+        let a = track(p, half, true).expect("pool memory is tracked");
+        let b = track(p + half, half, true).expect("pool memory is tracked");
+        let passes = || PASSES.with(std::cell::Cell::get);
+        let (fast, disagreed) = (counted(Count::Fast), counted(Count::Disagreed));
+        PASSES.with(|n| n.set(0));
+        assert_eq!(a.take_split(p, p + half), (vec![(p, p + half)], Vec::new()));
+        assert_eq!(passes(), 1, "the first copy guards the page");
+        assert_eq!(b.take_split(p + half, p + PAGE), (vec![(p + half, p + PAGE)], Vec::new()));
+        assert_eq!(passes(), 1, "the second commits it without a pass");
+        assert_eq!(counted(Count::Fast), fast + 1);
+        assert!(a.clean() && b.clean());
+        // SAFETY: a byte of our pool (the guarded page faults into the handler).
+        unsafe { ((p + 8) as *mut u8).write_volatile(1) };
+        assert!(!a.clean() && !b.clean());
+        assert_eq!(crate::guard_fast::word(p / PAGE) & crate::guard_fast::READY, 0, "the fault cleared READY");
+        assert_eq!(b.take_split(p + half, p + PAGE), (vec![(p + half, p + PAGE)], Vec::new()));
+        assert_eq!(passes(), 2, "not READY: the locked way, which guards it again");
+        assert_eq!(a.take_split(p, p + half), (vec![(p, p + half)], Vec::new()));
+        assert_eq!(passes(), 2, "READY again: fast");
+        assert_eq!(counted(Count::Fast), fast + 2);
+        assert_eq!(counted(Count::Disagreed), disagreed, "the locked pass agrees each time");
+        drop((a, b));
+        free(p);
+        crate::guard_fast::set_for_test(None);
+    }
+
     #[test]
     fn take_split_many_batches_contiguous_ranges_into_one_protect() {
         let p = pool(8);
@@ -2990,6 +3187,8 @@ pub(crate) mod tests {
     thread_local! {
         /// `VirtualProtect` calls this thread made in `protect`.
         pub(super) static PROTECTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Guard passes ([`super::protect_with_aliases`] calls with pages).
+        pub(super) static PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     /// `single` views of one page each side by side, as the runtime's page
