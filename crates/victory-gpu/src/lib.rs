@@ -22,6 +22,7 @@ pub mod bench;
 #[cfg(windows)]
 mod back_split;
 mod refresh_split;
+mod mem_census;
 #[cfg(windows)]
 mod backend;
 #[cfg(windows)]

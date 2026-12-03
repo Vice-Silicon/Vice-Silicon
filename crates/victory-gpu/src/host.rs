@@ -2339,8 +2339,9 @@ pub(crate) struct HostList {
     work: std::sync::atomic::AtomicU8,
     /// Clamped indirect arguments (`crate::indirect`), reused by each
     /// inline execution in turn in legacy sync mode; replaced by a bigger one
-    /// when too small.
-    arguments: Mutex<Option<ID3D12Resource>>,
+    /// when too small. With the census's count of it while it is the list's
+    /// (`VICTORY_MEM_CENSUS`).
+    arguments: Mutex<Option<(ID3D12Resource, crate::mem_census::Live)>>,
     /// Bump-allocated disjoint 16-byte-aligned inline argument slices used in
     /// narrow clamp sync mode (`VICTORY_CLAMP_SYNC=1`) so consecutive inline
     /// clamps have zero WAR hazard against earlier `ExecuteIndirect` calls.
@@ -2632,6 +2633,8 @@ struct ArgumentChunk {
     buffer: ID3D12Resource,
     gpu: u64,
     capacity: u64,
+    /// The census's count of the chunk while it lives (`VICTORY_MEM_CENSUS`).
+    _live: crate::mem_census::Live,
 }
 
 /// Tracks title-address ranges written on the GPU earlier in a host list so
@@ -2803,6 +2806,10 @@ impl ArgumentArena {
                 buffer,
                 gpu,
                 capacity,
+                _live: crate::mem_census::Live::new(
+                    crate::mem_census::LiveSite::ArgumentChunks,
+                    capacity,
+                ),
             });
             self.used = 0;
         }
@@ -6794,14 +6801,19 @@ impl HostList {
     /// its uses (`crate::indirect`).
     pub(crate) fn arguments(&self, bytes: u64) -> Option<ID3D12Resource> {
         let mut arguments = self.arguments.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: a plain query on a live buffer.
-        if let Some(b) = arguments.as_ref().filter(|b| unsafe { b.GetDesc() }.Width >= bytes) {
+        if let Some((b, _)) = arguments.as_ref().filter(|(b, _)| {
+            // SAFETY: a plain query on a live buffer.
+            unsafe { b.GetDesc() }.Width >= bytes
+        }) {
             return Some(b.clone());
         }
-        let (made, _) = host()?.shared_buffer(bytes.next_power_of_two().max(1 << 16))?;
+        let size = bytes.next_power_of_two().max(1 << 16);
+        let (made, _) = host()?.shared_buffer(size)?;
         name(&made, || "indirect arguments".into());
+        let live =
+            crate::mem_census::Live::new(crate::mem_census::LiveSite::IndirectArguments, size);
         // Commands recorded earlier may still name the smaller one.
-        if let Some(old) = arguments.replace(made.clone()) {
+        if let Some((old, _)) = arguments.replace((made.clone(), live)) {
             self.keep(&old);
         }
         Some(made)
@@ -8527,7 +8539,9 @@ impl HostMemory for Host {
     type Residency = HostResidency;
 
     /// A GPU-only buffer of `size` bytes in the copy-destination state.
+    #[track_caller]
     fn default_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        crate::mem_census::made("default buffer", size.max(1));
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -8558,12 +8572,14 @@ impl HostMemory for Host {
     }
 
     /// A buffer in the upload heap, mapped for writing.
+    #[track_caller]
     fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         self.mapped_buffer(size, false)
     }
 
     /// A buffer in the readback heap, mapped for reading, in the
     /// copy-destination state.
+    #[track_caller]
     fn readback_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         self.mapped_buffer(size, true)
     }
@@ -8572,7 +8588,9 @@ impl HostMemory for Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
+    #[track_caller]
     fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        crate::mem_census::made("shared buffer", size.max(1));
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -9363,7 +9381,9 @@ impl HostGraphicsBindings for HostList {
 impl Host {
     /// An unmapped `D3D12_HEAP_TYPE_READBACK` buffer of `size` bytes in
     /// `D3D12_RESOURCE_STATE_COPY_DEST`.
+    #[track_caller]
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        crate::mem_census::made("readback buffer", size.max(1));
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
             ..Default::default()
@@ -9404,7 +9424,9 @@ impl Host {
 
     /// A mapped buffer of `size` bytes: upload memory, or (`readback`)
     /// readback memory in the copy-destination state.
+    #[track_caller]
     fn mapped_buffer(&self, size: u64, readback: bool) -> Option<(ID3D12Resource, *mut u8)> {
+        crate::mem_census::made("mapped buffer", size.max(1));
         let heap = D3D12_HEAP_PROPERTIES {
             Type: if readback { D3D12_HEAP_TYPE_READBACK } else { D3D12_HEAP_TYPE_UPLOAD },
             ..Default::default()
@@ -10648,7 +10670,64 @@ pub(crate) fn with_bury_lag<R>(lag: u64, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-struct Retired(#[allow(dead_code)] Box<dyn std::any::Any + Send>);
+struct Retired(
+    #[allow(dead_code)] Box<dyn std::any::Any + Send>,
+    /// What it counts in the census's queues (zeros with the census off).
+    crate::mem_census::Size,
+);
+
+/// The census's size of `what` (`VICTORY_MEM_CENSUS`; zeros while off).
+fn census_sized(what: &(dyn std::any::Any + Send)) -> crate::mem_census::Size {
+    if crate::mem_census::on() {
+        census_size(what)
+    } else {
+        (0, 0)
+    }
+}
+
+/// What `what` counts in the census's queues, for the types the host
+/// retires and releases: (objects, of them those of a type the census does
+/// not know). A retired submission batch counts as one object of an
+/// unknown type: what it holds is shared with live objects. No bytes: a
+/// description's size is not what an object holds (`crate::mem_census::Size`).
+fn census_size(what: &(dyn std::any::Any + Send)) -> crate::mem_census::Size {
+    let known = |n: usize| (n as u64, 0);
+    if what.is::<ID3D12Resource>() || what.is::<ID3D12Heap>() {
+        known(1)
+    } else if let Some(v) = what.downcast_ref::<Vec<ID3D12Resource>>() {
+        known(v.len())
+    } else if let Some(v) = what.downcast_ref::<Vec<ID3D12Heap>>() {
+        known(v.len())
+    } else if let Some(v) = what.downcast_ref::<Vec<ArgumentChunk>>() {
+        known(v.len())
+    } else if let Some(v) = what.downcast_ref::<Vec<GroupChunk>>() {
+        known(v.len())
+    } else if let Some(v) = what.downcast_ref::<Vec<ScratchChunk>>() {
+        known(v.len())
+    } else if let Some(v) = what.downcast_ref::<Vec<(u64, Retired)>>() {
+        retired_size(v)
+    } else {
+        (1, 1)
+    }
+}
+
+/// What retired entries count in the census's queues.
+fn retired_size(entries: &[(u64, Retired)]) -> crate::mem_census::Size {
+    entries
+        .iter()
+        .fold((0, 0), |(n, u), (_, r)| (n + r.1.0, u + r.1.1))
+}
+
+/// An object on its way to the release thread, as the census counts it:
+/// it leaves the backlog once dropped there.
+struct Counted(Option<Box<dyn std::any::Any + Send>>, crate::mem_census::Size);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        crate::mem_census::left(crate::mem_census::Queue::Release, self.1);
+    }
+}
 
 /// Host GPU objects (`ID3D12Resource`, `ID3D12Heap`, submission batches) kept
 /// alive across [`bury_lag`] submissions so D3DMetal/AGX never faults on
@@ -10665,10 +10744,13 @@ pub(crate) fn retire(resource: ID3D12Resource) {
 /// drops it on the background release thread.
 pub(crate) fn retire_any<T: Send + 'static>(object: T) {
     let at = submissions_done();
+    let object: Box<dyn std::any::Any + Send> = Box::new(object);
+    let size = census_sized(&*object);
+    crate::mem_census::waiting(crate::mem_census::Queue::Retired, size);
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push_back((at, Retired(Box::new(object))));
+        .push_back((at, Retired(object, size)));
 }
 
 /// Releases retired objects whose [`bury_lag`] window has elapsed at
@@ -10686,6 +10768,7 @@ fn advance_retired(done_submission: u64) {
         }
         retired.drain(..n).collect()
     };
+    crate::mem_census::left(crate::mem_census::Queue::Retired, retired_size(&ready));
     release_later(Box::new(ready));
 }
 
@@ -10696,10 +10779,16 @@ pub(crate) fn retire_all<T: Send + 'static>(resources: Vec<T>) {
         return;
     }
     let at = submissions_done();
+    // One entry for the whole vector; the census counts its elements when
+    // it knows their type (resources, heaps, chunks), else the vector as one
+    // object of an unknown type.
+    let resources: Box<dyn std::any::Any + Send> = Box::new(resources);
+    let size = census_sized(&*resources);
+    crate::mem_census::waiting(crate::mem_census::Queue::Retired, size);
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push_back((at, Retired(Box::new(resources))));
+        .push_back((at, Retired(resources, size)));
 }
 
 /// Immediately releases all retired objects (tests).
@@ -10711,6 +10800,7 @@ pub(crate) fn release_retired() {
         .drain(..)
         .collect();
     if !retired.is_empty() {
+        crate::mem_census::left(crate::mem_census::Queue::Retired, retired_size(&retired));
         release_later(Box::new(retired));
     }
 }
@@ -10729,6 +10819,14 @@ pub(crate) fn release_later(what: Box<dyn std::any::Any + Send>) {
             .spawn(move || rx.into_iter().for_each(drop));
         tx
     });
+    // The census counts it until the release thread has dropped it.
+    let what: Box<dyn std::any::Any + Send> = if crate::mem_census::on() {
+        let size = census_size(&*what);
+        crate::mem_census::waiting(crate::mem_census::Queue::Release, size);
+        Box::new(Counted(Some(what), size))
+    } else {
+        what
+    };
     let _ = release.send(what);
 }
 
@@ -12258,6 +12356,19 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
             pixels,
             "a draw on the new queue runs whole"
         );
+    }
+
+    #[test]
+    fn census_sizes_retired_entries_from_what_they_counted() {
+        let entries = vec![
+            (0, super::Retired(Box::new(1u32), (1, 0))),
+            (1, super::Retired(Box::new(2u32), (1, 1))),
+            (2, super::Retired(Box::new(3u32), (3, 0))),
+        ];
+        assert_eq!(super::retired_size(&entries), (5, 1));
+        assert_eq!(super::census_size(&entries), (5, 1), "a released batch of them");
+        assert_eq!(super::census_size(&7u64), (1, 1), "an unknown type counts as such");
+        assert_eq!(super::census_size(&Vec::<super::ArgumentChunk>::new()), (0, 0));
     }
 
     #[test]

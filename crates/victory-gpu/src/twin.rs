@@ -237,6 +237,7 @@ fn make(console: u32, depth: &ID3D12Resource) -> Option<Twin> {
             tracing::warn!(error = %e, ?desc, "no writable twin for a depth texture");
             return None;
         }
+        crate::mem_census::made_desc("depth twin", &host.device, &desc);
         let texture = texture?;
         crate::host::name(&texture, || format!("depth twin {}x{} f{f}", dd.Width, dd.Height));
         planes.push(Arc::new(HostTexture::new(texture, 0, Vec::new())));
@@ -338,6 +339,9 @@ fn scratch_buffer(size: u64) -> Option<ID3D12Resource> {
     let made = unsafe {
         host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
     };
+    if made.is_ok() {
+        crate::mem_census::made_desc("twin scratch", &host.device, &desc);
+    }
     made.ok().and(buffer)
 }
 
