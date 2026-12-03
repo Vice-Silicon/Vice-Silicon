@@ -2,6 +2,11 @@ use super::*;
 use crate::backend::{HostGpu, HostMemory};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
+/// The heap size these tests count in: the default, since none of them (nor
+/// the child process they start) sets `VICTORY_TEXTURE_HEAP_MB`. A constant,
+/// not [`heap_bytes`], because a match range below needs one.
+const HEAP: u64 = HEAP_DEFAULT;
+
 #[test]
 fn ram_pressure_releases_idle_placed_heaps_before_texture_eviction() {
     const CHILD: &str = "VICTORY_TEST_TEXTURE_PRESSURE_CHILD";
