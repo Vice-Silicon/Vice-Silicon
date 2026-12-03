@@ -58,6 +58,7 @@ Several people who own the game have run it on their Macs and reported back in t
 
 | Mac | What happened | Issue |
 | --- | --- | --- |
+| M1 Max, 32 GB, Series S, 3 December | On VIctory's own D3D12 on Metal (`VICTORY_HOST=metal`) with the m1max set, standing in the prison cell, main of 3 December (`3e9ce50`) took a median of 244 ms a frame against 289 to 292 ms on `09adc77`, about 16 % less with no switch changed. Preparing went from 69 to 46 ms, the GPU from 180 to 170 ms and copying back from 28 to 22 ms. | #1122 |
 | M4 Pro, 24 GB, Series S, 30 November | On macOS 26.6.2 all nine runs hung the GPU queue for good 30 seconds to five minutes into the world, and no switch helped. After updating only macOS to 27.2.1, the same build played through the prologue into the prison with no hang at 2.6 to 4.1 fps (243 to 378 ms a frame), with hazy lighting and slow streaming. | #928 |
 | M3 Pro, 18 GB, Series S, 30 November | With `VICTORY_SET=16gb`, `VICTORY_UPSCALER=6`, `VICTORY_STEP_OVER=pool` and `VICTORY_SKIP_BINK=1`, the world ran at 2 to 3 fps and a run lasted 32 minutes, up to the first aiming mission, with no crash. Without `VICTORY_STEP_OVER=pool` the first run stopped 11 minutes in at the title's pool trap. Looser memory marks made no measurable difference. | #881 |
 | M4 Max, Series S, 30 November | Without fault tracking the world crawled at 0.1 to 0.2 fps. With `VICTORY_SET=m5pro` and `VICTORY_UPSCALER=6` the menus ran at 30 fps and the settled world at 3.8 to 5.1 fps (197 to 265 ms a frame, 2,700 to 4,450 draws). | #855 |
