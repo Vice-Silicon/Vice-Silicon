@@ -1613,6 +1613,8 @@ impl Shadow {
         }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        // What this refresh commits without the guard lock, for the check below.
+        let _ = crate::watch::take_fast_committed();
         let splits = {
             let _t = time_in_refresh(Part::Split);
             t.take_split_many(ranges)
@@ -1688,6 +1690,52 @@ impl Shadow {
                 add(C::Unchanged, (to - from).saturating_sub(bytes) as u64);
             }
         }
+        if crate::guard_fast::check_on() {
+            self.check_fast(t, ranges, busy, &crate::watch::take_fast_committed());
+        }
+    }
+
+    /// `VICTORY_GUARD_FAST_CHECK`: each page this refresh committed without
+    /// the guard lock that is still guarded and clean in the copy is compared
+    /// with title memory, under the guard lock, in the ranges no shader
+    /// writes (`busy` false). The copy holds what the title holds there, or
+    /// the commit was wrong.
+    fn check_fast(&self, t: &crate::watch::Tracked, ranges: &[(usize, usize)], busy: &[bool], committed: &[usize]) {
+        let quiet: Vec<(usize, usize)> = ranges
+            .iter()
+            .zip(busy)
+            .filter(|&(&(from, to), &busy)| !busy && from < to)
+            .map(|(&r, _)| r)
+            .collect();
+        let mut pages: Vec<usize> = committed
+            .iter()
+            .copied()
+            .filter(|&p| quiet.iter().any(|&(from, to)| from < (p + 1) * PAGE && p * PAGE < to))
+            .collect();
+        pages.sort_unstable();
+        pages.dedup();
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        t.for_guarded_clean(&pages, |p| {
+            crate::guard_fast::count(crate::guard_fast::Count::Compared, 1);
+            let (a, b) = ((p * PAGE).max(start), ((p + 1) * PAGE).min(end));
+            for &(from, to) in &quiet {
+                let (a, b) = (a.max(from), b.min(to));
+                if a >= b {
+                    continue;
+                }
+                let mut title = vec![0u8; b - a];
+                // A page with nothing to read is not compared.
+                if !crate::host::read_into(a as *const u8, &mut title) {
+                    continue;
+                }
+                // SAFETY: `[a, b)` lies inside this copy's mapping (cut to it above).
+                let copy = unsafe { std::slice::from_raw_parts(self.data.add(a - start), b - a) };
+                if let Some(k) = title.iter().zip(copy).position(|(x, y)| x != y) {
+                    crate::guard_fast::mismatch(p * PAGE, a + k);
+                    break;
+                }
+            }
+        });
     }
 
     /// Puts the copy's bytes of `[a, b)` (title addresses), just updated,

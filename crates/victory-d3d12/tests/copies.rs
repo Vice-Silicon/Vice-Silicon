@@ -848,3 +848,165 @@ fn copy_texture_region_3d_without_box_copies_every_depth_slice() {
         back.Unmap(0, None);
     }
 }
+
+/// Use the system DLL for the same fixture under Apple D3DMetal.
+fn system_copy_device() -> ID3D12Device {
+    use std::ffi::c_void;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL;
+    use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetProcAddress, LoadLibraryW};
+    use windows::core::{GUID, HRESULT, s, w};
+
+    type Proc = unsafe extern "system" fn() -> isize;
+    type CreateDevice = unsafe extern "system" fn(
+        *mut c_void,
+        D3D_FEATURE_LEVEL,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT;
+    // SAFETY: resolve the exported function with its declared ABI, retain the
+    // loaded module, and pass a valid out-pointer for an owned interface.
+    unsafe {
+        let module = LoadLibraryW(w!("d3d12.dll")).expect("system d3d12.dll");
+        assert!(GetProcAddress(module, s!("VictoryPipelineArchiveWrite")).is_none());
+        let mut path = [0; 512];
+        let len = GetModuleFileNameW(Some(module), &mut path) as usize;
+        eprintln!(
+            "partial readback backend=system {}",
+            String::from_utf16_lossy(&path[..len.min(path.len())])
+        );
+        let create = GetProcAddress(module, s!("D3D12CreateDevice")).expect("device export");
+        let create = std::mem::transmute::<Proc, CreateDevice>(create);
+        let mut out = std::ptr::null_mut();
+        create(
+            std::ptr::null_mut(),
+            D3D_FEATURE_LEVEL_12_0,
+            &ID3D12Device::IID,
+            &mut out,
+        )
+        .ok()
+        .expect("system D3D12 device");
+        assert!(!out.is_null());
+        ID3D12Device::from_raw(out)
+    }
+}
+
+#[test]
+fn partial_3d_readback_uses_the_destination_slice_stride() {
+    let device = if std::env::var_os("VICTORY_TEST_COPY_SYSTEM_D3D12").is_some() {
+        system_copy_device()
+    } else {
+        let Some(device) = device() else {
+            assert!(std::env::var_os("VICTORY_REQUIRE_GPU_TESTS").is_none());
+            eprintln!("no Metal device (winemetal not installed): skipped");
+            return;
+        };
+        eprintln!("partial readback backend=metal");
+        device
+    };
+    const WIDTH: u32 = 4;
+    const HEIGHT: u32 = 8;
+    const DEPTH: u32 = 4;
+    const PITCH: u32 = 256;
+    const SIZE: usize = (PITCH * HEIGHT * DEPTH) as usize;
+    const SENTINEL: u8 = 0xb7;
+    let offset = |z, y, x| ((z * HEIGHT + y) * PITCH + x * 4) as usize;
+    let value = |z: u32, y: u32, x: u32| (0xa000_0000 | (z << 16) | (y << 8) | x).to_le_bytes();
+    let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+        Offset: 0,
+        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+            Format: DXGI_FORMAT_R32_UINT,
+            Width: WIDTH,
+            Height: HEIGHT,
+            Depth: DEPTH,
+            RowPitch: PITCH,
+        },
+    };
+    let up = buffer(
+        &device,
+        D3D12_HEAP_TYPE_UPLOAD,
+        2 * SIZE as u64,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+    );
+    let back = buffer(
+        &device,
+        D3D12_HEAP_TYPE_READBACK,
+        SIZE as u64,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    let volume = texture3d(
+        &device,
+        WIDTH,
+        HEIGHT,
+        DEPTH as u16,
+        1,
+        DXGI_FORMAT_R32_UINT,
+    );
+    // SAFETY: the upload buffer holds two full footprints and is still mapped.
+    unsafe {
+        let mut data = std::ptr::null_mut();
+        up.Map(0, None, Some(&mut data)).expect("mapped upload");
+        let bytes = std::slice::from_raw_parts_mut(data.cast::<u8>(), 2 * SIZE);
+        bytes.fill(SENTINEL);
+        for z in 0..DEPTH {
+            for y in 0..HEIGHT {
+                for x in 0..WIDTH {
+                    let at = offset(z, y, x);
+                    bytes[at..at + 4].copy_from_slice(&value(z, y, x));
+                }
+            }
+        }
+        up.Unmap(0, None);
+    }
+    let source_box = D3D12_BOX {
+        left: 0,
+        top: 1,
+        front: 1,
+        right: WIDTH,
+        bottom: 5,
+        back: 3,
+    };
+    run(&device, |list| {
+        // SAFETY: all resources and the box outlive recording and execution.
+        unsafe {
+            list.CopyBufferRegion(&back, 0, &up, SIZE as u64, SIZE as u64);
+            list.CopyTextureRegion(&sub(&volume, 0), 0, 0, 0, &placed(&up, footprint), None);
+            list.ResourceBarrier(&[transition(
+                &volume,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.CopyTextureRegion(
+                &placed(&back, footprint),
+                0,
+                2,
+                1,
+                &sub(&volume, 0),
+                Some(&source_box),
+            );
+        }
+    });
+
+    let mut want = vec![SENTINEL; SIZE];
+    for z in 0..2 {
+        for y in 0..4 {
+            for x in 0..WIDTH {
+                let at = offset(1 + z, 2 + y, x);
+                want[at..at + 4].copy_from_slice(&value(1 + z, 1 + y, x));
+            }
+        }
+    }
+    // SAFETY: the GPU fence completed and only the mapped footprint is read.
+    let mismatch = unsafe {
+        device.GetDeviceRemovedReason().expect("a live copy device");
+        let mut data = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut data)).expect("mapped readback");
+        let got = std::slice::from_raw_parts(data.cast::<u8>(), SIZE);
+        let mismatch = got.iter().zip(want).position(|(&got, want)| got != want);
+        back.Unmap(0, None);
+        mismatch
+    };
+    assert_eq!(
+        mismatch, None,
+        "first incorrect byte in the placed footprint"
+    );
+}

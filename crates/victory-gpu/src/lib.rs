@@ -80,6 +80,9 @@ mod framegen;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod fresh;
+// The word table and counts are plain std, so their tests run everywhere.
+#[cfg(any(windows, test))]
+mod guard_fast;
 #[cfg(windows)]
 mod heap_worker;
 #[cfg(any(windows, test))]

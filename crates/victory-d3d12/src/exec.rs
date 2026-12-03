@@ -1777,17 +1777,17 @@ pub(crate) fn clear_texel(
                 | unorm(3, 3.0) << 30;
             v.to_le_bytes().to_vec()
         }
-        // RG11B10 float: each channel's half, its top 11 or 10 bits (no
-        // sign; negative values become 0).
+        // R11G11B10 float: integer clears supply packed channel bits.
+        // Float clears take the unsigned high bits of each channel's half.
         (92, 4) => {
             let small = |i: usize, bits: u32| -> u32 {
-                let h = if float {
-                    let v = f(i);
-                    if v.is_nan() || v <= 0.0 { 0 } else { half(v) }
-                } else {
-                    words[i] as u16
-                };
-                u32::from(h) >> (15 - bits) & ((1 << bits) - 1)
+                let mask = (1 << bits) - 1;
+                if !float {
+                    return words[i] & mask;
+                }
+                let v = f(i);
+                let h = if v.is_nan() || v <= 0.0 { 0 } else { half(v) };
+                u32::from(h) >> (15 - bits) & mask
             };
             let v = small(0, 11) | small(1, 11) << 11 | small(2, 10) << 22;
             v.to_le_bytes().to_vec()
@@ -2086,6 +2086,10 @@ mod clear_tests {
                 .unwrap(),
         );
         assert_eq!(v, 0x3c0 | 0x3c0 << 11 | 0x1e0 << 22);
+        assert_eq!(
+            clear_texel(92, 4, &[0xb80, 0x13c0, 0x5c0, 0], false).unwrap(),
+            (0x380u32 | 0x3c0 << 11 | 0x1c0 << 22).to_le_bytes()
+        );
         assert!(clear_texel(93, 4, &w([0.0; 4]), true).is_none());
     }
 
