@@ -19,8 +19,15 @@
 #
 # Then: cargo xtask bench-compare <out dir> --frames <measured frames>
 set -eu
+caller="$PWD"
 cd "$(dirname "$0")/../.."
 root="$PWD"
+caller_path() {
+    case "$1" in
+        ''|/*) printf '%s\n' "$1" ;;
+        *) printf '%s/%s\n' "$caller" "$1" ;;
+    esac
+}
 # The warm-up counts world frames, so a faster side leaves it sooner, while
 # the world is still streaming in at fewer draws: with 120 frames the same
 # switches gave medians of 340 to 478 ms on an M5 Pro, with 450 they gave
@@ -57,6 +64,12 @@ check_count --runs "$runs" 2
 check_count --frames "$frames" 1
 check_count --warmup "$warmup" 0
 [ -n "$exe" ] || { echo "--exe <game executable> is needed" >&2; exit 2; }
+case "$exe" in
+    [A-Za-z]:*|\\*) ;; # Windows paths are resolved by Wine.
+    *) exe="$(caller_path "$exe")" ;;
+esac
+replay="$(caller_path "$replay")"
+out="$(caller_path "$out")"
 [ -f "$replay" ] || { echo "no replay script $replay" >&2; exit 2; }
 mkdir -p "$out"
 out="$(cd "$out" && pwd -P)"
