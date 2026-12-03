@@ -8523,3 +8523,93 @@ fn a_thread_zero_loop_reading_its_first_lane_keeps_the_group_in_step_in_halves()
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
+
+/// Wave64 `ds_permute_b32` with `addr = 4 * tid.x` and distinct per-half
+/// sentinels (`((tid >> 5) + 1) * 0x1000_0000 + tid`), optionally under sparse
+/// `EXEC` (`(tid & 3) != 3`), to verify:
+/// - full console & host waves (`64`, `128`) gather in 1 `waveReadLaneAt` and
+///   never mix lower/upper halves,
+/// - partial upper half (`33`) and incomplete console wave (`96`) fall back to
+///   the 64-read scatter path and match the exact console oracle on GPU.
+#[test]
+fn ds_permute_b32_rotation_in_halves_separates_halves_and_falls_back_on_partial_console_waves() {
+    let build = |offset: u16, sparse: bool| -> Vec<u32> {
+        let mut w = PROLOGUE.to_vec();
+        w.extend([
+            0x3420_0085, // v_lshlrev_b32 v16, 5, v0 (8 dwords per lane)
+            // v1 = ((v0 >> 5) + 1) << 28 | v0  (distinct sentinel per 32-lane half)
+            0x2C02_0085, // v_lshrrev_b32 v1, 5, v0
+            0x4A02_0281, // v_add_nc_u32 v1, 1, v1
+            0x3402_029C, // v_lshlrev_b32 v1, 28, v1
+            0x3802_0101, // v_or_b32 v1, v1, v0
+            0x4A04_00FF,
+            0xDEAD_0000, // v_add_nc_u32 v2, 0xDEAD0000, v0 (old v2 sentinel)
+            0x340A_0082, // v_lshlrev_b32 v5, 2, v0 (addr = 4 * tid.x)
+        ]);
+        if sparse {
+            w.extend([
+                0x360C_0083, // v_and_b32 v6, 3, v0
+                0x7D8A_0C83, // v_cmp_ne_u32 vcc, 3, v6 ((tid & 3) != 3)
+                S_AND_SAVEEXEC_S20_VCC,
+            ]);
+        }
+        w.extend([
+            (0x36 << 26) | (0xB2 << 18) | u32::from(offset),
+            (2u32 << 24) | (1u32 << 8) | 5u32, // ds_permute_b32 v2, v5, v1 offset:<offset>
+        ]);
+        if sparse {
+            w.push(S_MOV_EXEC_S20);
+        }
+        w.extend(store(2, 0));
+        w.push(S_ENDPGM);
+        w
+    };
+
+    let oracle = |threads: u32, offset: u32, sparse: bool| -> Vec<u32> {
+        let active = |t: u32| !sparse || (t & 3) != 3;
+        let sentinel = |t: u32| (((t >> 5) + 1) << 28) | t;
+        let mut out = vec![0u32; threads as usize];
+        for half_base in (0..threads).step_by(32) {
+            let end = (half_base + 32).min(threads);
+            let mut recv = [0u32; 32];
+            for t in half_base..end {
+                if active(t) {
+                    let to = (((t << 2).wrapping_add(offset)) >> 2) & 31;
+                    recv[to as usize] = sentinel(t);
+                }
+            }
+            for t in half_base..end {
+                let lane = (t - half_base) as usize;
+                out[t as usize] = if active(t) {
+                    recv[lane]
+                } else {
+                    0xDEAD_0000u32.wrapping_add(t)
+                };
+            }
+        }
+        out
+    };
+
+    let mut failed = Vec::new();
+    for &(offset, sparse) in &[(0u16, false), (4, false), (124, false), (5, true)] {
+        let words = build(offset, sparse);
+        for &(threads, expected_reads) in &[(33u32, 64usize), (64, 1), (96, 64), (128, 1)] {
+            let n = native(&words, true, threads, 0);
+            let l = lowered_with(&n, true, true).expect("ds_permute lowers in halves");
+            assert_eq!(l.wave_size, Some(32));
+            assert_eq!(
+                l.wave_read_lanes, expected_reads,
+                "offset={offset} sparse={sparse} threads={threads}"
+            );
+            #[cfg(windows)]
+            {
+                let want = oracle(threads, u32::from(offset), sparse);
+                let errs = differences_with(&words, threads, 1, &want, 0, true);
+                failed.extend(errs.into_iter().map(|e| {
+                    format!("offset={offset} sparse={sparse} threads={threads}: {e}")
+                }));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}

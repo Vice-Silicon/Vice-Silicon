@@ -1092,3 +1092,321 @@ fn ds_permute_b32_sends_forward_on_gpu() {
         .collect();
     check_cases("ds_permute_b32", &items);
 }
+
+/// Lowers a synthetic wave32 compute program with explicit threadgroup
+/// dimensions, returning both the `dx.op.waveReadLaneAt.i32` count and the
+/// compiled `HostShader`.
+fn lower_wave32_cs_raw(words: &[u32], threads: [u32; 3]) -> (usize, HostShader) {
+    let code: Vec<u8> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let decoded = gfx10::decode(&code).expect("decode synthetic RDNA2 program");
+    assert_eq!(decoded.last().and_then(|i| i.name()), Some("s_endpgm"));
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 1,
+            threads,
+        }),
+        code,
+    };
+
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res =
+        resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let lowered = lower::lower(&lower::Parts {
+        halves_rendezvous: false,
+        halves_first_meet: false,
+        halves_reduce_meet: false,
+        halves_wide_meet: false,
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+        atomic_locks: false,
+        atomic_lock_rounds: false,
+        atomic_umax: false,
+        racy_minmax: false,
+        bias_as_gradients: false,
+        narrow_waves: false,
+        uav_size_level0: false,
+        host_wave32: true,
+        view_marks: false,
+    })
+    .expect("lower");
+    let wave_read_lanes = lowered.wave_read_lanes;
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: lowered.dxil,
+        user_data: lowered.user_data,
+        samplers: lowered.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: lowered.root_cbvs,
+        root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
+        root_srv_bytes: lowered.root_srv_bytes,
+        memory: lowered.memory,
+        memory_writes: lowered.memory_writes,
+        view_addresses: lowered.view_addresses,
+        heap: lowered.heap,
+        heap_writes: lowered.heap_writes,
+        heap_index_sources: Vec::new(),
+        view_marks: lowered.view_marks,
+        half_views: lowered.half_views,
+    };
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone())
+            .expect("DXIL validation failed");
+    }
+    (wave_read_lanes, shader)
+}
+
+/// Builds a wave32 compute shader with optional entry-block `pre_words` (run
+/// under full entry `EXEC`) and `op_words` (run under `(pattern, div)`).
+fn build_wave32_cs_with(
+    pattern: MaskPattern,
+    div: Divergence,
+    pre_words: &[u32],
+    op_words: &[u32],
+    threads: [u32; 3],
+) -> (usize, HostShader) {
+    let mut w = Vec::new();
+    w.push(s_mov_b32(1, 0x80)); // s1 = 0
+    w.extend_from_slice(&s_load_dwordx4(4, 0));
+    w.extend_from_slice(&v_add_nc_u32_lit(1, 0x1000_0001, 0));
+    w.extend_from_slice(&v_add_nc_u32_lit(2, 0xDEAD_0000, 0));
+    w.extend_from_slice(&v_add_nc_u32_lit(3, 0x0001_0000, 0));
+    w.extend_from_slice(pre_words);
+    match (pattern, div) {
+        (MaskPattern::All, Divergence::Full) => w.extend_from_slice(op_words),
+        (MaskPattern::Even, Divergence::Guarded) => {
+            w.push(v_and_b32_imm(4, 1, 0));
+            w.push(s_mov_b32(12, EXEC_LO));
+            w.push(v_cmpx_eq_u32_imm(0, 4));
+            w.extend_from_slice(op_words);
+            w.push(s_mov_b32(EXEC_LO, 12));
+        }
+        (MaskPattern::ThreeOfFour, Divergence::Guarded) => {
+            w.push(v_and_b32_imm(4, 3, 0));
+            w.push(s_mov_b32(12, EXEC_LO));
+            w.push(v_cmpx_ne_u32_imm(3, 4));
+            w.extend_from_slice(op_words);
+            w.push(s_mov_b32(EXEC_LO, 12));
+        }
+        (MaskPattern::Even, Divergence::Branched) => {
+            w.push(v_and_b32_imm(4, 1, 0));
+            w.push(v_cmp_eq_u32_imm(0, 4));
+            w.push(s_and_saveexec_b32(12, VCC_LO));
+            w.push(s_cbranch_execz(op_words.len() as i16));
+            w.extend_from_slice(op_words);
+            w.push(s_or_b32(EXEC_LO, EXEC_LO, 12));
+        }
+        (MaskPattern::ThreeOfFour, Divergence::Branched) => {
+            w.push(v_and_b32_imm(4, 3, 0));
+            w.push(v_cmp_ne_u32_imm(3, 4));
+            w.push(s_and_saveexec_b32(12, VCC_LO));
+            w.push(s_cbranch_execz(op_words.len() as i16));
+            w.extend_from_slice(op_words);
+            w.push(s_or_b32(EXEC_LO, EXEC_LO, 12));
+        }
+        (MaskPattern::Nested0707, Divergence::NestedBranchAndGuard) => {
+            w.push(v_and_b32_imm(4, 4, 0));
+            w.push(v_cmp_eq_u32_imm(0, 4));
+            w.push(s_and_saveexec_b32(12, VCC_LO));
+            let body_words = 4 + op_words.len() as i16;
+            w.push(s_cbranch_execz(body_words));
+            w.push(v_and_b32_imm(6, 3, 0));
+            w.push(s_mov_b32(13, EXEC_LO));
+            w.push(v_cmpx_ne_u32_imm(3, 6));
+            w.extend_from_slice(op_words);
+            w.push(s_mov_b32(EXEC_LO, 13));
+            w.push(s_or_b32(EXEC_LO, EXEC_LO, 12));
+        }
+        other => panic!("unsupported (pattern, divergence) pair: {other:?}"),
+    }
+    w.push(v_lshlrev_b32_imm(5, 2, 0));
+    w.extend_from_slice(&buffer_store_dword_offen(2, 5, 4));
+    w.push(S_ENDPGM);
+    lower_wave32_cs_raw(&w, threads)
+}
+
+/// Exact scatter oracle for `ds_permute_b32`: highest active sender wins on
+/// collisions, active lanes with no sender receive 0, inactive lanes keep `v2`.
+fn ref_permute_scatter(exec: u32, addr_of: impl Fn(u32) -> u32, offset: u32) -> [u32; 32] {
+    let mut received = [0u32; 32];
+    for src in 0..32u32 {
+        if (exec >> src) & 1 != 0 {
+            let to = (addr_of(src).wrapping_add(offset) >> 2) & 31;
+            received[to as usize] = lane_v1(src);
+        }
+    }
+    let mut out = [0u32; 32];
+    for lane in 0..32u32 {
+        out[lane as usize] = if (exec >> lane) & 1 == 0 {
+            lane_v2_old(lane)
+        } else {
+            received[lane as usize]
+        };
+    }
+    out
+}
+
+#[test]
+fn ds_permute_b32_rotation_gathers_in_one_read_and_matches_scatter_on_gpu() {
+    let mut gpu_cases: Vec<(&'static str, HostShader, [u32; 32])> = Vec::new();
+
+    // 1) Proven rotations (0, +1, +4, +31, unaligned +1/+31, and entry-computed
+    // addr under narrowed/branched EXEC): must emit exactly 1 waveReadLaneAt.
+    for &(label, offset) in &[
+        ("rot 0 (offset=0)", 0u16),
+        ("rot +1 (offset=4)", 4),
+        ("rot +4 (offset=16)", 16),
+        ("rot +31 (offset=124)", 124),
+        ("rot +1 unaligned (offset=5)", 5),
+        ("rot +31 unaligned (offset=127)", 127),
+    ] {
+        let pre = [v_lshlrev_b32_imm(5, 2, 0)]; // v5 = 4 * tid.x in entry block
+        let op = ds_permute_b32(2, 5, 1, offset);
+        for (pattern, div, expected_reads) in [
+            (MaskPattern::All, Divergence::Full, 1usize),
+            (MaskPattern::Even, Divergence::Guarded, 1),
+            (MaskPattern::ThreeOfFour, Divergence::Branched, 1),
+            // Nested `v_cmpx` inside a divergent branch defines EXEC in a
+            // non-convergent block: must fall back to the 64-read scatter so
+            // backend if-conversion cannot hoist the inner ballot past the
+            // outer branch.
+            (MaskPattern::Nested0707, Divergence::NestedBranchAndGuard, 64),
+        ] {
+            let (reads, shader) =
+                build_wave32_cs_with(pattern, div, &pre, &op, [32, 1, 1]);
+            assert_eq!(
+                reads, expected_reads,
+                "{label} ({pattern:?}, {div:?}) waveReadLaneAt count"
+            );
+            gpu_cases.push((
+                label,
+                shader,
+                ref_permute_scatter(pattern.mask(), |l| l << 2, u32::from(offset)),
+            ));
+        }
+    }
+
+    // Also prove byte-carry `addr = (4 * tid.x) + 3` with `offset = 2` -> delta = +1.
+    let mut carry_pre = vec![v_lshlrev_b32_imm(5, 2, 0)];
+    carry_pre.extend_from_slice(&v_add_nc_u32_lit(5, 3, 5));
+    let carry_op = ds_permute_b32(2, 5, 1, 2);
+    let (reads, shader) = build_wave32_cs_with(
+        MaskPattern::ThreeOfFour,
+        Divergence::Guarded,
+        &carry_pre,
+        &carry_op,
+        [32, 1, 1],
+    );
+    assert_eq!(reads, 1, "carry byte add should gather in 1 read");
+    gpu_cases.push((
+        "rot +1 via (4*tid+3)+2",
+        shader,
+        ref_permute_scatter(MaskPattern::ThreeOfFour.mask(), |l| (l << 2) + 3, 2),
+    ));
+
+    // 2) Required fallbacks (must keep full 64-read scatter oracle):
+    // 2a) Colliding address: `(tid.x & 15) << 2` -> lanes l and l+16 collide,
+    // higher lane wins; lanes 16..31 receive 0.
+    let collide_pre = [v_and_b32_imm(5, 15, 0), v_lshlrev_b32_imm(5, 2, 5)];
+    let collide_op = ds_permute_b32(2, 5, 1, 4);
+    let (reads, shader) = build_wave32_cs_with(
+        MaskPattern::ThreeOfFour,
+        Divergence::Guarded,
+        &collide_pre,
+        &collide_op,
+        [32, 1, 1],
+    );
+    assert_eq!(
+        reads, 64,
+        "colliding address must fall back to 64-read scatter"
+    );
+    gpu_cases.push((
+        "fallback: colliding (tid&15)<<2",
+        shader,
+        ref_permute_scatter(MaskPattern::ThreeOfFour.mask(), |l| (l & 15) << 2, 4),
+    ));
+
+    // 2b) 2D threadgroup [16, 2, 1]: tid.x wraps at 16, must fall back.
+    let pre = [v_lshlrev_b32_imm(5, 2, 0)];
+    let op = ds_permute_b32(2, 5, 1, 4);
+    let (reads_2d, _) =
+        build_wave32_cs_with(MaskPattern::All, Divergence::Full, &pre, &op, [16, 2, 1]);
+    assert_eq!(
+        reads_2d, 64,
+        "2D group must fall back to 64-read scatter"
+    );
+
+    // 2c) Partial wave32 group [24, 1, 1]: must fall back.
+    let (reads_partial, _) =
+        build_wave32_cs_with(MaskPattern::All, Divergence::Full, &pre, &op, [24, 1, 1]);
+    assert_eq!(
+        reads_partial, 64,
+        "partial wave group must fall back to 64-read scatter"
+    );
+
+    // 2d) Producer EXEC narrower than consumer EXEC: v5 initialized to 0 for
+    // all lanes, updated to 4*tid.x ONLY for even lanes, then ds_permute runs
+    // for ALL lanes (odd lanes still hold v5 = 0 and collide at lane 1!).
+    let mut narrow_prod = Vec::new();
+    narrow_prod.push(s_mov_b32(1, 0x80)); // s1 = 0
+    narrow_prod.extend_from_slice(&s_load_dwordx4(4, 0));
+    narrow_prod.extend_from_slice(&v_add_nc_u32_lit(1, 0x1000_0001, 0));
+    narrow_prod.extend_from_slice(&v_add_nc_u32_lit(2, 0xDEAD_0000, 0));
+    narrow_prod.push(0x7E0A_0280); // v_mov_b32 v5, 0 (all lanes)
+    narrow_prod.push(v_and_b32_imm(4, 1, 0));
+    narrow_prod.push(s_mov_b32(12, EXEC_LO));
+    narrow_prod.push(v_cmpx_eq_u32_imm(0, 4)); // even lanes only
+    narrow_prod.push(v_lshlrev_b32_imm(5, 2, 0)); // v5 = 4 * tid.x on even lanes only
+    narrow_prod.push(s_mov_b32(EXEC_LO, 12)); // restore all lanes
+    narrow_prod.extend_from_slice(&ds_permute_b32(2, 5, 1, 4));
+    narrow_prod.push(v_lshlrev_b32_imm(5, 2, 0));
+    narrow_prod.extend_from_slice(&buffer_store_dword_offen(2, 5, 4));
+    narrow_prod.push(S_ENDPGM);
+    let (reads_narrow, shader_narrow) = lower_wave32_cs_raw(&narrow_prod, [32, 1, 1]);
+    assert_eq!(
+        reads_narrow, 64,
+        "narrower producer EXEC must fall back to 64-read scatter"
+    );
+    gpu_cases.push((
+        "fallback: narrowed producer EXEC",
+        shader_narrow,
+        ref_permute_scatter(
+            u32::MAX,
+            |l| if l.is_multiple_of(2) { l << 2 } else { 0 },
+            4,
+        ),
+    ));
+
+    check_cases("ds_permute_b32 rotation & fallbacks", &gpu_cases);
+}
