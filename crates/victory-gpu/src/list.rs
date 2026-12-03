@@ -151,9 +151,36 @@ struct List {
     /// The calls written down for a later translation (`defer`).
     #[cfg(windows)]
     defer: defer::Deferred,
+    /// FrameGen depth+motion snapshot recorded on this list, published in
+    /// submission order on `ExecuteCommandLists` and cleared on `Reset`.
+    #[cfg(windows)]
+    framegen_snapshot: std::sync::Mutex<Option<crate::external::FrameGenSnapshot>>,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
+
+/// Attaches a FrameGen depth+motion snapshot to a title command list until it
+/// is reset or released.
+#[cfg(windows)]
+pub(crate) fn set_framegen_snapshot(this: This, snap: crate::external::FrameGenSnapshot) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the caller passes one of our title command lists.
+    let slot = unsafe { &(*this.cast::<List>()).framegen_snapshot };
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+}
+
+/// Clones any FrameGen snapshot recorded on `this` when the list is submitted.
+#[cfg(windows)]
+pub(crate) fn clone_framegen_snapshot(this: This) -> Option<crate::external::FrameGenSnapshot> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the caller passes one of our title command lists.
+    let slot = unsafe { &(*this.cast::<List>()).framegen_snapshot };
+    slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
@@ -764,6 +791,8 @@ fn new_list(
         },
         #[cfg(windows)]
         defer: Default::default(),
+        #[cfg(windows)]
+        framegen_snapshot: Default::default(),
     });
     let hr = object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     if hr == S_OK {
@@ -865,6 +894,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let old = std::mem::take(&mut *state);
         state.reset(pipeline);
         drop(state);
+        // SAFETY: the title passes one of our lists.
+        let fg_slot = unsafe { &(*this.cast::<List>()).framegen_snapshot };
+        let _ = fg_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         leave(held, uploads, old);
         defer::pin(this, pipeline);
     }
@@ -2882,15 +2914,28 @@ mod tests {
 
     /// ClearUnorderedAccessViewUint/Float and DiscardResource come before
     /// the methods newer lists insert: the AMD upscaler calls them there.
+    ///
+    /// Entries are compared with entries of the same tables, not with a
+    /// function's address taken here: Rust does not promise a function one
+    /// address, and a test binary carried two copies of the empty
+    /// `ignored_state` (ThinLTO, `.llvm.*` suffixes), the table naming one
+    /// and this test the other, though the entry was right. Every function
+    /// a table's initializer names resolves to one symbol in that static.
     #[test]
     fn unordered_access_clears_have_the_same_slots_in_both_layouts() {
-        for table in [&LIST_FUNCTIONS, &NEWER_LIST_FUNCTIONS] {
-            assert_eq!(table.0[0x1a8 / 8], state::clear_unordered_uint as *const ());
-            assert_eq!(
-                table.0[0x1b0 / 8],
-                state::clear_unordered_float as *const ()
-            );
-            assert_eq!(table.0[0x1b8 / 8], ignored_state as *const ());
+        let [older, newer] = [&LIST_FUNCTIONS.0, &NEWER_LIST_FUNCTIONS.0];
+        for at in [0x1a8, 0x1b0, 0x1b8] {
+            assert!(!older[at / 8].is_null(), "{at:#x}");
+            assert_eq!(older[at / 8], newer[at / 8], "{at:#x}: the same method in both layouts");
+        }
+        for table in [older, newer] {
+            // DiscardResource is ignored, as the compute root signature (0x108) is.
+            assert_eq!(table[0x1b8 / 8], table[0x108 / 8]);
+            // The clears are not (off Windows they are, having no host).
+            #[cfg(windows)]
+            for at in [0x1a8, 0x1b0] {
+                assert_ne!(table[at / 8], table[0x108 / 8], "{at:#x} is a clear, not ignored");
+            }
         }
     }
 

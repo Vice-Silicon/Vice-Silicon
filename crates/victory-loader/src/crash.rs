@@ -350,6 +350,15 @@ unsafe fn step_over(info: *mut EXCEPTION_POINTERS) -> bool {
             "stepped over the title's breakpoint (VICTORY_STEP_OVER): the code behind the trap goes on"
         );
     }
+    // The lines above stop at powers of two; this one gives the steps' times.
+    if let Some(since) = crate::step_lines::LINES.step(crate::step_lines::now_ms()) {
+        tracing::warn!(
+            offset = format_args!("{offset:#x}"),
+            n,
+            since,
+            "stepped over the title's breakpoints since the last such line (VICTORY_STEP_OVER; at most one line a second)"
+        );
+    }
     true
 }
 
@@ -357,6 +366,9 @@ unsafe fn step_over(info: *mut EXCEPTION_POINTERS) -> bool {
 pub fn report_crashes() {
     STEP_OVER.get_or_init(|| {
         let asked = std::env::var("VICTORY_STEP_OVER").unwrap_or_default();
+        if !asked.trim().is_empty() {
+            crate::step_lines::start();
+        }
         if asked
             .split(',')
             .any(|o| o.trim().eq_ignore_ascii_case("pool"))
@@ -929,6 +941,25 @@ unsafe fn thrown(p: &[usize]) -> String {
     }
 }
 
+/// What a breakpoint at `at` is, if it is the title's allocators'
+/// out-of-memory stop or its render targets' layout out of shared pages
+/// ([`crate::target_pool::describe_stop`], `describe_pages_stop`).
+fn out_of_memory(at: usize, context: &CONTEXT) -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (base, end) = IMAGE_BASES
+        .iter()
+        .zip(&IMAGE_ENDS)
+        .map(|(b, e)| (b.load(Relaxed), e.load(Relaxed)))
+        .find(|&(b, e)| b != 0 && (b..e).contains(&at))?;
+    // SAFETY: a title image noted when it was mapped, mapped for the run.
+    unsafe {
+        crate::target_pool::describe_stop(at, base, end, context.Rbx, context.Rdi, context.Rsi)
+            .or_else(|| {
+                crate::target_pool::describe_pages_stop(at, base, end, context.Rax, context.Rcx)
+            })
+    }
+}
+
 /// # Safety
 /// See [`report_unhandled`].
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
@@ -988,6 +1019,13 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R14,
         context.R15
     ));
+    // The title's allocators' out-of-memory stop, named (a full render
+    // target pool: `crate::target_pool`).
+    if code == EXCEPTION_BREAKPOINT
+        && let Some(note) = out_of_memory(at, context)
+    {
+        line(note);
+    }
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }

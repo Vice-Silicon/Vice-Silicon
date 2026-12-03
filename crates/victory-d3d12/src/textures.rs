@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use super::*;
 use victory_metal::{
-    DescriptorEntry, IDENTITY, SamplerInfo, TextureInfo, texture_type, texture_usage,
+    DescriptorEntry, IDENTITY, SamplerInfo, Swizzle, TextureInfo, texture_type, texture_usage,
 };
 use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -30,6 +30,18 @@ pub(crate) fn texture(
     Ok((t, info.gpu_resource_id, mips, slices))
 }
 
+/// The full chain of a volume whose level count was left unspecified.
+pub(crate) fn auto_volume_mips(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
+    (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && desc.MipLevels == 0).then(|| {
+        desc.Width
+            .max(u64::from(desc.Height))
+            .max(u64::from(desc.DepthOrArraySize))
+            .max(1)
+            .ilog2()
+            + 1
+    })
+}
+
 /// The Metal texture a D3D12 texture description makes, its levels and
 /// its slices.
 pub(crate) fn describe(
@@ -40,11 +52,10 @@ pub(crate) fn describe(
         windows_core::Error::from(E_INVALIDARG)
     })?;
     let (w, h) = (desc.Width as u32, desc.Height.max(1));
-    let full = 32 - w.max(h).max(1).leading_zeros();
     let mips = if desc.SampleDesc.Count > 1 {
         1
     } else if desc.MipLevels == 0 {
-        full
+        auto_volume_mips(desc).unwrap_or_else(|| w.max(h).max(1).ilog2() + 1)
     } else {
         u32::from(desc.MipLevels)
     };
@@ -112,13 +123,16 @@ pub(crate) fn usage(desc: &D3D12_RESOURCE_DESC, metal: u32) -> u32 {
     usage
 }
 
-/// Texture views made so far, by (texture, format, type, levels, slices).
-type ViewKey = (Handle, u32, u32, u32, u32, u32, u32);
+/// Texture views made so far, by (texture, format, type, levels, slices,
+/// swizzle).
+type ViewKey = (Handle, u32, u32, u32, u32, u32, u32, [u8; 4]);
 static VIEWS: Mutex<Option<HashMap<ViewKey, (Handle, u64)>>> = Mutex::new(None);
 
 /// The resource ID of a view of `r` as `format` and `kind`, of `levels` from
-/// `level` and `count` slices from `slice` (the texture's own where they
-/// are all of it).
+/// `level` and `count` slices from `slice`, its channels as D3D12's
+/// `mapping` (`Shader4ComponentMapping`) picks them (the texture's own
+/// where they are all of it, as it is).
+#[allow(clippy::too_many_arguments)]
 fn view(
     r: &Resource,
     format: DXGI_FORMAT,
@@ -127,8 +141,28 @@ fn view(
     levels: u32,
     slice: u32,
     count: u32,
+    mapping: u32,
 ) -> u64 {
-    view_of(r, format, kind, level, levels, slice, count).1
+    view_of(r, format, kind, level, levels, slice, count, mapping).1
+}
+
+/// D3D12's default component mapping: each channel as it is.
+const AS_IT_IS: u32 = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+
+/// The Metal swizzle (`MTLTextureSwizzle`: zero 0, one 1, red 2 to alpha 5)
+/// of a view whose channels D3D12's `mapping` picks (each 3 bits: 0 to 3 a
+/// channel of the texture, 4 zero, 5 one) from what `base` reads: what the
+/// shader is given of channel `i` is the mapping's choice among `base`'s.
+fn swizzle(base: Swizzle, mapping: u32) -> Swizzle {
+    let mut out = [0u8; 4];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = match mapping >> (3 * i) & 7 {
+            c @ 0..=3 => base.0[c as usize],
+            4 => 0,
+            _ => 1,
+        };
+    }
+    Swizzle(out)
 }
 
 /// `r`'s texture as `format`: itself, or a view of all of it where the
@@ -138,7 +172,17 @@ pub(crate) fn as_format(r: &Resource, format: DXGI_FORMAT) -> Handle {
     if metal == r.format || formats::is_depth(r.format) {
         return r.texture;
     }
-    view_of(r, format, kind_of(&r.desc), 0, r.mips, 0, r.slices).0
+    view_of(
+        r,
+        format,
+        kind_of(&r.desc),
+        0,
+        r.mips,
+        0,
+        r.slices,
+        AS_IT_IS,
+    )
+    .0
 }
 
 /// The `WMTTextureType` a texture of `desc` is made as.
@@ -156,6 +200,7 @@ fn kind_of(desc: &D3D12_RESOURCE_DESC) -> u32 {
 }
 
 /// As [`view`], with the view's texture.
+#[allow(clippy::too_many_arguments)]
 fn view_of(
     r: &Resource,
     format: DXGI_FORMAT,
@@ -164,6 +209,7 @@ fn view_of(
     levels: u32,
     slice: u32,
     count: u32,
+    mapping: u32,
 ) -> (Handle, u64) {
     let Some(gpu) = gpu() else {
         return (r.texture, r.texture_id);
@@ -186,15 +232,17 @@ fn view_of(
         formats::of(format).map_or(r.format, |f| f.metal)
     };
     // MTLTextureSwizzle: zero 0, one 1, red 2.
-    let swizzle = if stencil {
+    let base = if stencil {
         victory_metal::Swizzle([2, 2, 0, 1])
     } else {
         IDENTITY
     };
+    let swizzle = swizzle(base, mapping);
     let levels = levels.min(r.mips.saturating_sub(level)).max(1);
     let count = count.min(r.slices.saturating_sub(slice)).max(1);
     // A view of all of the texture as it is, is the texture.
     if metal == r.format
+        && swizzle.0 == IDENTITY.0
         && kind == kind_of(&r.desc)
         && level == 0
         && levels == r.mips
@@ -203,7 +251,9 @@ fn view_of(
     {
         return (r.texture, r.texture_id);
     }
-    let key = (r.texture, metal, kind, level, levels, slice, count);
+    let key = (
+        r.texture, metal, kind, level, levels, slice, count, swizzle.0,
+    );
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let views = views.get_or_insert_with(HashMap::new);
     if let Some(&found) = views.get(&key) {
@@ -351,7 +401,16 @@ pub(crate) fn srv(r: &Resource, d: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> 
             }
         }
     };
-    let id = view(r, d.Format, kind, level, levels, slice, count);
+    let id = view(
+        r,
+        d.Format,
+        kind,
+        level,
+        levels,
+        slice,
+        count,
+        d.Shader4ComponentMapping,
+    );
     DescriptorEntry::texture(id, clamp, 0)
 }
 
@@ -396,7 +455,7 @@ pub(crate) fn uav(r: &Resource, d: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>) ->
             }
         }
     };
-    let id = view(r, d.Format, kind, level, 1, slice, count);
+    let id = view(r, d.Format, kind, level, 1, slice, count, AS_IT_IS);
     DescriptorEntry::texture(id, 0.0, 0)
 }
 
@@ -588,11 +647,7 @@ pub(crate) fn footprints(
         bytes: 4,
         block: 1,
     });
-    let mips = if desc.MipLevels == 0 {
-        1
-    } else {
-        u32::from(desc.MipLevels)
-    };
+    let mips = auto_volume_mips(desc).unwrap_or(u32::from(desc.MipLevels.max(1)));
     // A depth and stencil format's two planes, as D3D12 lays them out: the
     // depth's 4-byte texels (`R32_TYPELESS`), then the stencil's bytes
     // (`R8_TYPELESS`), each subresource of a plane in its own rows.
@@ -696,6 +751,7 @@ fn plane_texture(r: &Resource, sub: u32) -> Handle {
         r.mips,
         0,
         r.slices,
+        AS_IT_IS,
     )
     .0
 }

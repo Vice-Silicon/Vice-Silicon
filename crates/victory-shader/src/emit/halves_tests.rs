@@ -8523,3 +8523,588 @@ fn a_thread_zero_loop_reading_its_first_lane_keeps_the_group_in_step_in_halves()
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
+
+/// Wave64 `ds_permute_b32` with `addr = 4 * tid.x` and distinct per-half
+/// sentinels (`((tid >> 5) + 1) * 0x1000_0000 + tid`), optionally under sparse
+/// `EXEC` (`(tid & 3) != 3`), to verify:
+/// - full console & host waves (`64`, `128`) gather in 1 `waveReadLaneAt` and
+///   never mix lower/upper halves,
+/// - partial upper half (`33`) and incomplete console wave (`96`) fall back to
+///   the 64-read scatter path and match the exact console oracle on GPU.
+#[test]
+fn ds_permute_b32_rotation_in_halves_separates_halves_and_falls_back_on_partial_console_waves() {
+    let build = |offset: u16, sparse: bool| -> Vec<u32> {
+        let mut w = PROLOGUE.to_vec();
+        w.extend([
+            0x3420_0085, // v_lshlrev_b32 v16, 5, v0 (8 dwords per lane)
+            // v1 = ((v0 >> 5) + 1) << 28 | v0  (distinct sentinel per 32-lane half)
+            0x2C02_0085, // v_lshrrev_b32 v1, 5, v0
+            0x4A02_0281, // v_add_nc_u32 v1, 1, v1
+            0x3402_029C, // v_lshlrev_b32 v1, 28, v1
+            0x3802_0101, // v_or_b32 v1, v1, v0
+            0x4A04_00FF,
+            0xDEAD_0000, // v_add_nc_u32 v2, 0xDEAD0000, v0 (old v2 sentinel)
+            0x340A_0082, // v_lshlrev_b32 v5, 2, v0 (addr = 4 * tid.x)
+        ]);
+        if sparse {
+            w.extend([
+                0x360C_0083, // v_and_b32 v6, 3, v0
+                0x7D8A_0C83, // v_cmp_ne_u32 vcc, 3, v6 ((tid & 3) != 3)
+                S_AND_SAVEEXEC_S20_VCC,
+            ]);
+        }
+        w.extend([
+            (0x36 << 26) | (0xB2 << 18) | u32::from(offset),
+            (2u32 << 24) | (1u32 << 8) | 5u32, // ds_permute_b32 v2, v5, v1 offset:<offset>
+        ]);
+        if sparse {
+            w.push(S_MOV_EXEC_S20);
+        }
+        w.extend(store(2, 0));
+        w.push(S_ENDPGM);
+        w
+    };
+
+    let oracle = |threads: u32, offset: u32, sparse: bool| -> Vec<u32> {
+        let active = |t: u32| !sparse || (t & 3) != 3;
+        let sentinel = |t: u32| (((t >> 5) + 1) << 28) | t;
+        let mut out = vec![0u32; threads as usize];
+        for half_base in (0..threads).step_by(32) {
+            let end = (half_base + 32).min(threads);
+            let mut recv = [0u32; 32];
+            for t in half_base..end {
+                if active(t) {
+                    let to = (((t << 2).wrapping_add(offset)) >> 2) & 31;
+                    recv[to as usize] = sentinel(t);
+                }
+            }
+            for t in half_base..end {
+                let lane = (t - half_base) as usize;
+                out[t as usize] = if active(t) {
+                    recv[lane]
+                } else {
+                    0xDEAD_0000u32.wrapping_add(t)
+                };
+            }
+        }
+        out
+    };
+
+    let mut failed = Vec::new();
+    for &(offset, sparse) in &[(0u16, false), (4, false), (124, false), (5, true)] {
+        let words = build(offset, sparse);
+        for &(threads, expected_reads) in &[(33u32, 64usize), (64, 1), (96, 64), (128, 1)] {
+            let n = native(&words, true, threads, 0);
+            let l = lowered_with(&n, true, true).expect("ds_permute lowers in halves");
+            assert_eq!(l.wave_size, Some(32));
+            assert_eq!(
+                l.wave_read_lanes, expected_reads,
+                "offset={offset} sparse={sparse} threads={threads}"
+            );
+            #[cfg(windows)]
+            {
+                let want = oracle(threads, u32::from(offset), sparse);
+                let errs = differences_with(&words, threads, 1, &want, 0, true);
+                failed.extend(errs.into_iter().map(|e| {
+                    format!("offset={offset} sparse={sparse} threads={threads}: {e}")
+                }));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Emits a `Shape::Half(Op::AddH)` reduction of `v3` into `s15` with identity
+/// `ident` (placed in `v8`) and high-half source lane `hi` (`0..64`). Includes
+/// `s_mov_b32 s18, 0` inside the section so `Lower::sections` keeps
+/// `Shape::Half` even on multiple-of-32 groups (exercising `reduce_half` across
+/// every group size).
+fn emit_half_add_reduction(w: &mut Vec<u32>, ident: u32, hi: u32) {
+    assert!(hi < 64);
+    let vop2 = |word: u32| word & !(0x3F << 25) | V_ADD_F16 << 25;
+    let peer_lane = if hi < 32 { 32u32 } else { 0u32 };
+    w.extend([
+        0xBE8C_25C1, // s_or_saveexec_b64 s[12:13], -1
+        0xBE92_0380, // s_mov_b32 s18, 0
+        0x7E10_02FF,
+        ident, // v_mov_b32 v8, ident
+        0xD501_0001,
+        0x0032_0708, // v_cndmask_b32 v1, v8, v3, s[12:13]
+    ]);
+    for control in [0x161, 0x162, 0x164, 0x168] {
+        w.extend([
+            vop2(0x0602_02FA),
+            0xFF00_0001 | control << 8, // v_add_f16 v1, v1, v1 row_xmask
+        ]);
+    }
+    w.extend([
+        0xD778_0002,
+        0x0201_0101,       // v_permlanex16_b32 v2, v1, 0, 0
+        vop2(0x0602_0302), // v_add_f16 v1, v2, v1
+        0xD760_000E,
+        ((0x80 + peer_lane) << 9) | 0x101, // v_readlane_b32 s14, v1, peer_lane
+        vop2(0x0602_020E),                 // v_add_f16 v1, s14, v1
+        0xD760_000F,
+        ((0x80 + hi) << 9) | 0x101, // v_readlane_b32 s15, v1, hi
+        0xBEFE_040C,                // s_mov_b64 exec, s[12:13]
+    ]);
+}
+
+#[derive(Clone, Copy)]
+enum HalfExecMask {
+    All,
+    SkipHi,
+    Sparse,
+    Empty,
+}
+
+/// Loads per-lane `u32` inputs from `View::Buffer` (binding `s[44:47]`),
+/// applies `mask` to `EXEC`, runs `Shape::Half(Op::AddH)` with `ident` and
+/// lane `hi`, and stores the result (plus a surviving program LDS dword when
+/// `check_lds` is set).
+fn half_add_buffer_program(
+    ident: u32,
+    hi: u32,
+    mask: HalfExecMask,
+    check_lds: bool,
+) -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.extend([
+        0xF408_0B02,
+        0xFA00_0020, // s_load_dwordx4 s[44:47], s[4:5], 0x20
+        S_WAITCNT_LGKM,
+        0x3420_0085, // v_lshlrev_b32 v16, 5, v0 (8 dwords per lane)
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0 (byte offset = tid * 4)
+        0xE030_1000,
+        0x800B_0304, // buffer_load_dword v3, v4, s[44:47], 0 offen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    ]);
+    if check_lds {
+        w.extend([
+            0x3A0A_00FF,
+            0x5A5A_0000, // v_xor_b32 v5, 0x5A5A0000, v0
+            0xD834_0000,
+            0x0000_0504, // ds_write_b32 v4, v5
+            S_WAITCNT_LGKM,
+            0xBF8A_0000, // s_barrier
+        ]);
+    }
+    let narrowed = !matches!(mask, HalfExecMask::All);
+    match mask {
+        HalfExecMask::All => {}
+        HalfExecMask::SkipHi => {
+            w.extend([
+                0x360C_00BF,               // v_and_b32 v6, 63, v0
+                0x7D8A_0C00 | (0x80 + hi), // v_cmp_ne_u32 vcc, hi, v6
+                S_AND_SAVEEXEC_S20_VCC,
+            ]);
+        }
+        HalfExecMask::Sparse => {
+            w.extend([
+                0x360C_0083, // v_and_b32 v6, 3, v0
+                0x7D84_0C81, // v_cmp_eq_u32 vcc, 1, v6 (lanes 1, 5, 9, ...)
+                S_AND_SAVEEXEC_S20_VCC,
+            ]);
+        }
+        HalfExecMask::Empty => {
+            w.extend([
+                0x7D84_00FF,
+                0xFFFF_FFFF, // v_cmp_eq_u32 vcc, 0xFFFFFFFF, v0
+                S_AND_SAVEEXEC_S20_VCC,
+            ]);
+        }
+    }
+    emit_half_add_reduction(&mut w, ident, hi);
+    if narrowed {
+        w.push(S_MOV_EXEC_S20);
+    }
+    w.push(0x7E02_020F); // v_mov_b32 v1, s15
+    w.extend(store(1, 0));
+    if check_lds {
+        w.extend([
+            0xD8D8_0000,
+            0x0700_0004, // ds_read_b32 v7, v4
+            S_WAITCNT_LGKM,
+        ]);
+        w.extend(store(7, 4));
+    }
+    w.push(S_ENDPGM);
+    w
+}
+
+/// Program combining a guarded `v_readfirstlane_b32`, a convergent
+/// `Shape::Half(Op::AddH)` reduction (in either order), and an optional
+/// divergent `Meet` reduction (to consume `half_meet` LDS and test the exact
+/// boundary where 2 exchange arrays fit while 3 do not under 512-byte GFX10
+/// LDS blocks).
+fn half_add_and_guarded_first_program(
+    first_lane_before_reduce: bool,
+    with_divergent_meet: bool,
+) -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.extend([
+        0x3420_0085, // v_lshlrev_b32 v16, 5, v0
+        0x7E0A_0D00, // v_cvt_f32_u32 v5, v0
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0x7E06_1505, // v_cvt_f16_f32 v3, v5
+        0xBE96_0380, // s_mov_b32 s22, 0
+    ]);
+    if with_divergent_meet {
+        // Outer uniform branch + inner wave-vote branch (`s_cbranch_scc0` on
+        // `v0 < 40`) containing a wave64 f32 sum reduction so `Meet` is
+        // required (`meet_layout.stride == 32` dwords per host wave).
+        let mut body = vec![0x7E06_0D00]; // v_cvt_f32_u32 v3, v0
+        emit_reduction_body(&mut body, V_ADD_F32, 0x80);
+        body.push(0xBE96_030F); // s_mov_b32 s22, s15
+
+        let mut inner = vec![
+            0x7D88_00A8,                            // v_cmp_gt_u32 vcc, 40, v0 (v0 < 40)
+            0xBE8C_106A,                            // s_bcnt1_i32_b64 s12, vcc
+            0xBF84_0000 | (body.len() as u32 & 0xFFFF), // s_cbranch_scc0 past body
+        ];
+        inner.extend(body);
+
+        w.extend([
+            0xF408_0B02,
+            0xFA00_0020, // s_load_dwordx4 s[44:47], s[4:5], 0x20
+            S_WAITCNT_LGKM,
+            0xF420_0616,
+            0xFA00_0000, // s_buffer_load_dword s24, s[44:47], 0x0
+            S_WAITCNT_LGKM,
+            0xBF07_8018,                                 // s_cmp_lg_u32 s24, 0
+            0xBF84_0000 | (inner.len() as u32 & 0xFFFF), // s_cbranch_scc0 past inner
+        ]);
+        w.extend(inner);
+        w.extend([
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0x7E06_1505, // v_cvt_f16_f32 v3, v5
+        ]);
+    }
+    let emit_first = |w: &mut Vec<u32>| {
+        w.extend([
+            0x360C_00BF, // v_and_b32 v6, 63, v0
+            0x7D84_0C88, // v_cmp_eq_u32 vcc, 8, v6
+            S_AND_SAVEEXEC_S20_VCC,
+            0x7E34_0500, // v_readfirstlane_b32 s26, v0
+            S_MOV_EXEC_S20,
+        ]);
+    };
+    if first_lane_before_reduce {
+        emit_first(&mut w);
+        emit_half_add_reduction(&mut w, 0, 0);
+    } else {
+        emit_half_add_reduction(&mut w, 0, 0);
+        emit_first(&mut w);
+    }
+    w.extend([
+        0x7E02_020F, // v_mov_b32 v1, s15
+        0x7E04_021A, // v_mov_b32 v2, s26
+        0x7E0E_0216, // v_mov_b32 v7, s22
+    ]);
+    w.extend(store(1, 0));
+    w.extend(store(2, 4));
+    w.extend(store(7, 8));
+    w.push(S_ENDPGM);
+    w
+}
+
+#[test]
+fn half_add_reduction_groups_exchange_barriers_within_lds_budget() {
+    for hi in [0u32, 40] {
+        let words = half_add_buffer_program(0xDEAD_0000, hi, HalfExecMask::All, false);
+        for ticket in [false, true] {
+            super::with_thread_ticket(ticket, || {
+                let single = native(&words, true, 32, 0);
+                let l = lowered_with(&single, true, true).expect("32-thread half add lowers");
+                assert_eq!(l.barriers, 0, "hi={hi}, ticket={ticket}");
+
+                for threads in [33u32, 64, 96, 105, 128] {
+                    let n = native(&words, true, threads, 0);
+                    let l = lowered_with(&n, true, true).expect("convergent half add lowers");
+                    assert_eq!(l.wave_size, Some(32));
+                    assert_eq!(
+                        l.barriers,
+                        2 + usize::from(ticket),
+                        "grouped exchange should use 2 barriers: hi={hi}, threads={threads}, ticket={ticket}"
+                    );
+                }
+
+                // 32256 B (8064 dwords) leaves 128 dwords: fits 3 arrays of 4 dwords + ticket.
+                let l_fit = lowered_with(&native(&words, true, 128, 32256), true, true)
+                    .expect("near-full LDS grouped exchange lowers");
+                assert_eq!(
+                    l_fit.barriers,
+                    2 + usize::from(ticket),
+                    "32256 B LDS should group: hi={hi}, ticket={ticket}"
+                );
+                // 32768 B (8192 dwords, full LDS) must retain the borrowed 3x5-barrier path.
+                let l_borrowed = lowered_with(&native(&words, true, 128, 32768), true, true)
+                    .expect("full 32 KiB borrowed LDS lowers");
+                assert_eq!(
+                    l_borrowed.barriers, 15,
+                    "full LDS should use 3 borrowed 5-barrier exchanges: hi={hi}, ticket={ticket}"
+                );
+            });
+        }
+    }
+
+    // Order-independent LDS budgeting when `first_lane_across` (2 arrays),
+    // `reduce_half` (3 arrays), and a divergent `Meet` (`stride = 32`) coexist:
+    // at 832 threads (26 host waves), `half_meet = 832` dwords.
+    // - 28672 B (7168 dwords): 192 dwords free -> 3*26 + 1 = 79 <= 192 (both group).
+    // - 29184 B (7296 dwords):  64 dwords free -> 2*26 + 1 = 53 <= 64, 3*26 = 78 > 64
+    //   (`first_lane_across` stays grouped at 2 barriers; `reduce_half` falls back to 6
+    //   in BOTH site orders without ever exceeding 32 KiB).
+    for ticket in [false, true] {
+        super::with_thread_ticket(ticket, || {
+            for order in [false, true] {
+                let words = half_add_and_guarded_first_program(order, false);
+                let l_plain = lowered_with(&native(&words, true, 128, 32256), true, true)
+                    .expect("both grouped lowers");
+                assert_eq!(
+                    l_plain.barriers,
+                    4 + usize::from(ticket),
+                    "order={order}, ticket={ticket}: 2 + 2 barriers when 3 arrays fit"
+                );
+
+                let meet_words = half_add_and_guarded_first_program(order, true);
+                assert!(
+                    lowered_with(&native(&meet_words, true, 832, 28672), true, true).is_err(),
+                    "order={order}, ticket={ticket}: divergent site must require Meet"
+                );
+                let l_fit3 = with_reduce_meet(|| {
+                    with_wide_meet(|| {
+                        lowered_with(&native(&meet_words, true, 832, 28672), true, true)
+                    })
+                })
+                .expect("meet + 3-array fit lowers");
+                let l_fit2 = with_reduce_meet(|| {
+                    with_wide_meet(|| {
+                        lowered_with(&native(&meet_words, true, 832, 29184), true, true)
+                    })
+                })
+                .expect("meet + 2-array-only fallback lowers");
+                assert_eq!(
+                    l_fit2.barriers,
+                    l_fit3.barriers + 4,
+                    "order={order}, ticket={ticket}: falling back on reduce_half adds exactly 4 barriers (6 vs 2) regardless of site order"
+                );
+            }
+        });
+    }
+}
+
+#[cfg(windows)]
+fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = u32::from(h >> 15) << 31;
+    let exp = u32::from((h >> 10) & 0x1F);
+    let frac = u32::from(h & 0x3FF);
+    let bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut m = frac;
+            let mut e = 127 - 14;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x3FF) << 13)
+        }
+    } else if exp == 0x1F {
+        sign | (0xFF << 23) | (frac << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (frac << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// Matches DXIL `dx.op.legacyF32ToF16` (`f32tof16`): truncates (rounds toward
+/// zero) the mantissa bits.
+#[cfg(windows)]
+fn f32_to_f16_bits(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let frac = bits & 0x7F_FFFF;
+    if exp == 0xFF {
+        if frac == 0 {
+            return sign | 0x7C00;
+        }
+        let payload = ((frac >> 13) as u16) | 0x0200;
+        return sign | 0x7C00 | payload;
+    }
+    let unbiased = exp - 127 + 15;
+    if unbiased >= 0x1F {
+        return sign | 0x7C00;
+    }
+    if unbiased <= 0 {
+        if unbiased < -10 {
+            return sign;
+        }
+        let mant = frac | 0x80_0000;
+        let shift = (14 - unbiased) as u32;
+        return sign | ((mant >> shift) as u16);
+    }
+    let h = ((unbiased as u32) << 10) | (frac >> 13);
+    sign | (h as u16)
+}
+
+#[cfg(windows)]
+#[test]
+fn half_add_reduction_grouped_exchange_matches_console_bits_on_gpu() {
+    const IDENT: u32 = 0xDEAD_0000;
+    // Build 128 lanes with cancellation (+1024 / -1024), fractional rounding,
+    // negative values, and distinct high-16 payloads per lane.
+    let mut inputs = [0u32; 128];
+    for (i, slot) in inputs.iter_mut().enumerate() {
+        let l = i as u32;
+        let low_f16: u16 = match l {
+            0 => 0x6400,  // +1024.0
+            32 => 0xE400, // -1024.0 (cancels lane 0 across halves!)
+            1 => 0x3C01,  // 1.0 + 2^-10
+            33 => 0x3800, // 0.5
+            64 => 0x3C00, // +1.0
+            65 => 0x3555, // ~0.33325195 (rounding stress)
+            96 => 0xB800, // -0.5
+            _ if l.is_multiple_of(7) => 0x3400, // 0.25
+            _ if l.is_multiple_of(5) => 0xB000, // -0.125
+            _ => 0x2C00,               // 0.0625
+        };
+        let high_tag = (0x1000 + l) << 16;
+        *slot = high_tag | u32::from(low_f16);
+    }
+
+    let expected_for = |data: &[u32; 128], threads: u32, hi: u32, mask: HalfExecMask| -> Vec<u32> {
+        let lane_active = |t: u32| -> bool {
+            match mask {
+                HalfExecMask::All => true,
+                HalfExecMask::SkipHi => (t & 63) != hi,
+                HalfExecMask::Sparse => (t & 3) == 1,
+                HalfExecMask::Empty => false,
+            }
+        };
+        (0..threads)
+            .map(|l| {
+                let wave = l & !63;
+                let end = (wave + 64).min(threads);
+                let mut lo_sum = 0.0f32;
+                let mut hi_sum = 0.0f32;
+                for t in wave..end {
+                    let word = if lane_active(t) { data[t as usize] } else { IDENT };
+                    let val = f16_bits_to_f32((word & 0xFFFF) as u16);
+                    if t - wave < 32 {
+                        lo_sum += val;
+                    } else {
+                        hi_sum += val;
+                    }
+                }
+                let total = f32_to_f16_bits(lo_sum + hi_sum);
+                let hi_lane = wave + hi;
+                let top = if hi_lane < end && lane_active(hi_lane) {
+                    data[hi_lane as usize] & 0xFFFF_0000
+                } else {
+                    IDENT & 0xFFFF_0000
+                };
+                top | u32::from(total)
+            })
+            .collect()
+    };
+
+    let mut failed = Vec::new();
+    // 1) Grouped exchange across thread counts (including partial upper half 33/105
+    // and missing upper half 96), both hi<32 and hi>=32, and active/inactive/empty EXEC.
+    for hi in [0u32, 40] {
+        for mask in [
+            HalfExecMask::All,
+            HalfExecMask::SkipHi,
+            HalfExecMask::Sparse,
+            HalfExecMask::Empty,
+        ] {
+            let words = half_add_buffer_program(IDENT, hi, mask, false);
+            for threads in [32u32, 33, 64, 96, 105, 128] {
+                let want = expected_for(&inputs, threads, hi, mask);
+                let errs = differences_with_buffer(
+                    true, &words, threads, 1, &want, 0, true, false, &inputs,
+                );
+                failed.extend(errs.into_iter().map(|e| format!("hi={hi} threads={threads}: {e}")));
+            }
+        }
+    }
+
+    // 2) NaN propagation in one half while the other half is finite.
+    let mut nan_inputs = inputs;
+    nan_inputs[40] = (0x3333u32 << 16) | 0x7E01; // qNaN in upper half of wave 0
+    let nan_words = half_add_buffer_program(IDENT, 40, HalfExecMask::All, false);
+    let n = native(&nan_words, true, 64, 0);
+    let nan_shader = shader(lowered_with(&n, true, true).expect("nan half add lowers"));
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let hosts = Host::each_hardware();
+    for (adapter, host) in &hosts {
+        let views = [
+            View::Texture(1, 1, &[[0.0; 4]]),
+            View::Buffer {
+                data: &nan_inputs,
+                stride: Stride::Structured(16),
+            },
+            View::RawUav(64 * 8),
+        ];
+        let (root, pso) = host.compute_pipeline(&nan_shader).expect("nan pipeline");
+        let ud = vec![0u32; nan_shader.user_data_dwords().max(1) as usize];
+        let got = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &views,
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .expect("nan dispatch");
+        for l in 0..64usize {
+            let word = got[0][l * 8];
+            let lo = (word & 0xFFFF) as u16;
+            let top = word >> 16;
+            assert!(
+                (lo & 0x7C00) == 0x7C00 && (lo & 0x03FF) != 0,
+                "{adapter} lane {l}: expected f16 NaN, got {word:#010x}"
+            );
+            assert_eq!(
+                top, 0x3333,
+                "{adapter} lane {l}: expected lane 40 high payload 0x3333, got {word:#010x}"
+            );
+        }
+    }
+    drop(_one);
+
+    // 3) LDS boundary: near-full 32256 B (grouped 2 barriers) and full 32768 B
+    // borrowed LDS (3x5 barriers) — verifying both reduction and surviving LDS.
+    let lds_words = half_add_buffer_program(IDENT, 40, HalfExecMask::All, true);
+    let base_want = expected_for(&inputs, 128, 40, HalfExecMask::All);
+    let lds_want: Vec<u32> = (0..128u32)
+        .flat_map(|l| [base_want[l as usize], l ^ 0x5A5A_0000])
+        .collect();
+    for lds_bytes in [1024u32, 32256, 32768] {
+        let errs = differences_with_buffer(
+            true,
+            &lds_words,
+            128,
+            2,
+            &lds_want,
+            lds_bytes,
+            true,
+            false,
+            &inputs,
+        );
+        failed.extend(
+            errs.into_iter()
+                .map(|e| format!("lds={lds_bytes}: {e}")),
+        );
+    }
+
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}

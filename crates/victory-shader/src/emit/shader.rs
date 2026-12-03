@@ -5,6 +5,7 @@
 use super::bitcode::{Attr, Md, Module, Ty, V, pred};
 use super::container::{self, Binding, Psv, SigElement};
 use crate::native::HwStage;
+use crate::structure::Map;
 
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
@@ -142,6 +143,8 @@ pub(crate) struct Mesh {
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
+    half_widening_block: usize,
+    half_widenings: Map<V, V>,
     pub pixel: bool,
     /// Repack pruned signature rows in element order at `finish` time.
     pub repack_signatures: bool,
@@ -235,6 +238,8 @@ impl Shader {
                 res_ret,
                 res_ret_i32,
             },
+            half_widening_block: entry,
+            half_widenings: Map::default(),
             pixel,
             repack_signatures: false,
             inputs: Vec::new(),
@@ -321,6 +326,28 @@ impl Shader {
             return r;
         }
         self.m.select(block, cond, r, other)
+    }
+
+    /// Widens the low half of `h` using the legacy DXIL conversion.
+    pub(super) fn widen_half(&mut self, block: usize, h: V) -> V {
+        const MAX_WIDENINGS: usize = 64;
+        let reusable = matches!(h, V::Inst(_)) || self.m.int_value(h).is_some();
+        if reusable {
+            if self.half_widening_block != block {
+                self.half_widening_block = block;
+                self.half_widenings.clear();
+            }
+            if let Some(&result) = self.half_widenings.get(&h) {
+                return result;
+            }
+        }
+        let result = self.op(block, "legacyF16ToF32", Attr::ReadNone, self.t.f32, 131, &[h]);
+        // Earlier instructions in this block dominate later uses. Once the
+        // cache fills, other half operands still go through normal emission.
+        if reusable && self.half_widenings.len() < MAX_WIDENINGS {
+            self.half_widenings.insert(h, result);
+        }
+        result
     }
 
     /// The handle of the user-data constant buffer, made in the entry block.
@@ -612,7 +639,12 @@ impl Shader {
         // Unordered typed, raw and structured buffers (kinds 10-12), and
         // typed buffers read (their format kind, `Lower::view_word`).
         let kind = props.0 & 0xFF;
-        if !sampler && (kind == 10 || props.0 & 0x1000 != 0 && (11..=12).contains(&kind)) {
+        // With typed views made raw, raw buffers read too (a typed view's
+        // word, `lower::typed_raw`).
+        let typed_raw = kind == 11 && super::typed_raw::typed_as_raw();
+        if !sampler
+            && (kind == 10 || typed_raw || props.0 & 0x1000 != 0 && (11..=12).contains(&kind))
+        {
             self.view_index.insert(h, index);
         }
         // Texture shader views (kinds 1-9).
@@ -1100,6 +1132,109 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+#[cfg(test)]
+mod half_widening_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_half_widening_reuses_only_an_identical_operand_in_its_block() {
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let other_block = s.m.new_block();
+        let half = s.m.i32(0x7e01);
+        let different_half = s.m.i32(0x7e02);
+        let undef = s.m.undef(s.t.i32);
+        let first = s.widen_half(entry, half);
+
+        assert_eq!(first, s.widen_half(entry, half));
+        assert_ne!(first, s.widen_half(entry, different_half));
+        assert_ne!(s.widen_half(entry, undef), s.widen_half(entry, undef));
+        assert_ne!(first, s.widen_half(other_block, half));
+    }
+
+    #[test]
+    fn legacy_half_widening_cache_is_bounded() {
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let zero = s.m.i32(0);
+        let first = s.widen_half(entry, zero);
+        for value in 1..64 {
+            let half = s.m.i32(value);
+            s.widen_half(entry, half);
+        }
+        let overflow = s.m.i32(64);
+        assert_ne!(s.widen_half(entry, overflow), s.widen_half(entry, overflow));
+        assert_eq!(first, s.widen_half(entry, zero));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_half_widening_preserves_all_half_bits_on_gpu() {
+        use super::super::bitcode::{Bin, Cast, Term};
+        use super::super::host::{Dispatch, Host, View};
+
+        let host = Host::new(false)
+            .or_else(|hardware_error| {
+                if std::env::var_os("VICTORY_REQUIRE_GPU_TESTS").is_some() {
+                    return Err(hardware_error);
+                }
+                Host::new(true)
+            })
+            .expect("SM 6.6 device");
+        let root = host.root_signature_for(&[]).unwrap();
+        let run = |reuse| {
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            let block = s.entry;
+            let zero = s.m.i32(0);
+            let id = s.op(block, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+            let high = s.m.i32(0xa5a5_0000);
+            let half = s.m.bin(block, Bin::Or, id, high);
+            let output = s.heap_handle(block, zero, false, false, (11 | 0x1000, 0));
+            let mut converted = || {
+                let f = if reuse {
+                    s.widen_half(block, half)
+                } else {
+                    s.op(block, "legacyF16ToF32", Attr::ReadNone, s.t.f32, 131, &[half])
+                };
+                s.m.cast(block, Cast::Bitcast, f, s.t.i32)
+            };
+            let (left, right) = (converted(), converted());
+            let eight = s.m.i32(8);
+            let offset = s.m.bin(block, Bin::Mul, id, eight);
+            let undef = s.m.undef(s.t.i32);
+            let mask = s.m.i8(3);
+            let align = s.m.i32(4);
+            s.op(
+                block,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                s.t.void,
+                140,
+                &[output, offset, undef, left, right, undef, undef, mask, align],
+            );
+            s.m.terminate(block, Term::Ret);
+            let pso = host.compute_pipeline_with(&root, &s.finish()).unwrap();
+            host.dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![],
+                    views: &[View::RawUav(2 * 65_536)],
+                    samplers: &[],
+                    groups: [1024, 1, 1],
+                },
+            )
+            .unwrap()
+            .remove(0)
+        };
+        let baseline = run(false);
+        assert_eq!(&baseline[2 * 0x3c00..][..2], &[1.0f32.to_bits(); 2]);
+        assert_eq!(&baseline[2 * 0x8000..][..2], &[(-0.0f32).to_bits(); 2]);
+        assert_eq!(run(true), baseline);
     }
 }
 

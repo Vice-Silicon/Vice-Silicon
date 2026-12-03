@@ -1033,6 +1033,10 @@ pub(crate) struct HostTexture {
     used: std::sync::atomic::AtomicBool,
     /// A shader-visible heap slot viewed it (diagnostics: [`texture_census`]).
     pub(crate) viewed: std::sync::atomic::AtomicBool,
+    /// The most detailed mip a shader view of it reached ([`reach_census`]);
+    /// `u32::MAX` while no shader view did.
+    #[cfg(feature = "diagnostics")]
+    reached: std::sync::atomic::AtomicU32,
     /// The memory it copies, for title textures fed from it.
     key: Option<MemoryKey>,
     /// Its range in a heap of textures (`crate::placement`), given back
@@ -1082,12 +1086,22 @@ impl HostTexture {
             bytes,
             used: false.into(),
             viewed: false.into(),
+            #[cfg(feature = "diagnostics")]
+            reached: u32::MAX.into(),
             key: None,
             placement: None,
             last: [crate::queue::presented().into(), now_ms().into()],
             made_in: crate::host::submissions_begun(),
             transition_gen: 0.into(),
         }
+    }
+
+    /// A shader view of it reads mips from `mip` on (diagnostics,
+    /// [`reach_census`]).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_reached(&self, mip: u32) {
+        self.reached
+            .fetch_min(mip, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Current per-texture transition generation.
@@ -1236,6 +1250,127 @@ pub(crate) fn texture_census() -> [[u64; 3]; 2] {
         bytes[1 - gpu][reach] += t.bytes;
     }
     bytes
+}
+
+/// Of a texture's bytes, the share in its mips before `first`: what views
+/// that read only mips `first..` never reach. Each mip of `width` x `height`
+/// x `depth` (halved per mip, at least 1) is rounded up to `block` x
+/// `block` (4 for block-compressed formats); arrays scale every mip alike.
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) fn unreached_share(
+    width: u64,
+    height: u32,
+    depth: u32,
+    mips: u32,
+    block: u32,
+    first: u32,
+) -> f64 {
+    let block = u64::from(block.max(1));
+    let size = |m: u32| {
+        let w = (width >> m).max(1);
+        let h = u64::from((height >> m).max(1));
+        let d = u64::from((depth >> m).max(1));
+        w.div_ceil(block) * h.div_ceil(block) * d
+    };
+    let mips = mips.max(1);
+    let all: u64 = (0..mips).map(size).sum();
+    let top: u64 = (0..first.min(mips)).map(size).sum();
+    if all == 0 {
+        0.0
+    } else {
+        top as f64 / all as f64
+    }
+}
+
+/// Block size of DXGI format `format`: 4 for the block-compressed ones.
+#[cfg(any(test, feature = "diagnostics"))]
+fn block_of(format: u32) -> u32 {
+    if matches!(format, 70..=84 | 94..=99) {
+        4
+    } else {
+        1
+    }
+}
+
+/// Host textures from title memory by the mips their shader views reach
+/// (diagnostics): bytes in mips no view reached, textures whose most
+/// detailed mip no view reached, textures a shader view reached, all such
+/// textures, and the bytes of those no shader view reached at all.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn reach_census() -> (u64, u64, u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let (mut unreached, mut top, mut viewed, mut all, mut never) = (0.0_f64, 0, 0, 0, 0);
+    let map = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    for t in map
+        .iter()
+        .flat_map(|m| m.values())
+        .filter_map(std::sync::Weak::upgrade)
+    {
+        if !t.title_written() {
+            continue;
+        }
+        all += 1;
+        let first = t.reached.load(Relaxed);
+        if first == u32::MAX {
+            never += t.bytes;
+            continue;
+        }
+        viewed += 1;
+        if first == 0 {
+            continue;
+        }
+        top += 1;
+        // SAFETY: a plain query on a live resource.
+        let d = unsafe { t.texture.GetDesc() };
+        let depth = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            u32::from(d.DepthOrArraySize)
+        } else {
+            1
+        };
+        let share = unreached_share(
+            d.Width,
+            d.Height,
+            depth,
+            u32::from(d.MipLevels),
+            block_of(d.Format.0 as u32),
+            first,
+        );
+        unreached += t.bytes as f64 * share;
+    }
+    (unreached as u64, top, viewed, all, never)
+}
+
+#[cfg(test)]
+mod reach_tests {
+    use super::*;
+
+    #[test]
+    fn unreached_mips_are_the_bytes_before_the_first_one_views_read() {
+        // 1024x1024 RGBA, 11 mips: mip 0 is about three quarters of the chain.
+        let s = unreached_share(1024, 1024, 1, 11, 1, 1);
+        assert!((s - 0.75).abs() < 0.01, "{s}");
+        // Views from mip 2 on: mips 0 and 1, about 15/16.
+        let s = unreached_share(1024, 1024, 1, 11, 1, 2);
+        assert!((s - 0.9375).abs() < 0.01, "{s}");
+        // All reached, or nothing past the chain.
+        assert_eq!(unreached_share(1024, 1024, 1, 11, 1, 0), 0.0);
+        assert_eq!(unreached_share(64, 64, 1, 7, 4, 99), 1.0);
+        // Block-compressed small mips count as whole 4x4 blocks: 8x8 then
+        // 4x4, 2x2 and 1x1 are each one block.
+        let s = unreached_share(8, 8, 1, 4, 4, 1);
+        assert!((s - 4.0 / 7.0).abs() < 1e-9, "{s}");
+        // A 3D texture halves its depth too: mip 0 is about seven eighths.
+        let s = unreached_share(64, 64, 64, 7, 1, 1);
+        assert!((s - 0.875).abs() < 0.01, "{s}");
+    }
+
+    #[test]
+    fn block_compressed_formats_are_told_apart() {
+        assert_eq!(block_of(71), 4); // BC1_UNORM
+        assert_eq!(block_of(98), 4); // BC7_UNORM
+        assert_eq!(block_of(28), 1); // R8G8B8A8_UNORM
+    }
 }
 
 #[cfg(windows)]

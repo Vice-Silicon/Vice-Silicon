@@ -525,8 +525,34 @@ impl Writes {
 
     /// Whether `[from, to)` shares a byte with the spans (sealed).
     fn overlaps(&self, from: usize, to: usize) -> bool {
-        let i = self.spans.partition_point(|&(_, end)| end <= from);
-        self.spans.get(i).is_some_and(|&(start, _)| start < to && from < to)
+        spans_overlap(&self.spans, from, to)
+    }
+
+    /// Expands `self.spans` with any symmetric alias pages from
+    /// [`crate::watch::alias_pages`] into a sorted, merged span list so many
+    /// textures can be checked with binary search instead of taking the alias
+    /// read lock per texture.
+    fn expanded_spans(&self) -> Vec<(usize, usize)> {
+        if self.spans.is_empty() {
+            return Vec::new();
+        }
+        let mut spans = self.spans.clone();
+        let page = crate::watch::PAGE;
+        for &(from, to) in &self.spans {
+            for alias in crate::watch::alias_pages(from, to.saturating_sub(from)) {
+                let start = alias.saturating_mul(page);
+                spans.push((start, start.saturating_add(page)));
+            }
+        }
+        spans.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+        for (from, to) in spans {
+            match merged.last_mut() {
+                Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                _ => merged.push((from, to)),
+            }
+        }
+        merged
     }
 
     /// For the preparation behind the flight: sealed, with every copy its
@@ -607,31 +633,57 @@ pub(crate) fn before_cpu_read(range: Option<(usize, usize)>) {
     }
 }
 
+/// Whether `[from, to)` shares a byte with sorted, non-overlapping `spans`.
+fn spans_overlap(spans: &[(usize, usize)], from: usize, to: usize) -> bool {
+    let i = spans.partition_point(|&(_, end)| end <= from);
+    spans.get(i).is_some_and(|&(start, _)| start < to && from < to)
+}
+
 /// Lands a flight before texture staging reads bytes that its copy-back can
-/// change. A heap's texture selection is made later, including its clean
-/// tracker checks, so a heap walk must happen after potential writes land.
+/// change, or returns the pre-verified upload work when every direct and
+/// bindless texture source (including currently-clean heap textures whose
+/// title memory or alias pages could be dirtied by copy-back) is disjoint from
+/// the in-flight writes.
+///
+/// When `VICTORY_HEAP_WORKER` is enabled, keeps the conservative landing for
+/// heap uploads because the background worker reads title memory outside this
+/// check.
 pub(super) fn before_texture_uploads(
-    has_heaps: bool,
-    textures: &[(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)],
-) -> bool {
-    let hit = AHEAD_OF.with(|w| {
-        w.borrow().as_ref().is_some_and(|writes| {
-            !writes.spans.is_empty()
-                && (has_heaps
-                    || textures.iter().any(|(staging, _)| {
-                        let (address, len) = staging.memory_range();
-                        writes.overlaps(address, address.saturating_add(len))
-                            || crate::watch::alias_pages(address, len).into_iter().any(|page| {
-                                let from = page * crate::watch::PAGE;
-                                writes.overlaps(from, from.saturating_add(crate::watch::PAGE))
-                            })
-                    }))
-        })
+    heaps: &[Arc<crate::bindless::Viewed>],
+    textures: &[crate::bindless::UploadItem],
+) -> (bool, Option<Vec<crate::bindless::UploadItem>>) {
+    let expanded = AHEAD_OF.with(|w| {
+        w.borrow()
+            .as_ref()
+            .filter(|writes| !writes.spans.is_empty())
+            .map(Writes::expanded_spans)
     });
-    if hit {
+    let Some(expanded) = expanded else {
+        return (false, None);
+    };
+    if crate::heap_worker::on() && (!heaps.is_empty() || crate::heap_worker::has_ready()) {
         land_ahead(Early::CpuRead);
+        return (true, None);
     }
-    hit
+    if textures.iter().any(|(staging, _)| {
+        let (address, len) = staging.memory_range();
+        spans_overlap(&expanded, address, address.saturating_add(len))
+    }) {
+        land_ahead(Early::CpuRead);
+        return (true, None);
+    }
+    if heaps.is_empty() {
+        return (false, None);
+    }
+    match crate::bindless::collect_checked_work(heaps, textures, |address, len| {
+        spans_overlap(&expanded, address, address.saturating_add(len))
+    }) {
+        Ok(work) => (false, Some(work)),
+        Err(()) => {
+            land_ahead(Early::CpuRead);
+            (true, None)
+        }
+    }
 }
 
 /// Lands the flights in the air first if this thread prepares one behind
@@ -766,6 +818,13 @@ pub(crate) fn log_frame(frames: f64) {
         .each_ref()
         .map(|a| a.swap(0, Ordering::Relaxed));
     crate::back_split::log(frames);
+    if crate::land_why::on()
+        && let Some(line) = crate::land_why::COUNTS.line(frames)
+    {
+        tracing::info!("{line}");
+    }
+    crate::refresh_split::log(frames);
+    crate::mem_census::log();
     if flights == 0 {
         return;
     }
@@ -866,6 +925,8 @@ pub(crate) enum NotQuiet {
 }
 
 const NOT_QUIET: usize = NotQuiet::Uploads as usize + 1;
+// `VICTORY_LAND_WHY` counts the same bits in the same order.
+const _: () = assert!(NOT_QUIET == crate::land_why::REASONS);
 
 /// The `VICTORY_PREP_AHEAD` probe's counts since the last frame report:
 /// [`Probe`]'s slots, then per [`NotQuiet`] reason the flights that had it.
@@ -1561,19 +1622,26 @@ impl Host {
             copy.disarm_undeclared();
         }
 
-        if prep_ahead_enabled() {
+        let (probe, land_why) = (prep_ahead_enabled(), crate::land_why::on());
+        if probe || land_why {
             let mut reasons = flight.segments.iter().fold(0, |b, s| b | s.not_quiet_reasons());
             if flight.uploads.is_some() {
                 reasons |= 1 << NotQuiet::Uploads as u8;
             }
-            for r in 0..NOT_QUIET {
-                if reasons & (1 << r) != 0 {
-                    PROBE[Probe::Optimistic as usize + 1 + r].fetch_add(1, Ordering::Relaxed);
-                }
+            if land_why {
+                crate::land_why::COUNTS.landed(reasons);
             }
-            let (wrote, marked) = std::mem::take(&mut *PROBE_SINK.lock().unwrap_or_else(|e| e.into_inner()));
-            *LAST_LANDED.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(Landed { fence: done, reasons, wrote, marked });
+            if probe {
+                for r in 0..NOT_QUIET {
+                    if reasons & (1 << r) != 0 {
+                        PROBE[Probe::Optimistic as usize + 1 + r].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                let (wrote, marked) =
+                    std::mem::take(&mut *PROBE_SINK.lock().unwrap_or_else(|e| e.into_inner()));
+                *LAST_LANDED.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Landed { fence: done, reasons, wrote, marked });
+            }
         }
 
         // Return the upload list to `bindless::LIST` and recycle host lists
@@ -2567,6 +2635,24 @@ void main(uint3 id : SV_DispatchThreadID) {
         texture_upload_dependency(true, TextureMemory::Disjoint);
     }
 
+    #[test]
+    fn bindless_texture_sees_previous_submission_with_prep_ranges() {
+        bindless_texture_upload_dependency(TextureMemory::Same, true);
+        bindless_texture_upload_dependency(TextureMemory::Same, false);
+    }
+
+    #[test]
+    fn bindless_texture_sees_previous_submission_through_an_alias_with_prep_ranges() {
+        bindless_texture_upload_dependency(TextureMemory::Alias, true);
+        bindless_texture_upload_dependency(TextureMemory::Alias, false);
+    }
+
+    #[test]
+    fn bindless_disjoint_texture_upload_keeps_prep_ranges_overlap() {
+        bindless_texture_upload_dependency(TextureMemory::Disjoint, true);
+        bindless_texture_upload_dependency(TextureMemory::Disjoint, false);
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum TextureMemory {
         Same,
@@ -2731,6 +2817,214 @@ void main() {
         let expected = if memory == TextureMemory::Disjoint { OLD } else { NEW };
         assert_eq!(sampled, expected, "submission N+1 sampled the wrong texel");
         !prep_ranges || (behind && (memory != TextureMemory::Disjoint || launched_behind))
+    }
+
+    fn bindless_texture_upload_dependency(memory: TextureMemory, cached_walk: bool) {
+        let Some(host) = host() else {
+            assert!(
+                std::env::var_os("VICTORY_REQUIRE_GPU_TESTS").is_none(),
+                "D3D12 device required for bindless texture dependency readback"
+            );
+            eprintln!("skipped: no D3D12 device for bindless texture dependency readback");
+            return;
+        };
+        // The mode lock first, as every other test takes them (with the
+        // heap worker's lock first, this deadlocked against
+        // `flight1_uploads_releases_heap_worker_drain_after_fence`).
+        let _mode = ModeGuard::with_prep_ranges();
+        let _worker = crate::heap_worker::serial();
+        until_taken(|| bindless_texture_upload_dependency_once(host, memory, cached_walk));
+    }
+
+    fn bindless_texture_upload_dependency_once(
+        host: &Host,
+        memory: TextureMemory,
+        cached_walk: bool,
+    ) -> bool {
+        use crate::compute::{Param, srv};
+        use windows::core::s;
+
+        let (write_address, texture_address, shadow) = match memory {
+            TextureMemory::Alias => {
+                let (a, b) = crate::watch::tests::twin_views(1);
+                (
+                    a,
+                    b,
+                    crate::shadow::find(a as u64, crate::watch::PAGE as u64).unwrap(),
+                )
+            }
+            TextureMemory::Same => {
+                let (page, address, shadow) = title_page();
+                (page as usize, address as usize, shadow)
+            }
+            TextureMemory::Disjoint => {
+                let (page, _, shadow) = title_page();
+                let (texture_page, _, _) = title_page();
+                (page as usize, texture_page as usize, shadow)
+            }
+        };
+        const OLD: u32 = 0x1234_5678;
+        const NEW: u32 = 0xb89a_5522;
+        const DISJOINT_DIRTY: u32 = 0x55aa_33cc;
+        // SAFETY: the first dword of a new allocation in this test.
+        unsafe { (texture_address as *mut u32).write(OLD) };
+
+        let words = [3u32, 0, 0, 0, 4, 0, 4, 1 | 1 << 16, 42, 1, 0, 0x100, 0, 0];
+        let res_iid = crate::object::guid(
+            0x696442be,
+            0xa72e,
+            0x4059,
+            [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+        );
+        let heap_iid = crate::object::guid(
+            0x8efb471d,
+            0x616c,
+            0x4f49,
+            [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
+        );
+        let null = std::ptr::null();
+        let mut texture = null;
+        assert_eq!(
+            crate::resource::create_at_address(
+                null,
+                texture_address as u64,
+                words.as_ptr().cast(),
+                0,
+                null.cast(),
+                &res_iid,
+                &mut texture,
+            ),
+            S_OK
+        );
+        // Make the texture's host copy and bind it through a title shader-visible
+        // descriptor heap so `Viewed` tracks it as a bindless heap texture.
+        let _native_texture =
+            crate::resource::host_resource(texture).expect("title texture host resource");
+        let heap_desc: [u32; 8] = [0, 4, 1, 0, 0, 0, 0, 0];
+        let mut title_heap_obj = null;
+        assert_eq!(
+            crate::descriptor::create_heap(
+                null,
+                heap_desc.as_ptr().cast(),
+                &heap_iid,
+                &mut title_heap_obj,
+            ),
+            S_OK
+        );
+        let title_heap = crate::descriptor::heap(title_heap_obj);
+        crate::descriptor::create_srv(null, texture, std::ptr::null(), title_heap.start);
+        let heap_host = title_heap.host().expect("a host view heap");
+        heap_host.viewed.cache_walk(cached_walk);
+
+        let (out, mapped) = host.shared_buffer(4).expect("texture shader output");
+        let (root, pso) = crate::compute::pipeline(
+            r#"
+Texture2D<uint> source : register(t0);
+RWByteAddressBuffer output : register(u0);
+[numthreads(1, 1, 1)]
+void main() {
+    output.Store(0, source.Load(int3(0, 0, 0)));
+}
+"#,
+            s!("sample_bindless_title_texture"),
+            0,
+            &[Param::Table(&[srv(0, 1)]), Param::Uav { register: 0 }],
+        )
+        .unwrap();
+        // SAFETY: live shared output buffer.
+        let out_va = unsafe { out.GetGPUVirtualAddress() };
+
+        let q = crate::queue::create_direct_for_test();
+        // Warmup submission: upload `OLD` once through the bindless heap so its
+        // clean tracker is clean before flight N runs. This proves `before_texture_uploads`
+        // inspects currently-clean bindless sources rather than skipping them.
+        let (alloc_warm, warmup) = make_title_list();
+        let warm_host = crate::list::host_list(warmup).unwrap();
+        warm_host.set_descriptor_heaps(&[&heap_host.heap]);
+        warm_host.set_compute_root_signature(&root);
+        warm_host.set_compute_descriptor_table(0, &heap_host.gpu(0));
+        warm_host.set_compute_uav(1, out_va);
+        warm_host.set_pipeline_state(&pso);
+        warm_host.dispatch(1, 1, 1);
+        warm_host.defer_heap(&heap_host.viewed);
+        close_title_list(warmup);
+        queue_execute(q, &[warmup]);
+        crate::queue::drain_submit(crate::queue::Why::Present);
+        // SAFETY: warmup completed.
+        assert_eq!(unsafe { mapped.cast::<u32>().read() }, OLD, "warmup sampled OLD");
+
+        let (alloc_n, writer) = make_title_list();
+        let (alloc_next, reader) = make_title_list();
+        let writer_host = crate::list::host_list(writer).unwrap();
+        let reader_host = crate::list::host_list(reader).unwrap();
+        let (upload, upload_ptr) = host.upload_buffer(4).expect("write source");
+        // SAFETY: a live upload allocation.
+        unsafe { upload_ptr.cast::<u32>().write(NEW) };
+        writer_host.copy_buffer(
+            &shadow.buffer,
+            shadow.offset(write_address as u64),
+            &upload,
+            0,
+            4,
+        );
+        shadow.gpu_writes(writer_host, write_address as u64, 4, false);
+
+        reader_host.set_descriptor_heaps(&[&heap_host.heap]);
+        reader_host.set_compute_root_signature(&root);
+        reader_host.set_compute_descriptor_table(0, &heap_host.gpu(0));
+        reader_host.set_compute_uav(1, out_va);
+        reader_host.set_pipeline_state(&pso);
+        reader_host.dispatch(1, 1, 1);
+        reader_host.defer_heap(&heap_host.viewed);
+
+        // For the disjoint case, also dirty the disjoint texture on the CPU so
+        // the test verifies live bindless texture uploads still run while flight N
+        // remains in flight.
+        if memory == TextureMemory::Disjoint {
+            // SAFETY: disjoint title allocation owned by this test.
+            unsafe { (texture_address as *mut u32).write(DISJOINT_DIRTY) };
+        }
+
+        TEST_PAUSE_LANDING.store(true, Ordering::Release);
+        close_title_list(writer);
+        close_title_list(reader);
+        queue_execute(q, &[writer]);
+        let by_ranges = BEHIND_BY_RANGES.load(Ordering::Relaxed);
+        let before = ahead_counts();
+        queue_execute(q, &[reader]);
+        let behind = BEHIND_BY_RANGES.load(Ordering::Relaxed) > by_ranges;
+        let launched_behind = ahead_counts()[1] > before[1];
+        TEST_PAUSE_LANDING.store(false, Ordering::Release);
+        crate::queue::drain_submit(crate::queue::Why::Present);
+
+        // SAFETY: both lists have completed, including the GPU write's copy-back.
+        let sampled = unsafe { mapped.cast::<u32>().read() };
+        // SAFETY: this dword belongs to the writer's allocation.
+        let title_word = unsafe { (write_address as *const u32).read() };
+        for object in [
+            warmup,
+            alloc_warm,
+            writer,
+            reader,
+            alloc_n,
+            alloc_next,
+            q,
+            title_heap_obj,
+            texture,
+        ] {
+            crate::object::release_ref(object);
+        }
+        assert_eq!(title_word, NEW, "submission N copied its write back");
+        let expected = if memory == TextureMemory::Disjoint {
+            DISJOINT_DIRTY
+        } else {
+            NEW
+        };
+        assert_eq!(
+            sampled, expected,
+            "submission N+1 sampled the wrong bindless texel (cached_walk={cached_walk})"
+        );
+        behind && (memory != TextureMemory::Disjoint || launched_behind)
     }
 
     /// With `VICTORY_PREP_AHEAD=ranges`, a submission behind a flight whose

@@ -567,6 +567,8 @@ impl Held {
         drop(self.guard.take());
         HOLDING.with(|h| h.set(false));
         let out = f();
+        // Retaking the lock and draining what opened meanwhile (refreshes only).
+        let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Relock);
         let guard = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
         HOLDING.with(|h| h.set(true));
         self.guard = Some(guard);
@@ -989,6 +991,7 @@ impl Tracked {
         if let &[(from, to)] = ranges {
             return vec![self.take_split(from, to)];
         }
+        let pages_t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Pages);
         let clipped: Vec<(usize, usize)> = ranges
             .iter()
             .map(|&(from, to)| (from.max(self.start), to.min(self.end)))
@@ -1023,10 +1026,12 @@ impl Tracked {
                 })
             })
             .collect();
+        drop(pages_t);
         let mut unmapped = Vec::new();
         let mut taken: BTreeSet<usize> = BTreeSet::new();
         let mut out: Vec<(Runs, Runs)> = Vec::with_capacity(ranges.len());
         if whole.is_empty() {
+            let _runs = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Runs);
             for (i, &(from, to)) in clipped.iter().enumerate() {
                 out.push(split_runs(&pages[i], from, to, &unmapped));
             }
@@ -1036,11 +1041,15 @@ impl Tracked {
         // between marks them changed again; the copy, made after, has it.
         #[cfg(feature = "diagnostics")]
         let waited = Timed(std::time::Instant::now(), crate::copystat::C::GuardWaitUs);
-        let mut g = guards();
+        let mut g = {
+            let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::GuardWait);
+            guards()
+        };
         #[cfg(feature = "diagnostics")]
         drop(waited);
         let mut committed: BTreeSet<usize> = BTreeSet::new();
         protect_with_aliases(&mut g, &whole, &[], true, Some(&mut unmapped), |pages| {
+            let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Commit);
             let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
             for &page in pages {
                 changed.remove(&page);
@@ -1050,7 +1059,11 @@ impl Tracked {
             drop(changed);
             self.changed.taken_many(pages);
         });
-        drop(g);
+        {
+            let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Unlock);
+            drop(g);
+        }
+        let _runs = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Runs);
         unmapped.sort_unstable();
         unmapped.dedup();
         for (i, &(from, to)) in clipped.iter().enumerate() {
@@ -1081,6 +1094,8 @@ impl Tracked {
         if from >= to || self.clean() {
             return (Vec::new(), Vec::new());
         }
+        crate::refresh_split::count_in_refresh(crate::refresh_split::Count::Single, 1);
+        let pages_t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Pages);
         let pages: Vec<usize> = {
             #[cfg(feature = "diagnostics")]
             let waited = Timed(std::time::Instant::now(), crate::copystat::C::GuardWaitUs);
@@ -1103,16 +1118,21 @@ impl Tracked {
         let first = pages.partition_point(|&p| p < first_whole);
         let end = first + pages[first..].partition_point(|&p| p < end_whole);
         let whole = &pages[first..end];
+        drop(pages_t);
         let mut unmapped = Vec::new();
         if !whole.is_empty() {
             #[cfg(feature = "diagnostics")]
             let waited = Timed(std::time::Instant::now(), crate::copystat::C::GuardWaitUs);
-            let mut g = guards();
+            let mut g = {
+                let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::GuardWait);
+                guards()
+            };
             #[cfg(feature = "diagnostics")]
             drop(waited);
             // This is the only call under this guard. The protection
             // routine already checks its current aliases before unlocking.
             protect_with_aliases(&mut g, whole, &[], true, Some(&mut unmapped), |taken| {
+                let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Commit);
                 let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
                 for &page in taken {
                     changed.remove(&page);
@@ -1121,7 +1141,10 @@ impl Tracked {
                 drop(changed);
                 self.changed.taken_many(taken);
             });
+            let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Unlock);
+            drop(g);
         }
+        let _runs = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Runs);
         unmapped.sort_unstable();
         split_runs(&pages, from, to, &unmapped)
     }
@@ -1277,6 +1300,9 @@ fn protect_with_aliases(
     if primary.is_empty() {
         return Vec::new();
     }
+    // The parts below count inside a refresh only (VICTORY_REFRESH_SPLIT).
+    use crate::refresh_split::{Count, Part, count_in_refresh, time_in_refresh};
+    let partition_t = time_in_refresh(Part::Partition);
 
     let mut prim: Vec<usize> = primary.to_vec();
     prim.sort_unstable();
@@ -1338,14 +1364,18 @@ fn protect_with_aliases(
         }
     }
 
+    drop(partition_t);
     causes::protect_asked(already_ready.len(), candidates.len());
     if !already_ready.is_empty() {
         on_commit(&already_ready);
     }
+    count_in_refresh(Count::AlreadyGuarded, already_ready.len() as u64);
     let mut all_taken = already_ready;
 
+    let partition_t = time_in_refresh(Part::Partition);
     candidates.sort_unstable();
     candidates.dedup();
+    count_in_refresh(Count::Candidates, candidates.len() as u64);
     if candidates.is_empty() {
         return all_taken;
     }
@@ -1368,8 +1398,12 @@ fn protect_with_aliases(
     // Filter and `VirtualProtect` run completely outside `GUARDS`, preserving
     // contiguous `GetWriteWatch` batching (#510) and uncommitted-region skips
     // (#523).
+    drop(partition_t);
     let (succeeded, unmapped_found) = g.unlock_for(|| {
-        let _syscall = PROTECT_SYSCALL.lock().unwrap_or_else(|e| e.into_inner());
+        let _syscall = {
+            let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::ProtectLock);
+            PROTECT_SYSCALL.lock().unwrap_or_else(|e| e.into_inner())
+        };
         #[cfg(feature = "diagnostics")]
         let _timed = Timed(std::time::Instant::now(), crate::copystat::C::ProtectUs);
         debug_assert!(
@@ -1385,6 +1419,9 @@ fn protect_with_aliases(
             #[cfg(test)]
             tests::PROTECTS.with(|n| n.set(n.get() + 1));
             let mut old = 0;
+            crate::refresh_split::count_in_refresh(crate::refresh_split::Count::ProtectCalls, 1);
+            crate::refresh_split::count_in_refresh(crate::refresh_split::Count::ProtectPages, (to - from) as u64);
+            let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Protect);
             // SAFETY: title memory; only its protection changes.
             let ok = unsafe { VirtualProtect((from * PAGE) as *const _, (to - from) * PAGE, PAGE_READONLY, &mut old) != 0 };
             causes::protected(ok.then_some(to - from));
@@ -1406,6 +1443,7 @@ fn protect_with_aliases(
             None
         };
 
+        let filter_t = time_in_refresh(Part::Filter);
         let empty = BTreeSet::new();
         let (filtered, ends) = filter_runtime_pages(
             &candidates,
@@ -1413,7 +1451,9 @@ fn protect_with_aliases(
             |first, count| write_watched_range(first * PAGE, count * PAGE),
             query_runtime_region,
         );
+        drop(filter_t);
 
+        let _loop_t = time_in_refresh(Part::ProtectLoop);
         let mut ok = BTreeSet::new();
         let mut unmapped_out = Vec::new();
         let mut run_taken = Vec::with_capacity(filtered.len());
@@ -1440,6 +1480,7 @@ fn protect_with_aliases(
         (ok, unmapped_out)
     });
 
+    let reconcile_t = time_in_refresh(Part::Reconcile);
     // Reconcile under `GUARDS`: any candidate marked `reopen` (or now
     // busy/opening) was concurrently faulted, written, remapped, or dropped
     // while unlocked and must be reopened to `PAGE_READWRITE` before waking
@@ -1507,6 +1548,7 @@ fn protect_with_aliases(
         }
     }
 
+    drop(reconcile_t);
     // Commit tracker state atomically under `GUARDS` before `open_sorted_pages`
     // unlocks `GUARDS` to reopen cancelled pages: otherwise a newly guarded
     // page in `newly_taken` could fault and reopen while unlocked, only for
@@ -1517,6 +1559,8 @@ fn protect_with_aliases(
     }
 
     if !reopen_cancelled.is_empty() {
+        count_in_refresh(Count::Reopened, reopen_cancelled.len() as u64);
+        let _t = time_in_refresh(Part::Reopen);
         open_sorted_pages(g, &reopen_cancelled);
     }
     GUARDING_CV.notify_all();
@@ -1726,6 +1770,10 @@ fn changed(g: &mut Held, first: usize, last: usize, save: bool, why: Open) -> bo
 /// leaving their protection as it is. With `save`, before the write lands:
 /// trackers armed for a page they had taken keep its bytes.
 fn mark_changed(g: &mut Guards, first: usize, last: usize, save: bool) {
+    // `VICTORY_DESCRIPTOR_STORES`: the adopted view heap, watched by no
+    // tracker, has its slots there marked.
+    #[cfg(windows)]
+    crate::port_descriptors::pages_changed(first.saturating_mul(PAGE), last.saturating_mul(PAGE));
     for (&page, holders) in g.holders.range(first..last) {
         for c in holders {
             let first_write = {
@@ -1931,6 +1979,14 @@ pub(crate) fn notify_written(at: usize, len: usize) {
 pub(crate) fn notify_written_runs(runs: &[(usize, usize)]) {
     if runs.is_empty() {
         return;
+    }
+    // `VICTORY_DESCRIPTOR_STORES`: as in [`mark_changed`], also where no
+    // tracker holds the pages.
+    #[cfg(windows)]
+    if crate::port_descriptors::any() {
+        for &(at, len) in runs {
+            crate::port_descriptors::pages_changed(at, at.saturating_add(len));
+        }
     }
     let mut g = guards();
     if g.holders.is_empty() && g.alias_of.is_empty() {

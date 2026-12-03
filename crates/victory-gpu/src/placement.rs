@@ -4,11 +4,11 @@
 //! 255 ms; one heap 32 ms, then placed 3 ms).
 //!
 //! Textures without render-target, depth or unordered-access use, up to a
-//! quarter of a heap, go into heaps of [`HEAP`] bytes, first fit. A
+//! quarter of a heap, go into heaps of [`heap_bytes`] bytes, first fit. A
 //! texture's range is free again once nothing else holds its resource
 //! (heap slots keep views' resources until the running submission has run,
 //! lists until they are reset), so no view or list sees its memory reused.
-//! Empty heaps past [`SPARE`] are released. Under unified memory pressure,
+//! Empty heaps past [`spare`] are released. Under unified memory pressure,
 //! the remaining empty heaps can go before textures with live contents.
 //!
 //! A heap is memory of the process whole until it is released, and holes
@@ -26,10 +26,49 @@ use crate::heap_fit::{HeapUse, give, pick, take};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-/// Bytes of one heap.
-const HEAP: u64 = 64 << 20;
-/// Empty heaps kept for the next textures.
-const SPARE: usize = 2;
+/// Bytes of one heap unless `VICTORY_TEXTURE_HEAP_MB` says otherwise.
+const HEAP_DEFAULT: u64 = 64 << 20;
+/// Empty heaps kept for the next textures unless
+/// `VICTORY_TEXTURE_HEAP_SPARE` says otherwise.
+const SPARE_DEFAULT: usize = 2;
+
+/// The heaps' size and the empty heaps kept, read once:
+/// `VICTORY_TEXTURE_HEAP_MB` (16, 32 or 64; anything else is 64) and
+/// `VICTORY_TEXTURE_HEAP_SPARE` (0, 1 or 2; anything else is 2). Smaller
+/// heaps empty whole sooner once textures are given up, so they can go
+/// back; a texture over a quarter of a heap is made committed, as today
+/// over 16 MiB. The log names both values once, set or not.
+fn sizes() -> (u64, usize) {
+    static SIZES: std::sync::OnceLock<(u64, usize)> = std::sync::OnceLock::new();
+    *SIZES.get_or_init(|| {
+        let read = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let heap = match read("VICTORY_TEXTURE_HEAP_MB") {
+            Some(mb @ (16 | 32 | 64)) => mb << 20,
+            _ => HEAP_DEFAULT,
+        };
+        let spare = match read("VICTORY_TEXTURE_HEAP_SPARE") {
+            Some(n @ 0..=2) => n as usize,
+            _ => SPARE_DEFAULT,
+        };
+        tracing::info!(
+            heap_mb = heap >> 20,
+            spare,
+            "texture heaps of {} MB, {spare} empty kept (VICTORY_TEXTURE_HEAP_MB, VICTORY_TEXTURE_HEAP_SPARE)",
+            heap >> 20
+        );
+        (heap, spare)
+    })
+}
+
+/// Bytes of one heap ([`sizes`]).
+fn heap_bytes() -> u64 {
+    sizes().0
+}
+
+/// Empty heaps kept for the next textures ([`sizes`]).
+fn spare() -> usize {
+    sizes().1
+}
 /// Placement alignment of textures that are not render targets.
 const ALIGN: u64 = 64 << 10;
 
@@ -78,7 +117,7 @@ fn last_holder(resource: &ID3D12Resource) -> bool {
 
 impl Heaps {
     /// Frees the pending ranges nothing else holds now, and releases empty
-    /// heaps past [`SPARE`].
+    /// heaps past [`spare`].
     fn reap(&mut self) {
         let mut i = 0;
         while i < self.pending.len() {
@@ -91,7 +130,7 @@ impl Heaps {
                 i += 1;
             }
         }
-        let empty = |h: &Heap| h.free.get(&0) == Some(&HEAP);
+        let empty = |h: &Heap| h.free.get(&0) == Some(&heap_bytes());
         // Emptied (or released): an ordinary heap again.
         if !self.heaps.iter().any(|h| Some(h.id) == self.emptying && !empty(h)) {
             self.emptying = None;
@@ -104,7 +143,7 @@ impl Heaps {
                 continue;
             }
             spare += 1;
-            if spare <= SPARE {
+            if spare <= self::spare() {
                 i += 1;
             } else {
                 let removed = self.heaps.remove(i);
@@ -123,7 +162,7 @@ impl Heaps {
             return Some((h.heap.clone(), Placement { heap: h.id, offset, size }));
         }
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: HEAP,
+            SizeInBytes: heap_bytes(),
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: ALIGN,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
@@ -132,11 +171,12 @@ impl Heaps {
         // SAFETY: plain creation, our out pointer.
         unsafe { device.CreateHeap(&desc, &mut heap) }.ok()?;
         let heap = heap?;
+        crate::mem_census::made("texture heap", desc.SizeInBytes);
         crate::host::name(&heap, || "texture heap".into());
         let id = self.next;
         self.next += 1;
         let mut free = BTreeMap::new();
-        free.insert(0, HEAP);
+        free.insert(0, heap_bytes());
         let offset = take(&mut free, size, align)?;
         self.heaps.push(Heap { heap: heap.clone(), id, free });
         Some((heap, Placement { heap: id, offset, size }))
@@ -155,7 +195,7 @@ pub(crate) fn fits(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> bool {
     }
     // SAFETY: a plain query.
     let info = unsafe { device.GetResourceAllocationInfo(0, &[*desc]) };
-    info.SizeInBytes != u64::MAX && info.SizeInBytes <= HEAP / 4 && info.Alignment <= ALIGN
+    info.SizeInBytes != u64::MAX && info.SizeInBytes <= heap_bytes() / 4 && info.Alignment <= ALIGN
 }
 
 /// Room for a texture of `desc` in a heap ([`fits`] first): the heap and
@@ -207,11 +247,11 @@ pub(crate) fn trim_empty(bytes: u64) -> u64 {
         let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(heaps) = heaps.as_mut() else { return 0 };
         heaps.reap();
-        let mut remaining = bytes.div_ceil(HEAP);
+        let mut remaining = bytes.div_ceil(heap_bytes());
         heaps
             .heaps
             .extract_if(.., |heap| {
-                if remaining == 0 || heap.free.get(&0) != Some(&HEAP) {
+                if remaining == 0 || heap.free.get(&0) != Some(&heap_bytes()) {
                     return false;
                 }
                 remaining -= 1;
@@ -220,7 +260,7 @@ pub(crate) fn trim_empty(bytes: u64) -> u64 {
             .map(|heap| heap.heap)
             .collect::<Vec<_>>()
     };
-    let retired = empty.len() as u64 * HEAP;
+    let retired = empty.len() as u64 * heap_bytes();
     crate::host::retire_all(empty);
     retired
 }
@@ -232,7 +272,7 @@ pub(crate) fn stats() -> (usize, u64, u64) {
     let Some(h) = heaps.as_mut() else { return (0, 0, 0) };
     h.reap();
     let free: u64 = h.heaps.iter().flat_map(|h| h.free.values()).sum();
-    (h.heaps.len(), h.heaps.len() as u64 * HEAP - free, free)
+    (h.heaps.len(), h.heaps.len() as u64 * heap_bytes() - free, free)
 }
 
 /// Picks the heap to empty (`crate::heap_fit::to_empty`), with
@@ -248,7 +288,7 @@ pub(crate) fn choose_to_empty(may_go: impl Fn(u64) -> u64) -> Option<u64> {
         .iter()
         .map(|heap| HeapUse { id: heap.id, free: heap.free.values().sum(), may_go: may_go(heap.id) })
         .collect();
-    h.emptying = crate::heap_fit::to_empty(&uses, HEAP);
+    h.emptying = crate::heap_fit::to_empty(&uses, heap_bytes());
     h.emptying
 }
 
@@ -319,13 +359,13 @@ mod tests {
             return; // no host GPU here
         };
         let mut heaps = Heaps::default();
-        let (_, a) = heaps.allocate(&host.device, HEAP / 2, ALIGN).unwrap();
-        let (_, b) = heaps.allocate(&host.device, HEAP * 3 / 4, ALIGN).unwrap();
+        let (_, a) = heaps.allocate(&host.device, heap_bytes() / 2, ALIGN).unwrap();
+        let (_, b) = heaps.allocate(&host.device, heap_bytes() * 3 / 4, ALIGN).unwrap();
         assert_ne!(a.heap, b.heap, "no room in the first: a second heap");
         heaps.emptying = Some(a.heap);
-        let (_, c) = heaps.allocate(&host.device, HEAP / 8, ALIGN).unwrap();
+        let (_, c) = heaps.allocate(&host.device, heap_bytes() / 8, ALIGN).unwrap();
         assert_eq!(c.heap, b.heap, "not into the heap emptied");
-        let (_, d) = heaps.allocate(&host.device, HEAP / 4, ALIGN).unwrap();
+        let (_, d) = heaps.allocate(&host.device, heap_bytes() / 4, ALIGN).unwrap();
         assert_eq!(
             d.heap, a.heap,
             "no other heap has room: there, not a new heap"

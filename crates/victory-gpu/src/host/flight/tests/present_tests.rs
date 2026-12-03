@@ -375,3 +375,144 @@ fn async_present_never_holds_the_title_behind_a_frame_only_it_can_release() {
     let order = shown.lock().unwrap().clone();
     assert_eq!(order, vec![(0, value(0)), (1, value(1))]);
 }
+
+/// Under `VICTORY_ASYNC_PRESENT=2`, each queued `PresentX` receives the exact
+/// FrameGen snapshot published by the command lists submitted before it:
+/// - a snapshot attached to a list that is reset before submission is dropped;
+/// - a next-frame list that records a snapshot before `PresentX(0)` does not
+///   leak into `PresentX(0)` before it is submitted;
+/// - delaying `PresentX(0)` while frame 1 is submitted with its own fence and
+///   new generation still delivers generation 0 to frame 0 and generation 1 to
+///   frame 1;
+/// - a subsequent frame with no snapshot falls back to `None`; and
+/// - consuming the presents leaves the ring empty with no retained `Arc`s.
+#[test]
+fn async_present_binds_each_framegen_snapshot_generation_to_its_own_present() {
+    let Some(_) = host() else {
+        return;
+    };
+    let _mode = ModeGuard::new(true, true);
+    let _async = AsyncPresent::set(2);
+    settled();
+    let _ = crate::external::take_latest_framegen_snapshot();
+
+    let make_snap = |jitter_x: f32, render: [u32; 2], reset: bool| {
+        let owned = Arc::new(victory_metal::framegen::Owned(0));
+        let snap = crate::external::FrameGenSnapshot {
+            generation: 0,
+            snapshot: owned.clone(),
+            render,
+            motion_scale: [1.0, 1.0],
+            jitter: [jitter_x, 0.5],
+            frame_ms: 16.6,
+            near: 0.1,
+            far: 1000.0,
+            fov_radians: 1.0,
+            reset,
+            depth_reversed: true,
+        };
+        (snap, owned)
+    };
+
+    // Unsubmitted list reset drops its attached snapshot without publishing it.
+    let (reset_alloc, reset_list) = make_title_list();
+    let (unused_snap, unused_owned) = make_snap(9.0, [640, 360], false);
+    crate::external::attach_framegen_snapshot(reset_list, unused_snap);
+    assert!(crate::external::take_latest_framegen_snapshot().is_none());
+    close_title_list(reset_list);
+    reset_title_list(reset_list, reset_alloc);
+    assert_eq!(Arc::strong_count(&unused_owned), 1);
+    assert!(crate::external::take_latest_framegen_snapshot().is_none());
+
+    let (q, f) = make_queue_and_fence();
+    let slots = [title_page(), title_page(), title_page()];
+    let outs = [title_page(), title_page(), title_page()];
+    for (i, slot) in slots.iter().enumerate() {
+        write(slot, value(i));
+    }
+
+    let make_frame = |idx: usize| {
+        let (alloc, list) = make_title_list();
+        let seg = crate::list::host_list(list).expect("host list");
+        if idx == 0 {
+            seg.defer_host(|| std::thread::sleep(PREP));
+        }
+        slots[idx].2.refresh(seg, slots[idx].1, 64);
+        seg.copy_buffer(
+            &outs[idx].2.buffer,
+            outs[idx].2.offset(outs[idx].1),
+            &slots[idx].2.buffer,
+            slots[idx].2.offset(slots[idx].1),
+            4,
+        );
+        outs[idx].2.gpu_writes(seg, outs[idx].1, 4, false);
+        (alloc, list)
+    };
+
+    let (alloc0, list0) = make_frame(0);
+    let (snap0, owned0) = make_snap(0.125, [1280, 720], false);
+    crate::external::attach_framegen_snapshot(list0, snap0);
+    close_title_list(list0);
+    // Recording alone must not publish into the handoff ring.
+    assert!(crate::external::take_latest_framegen_snapshot().is_none());
+
+    queue_execute(q, &[list0]);
+    queue_signal(q, f, 1);
+
+    // Next frame starts recording its snapshot before PresentX(0) is called.
+    let (alloc1, list1) = make_frame(1);
+    let (snap1, owned1) = make_snap(0.375, [1920, 1080], true);
+    crate::external::attach_framegen_snapshot(list1, snap1);
+    close_title_list(list1);
+
+    type SeenSnap = (usize, u32, Option<(u64, f32, [u32; 2], bool)>);
+    let received: Arc<std::sync::Mutex<Vec<SeenSnap>>> = Arc::default();
+
+    for (idx, out) in outs.iter().enumerate() {
+        if idx == 1 {
+            queue_execute(q, &[list1]);
+            queue_signal(q, f, 2);
+        } else if idx == 2 {
+            let (_alloc2, list2) = make_frame(2);
+            close_title_list(list2);
+            queue_execute(q, &[list2]);
+            queue_signal(q, f, 3);
+        }
+        let rec = received.clone();
+        let at = out.0 as usize;
+        crate::queue::queue_present_with_framegen_for_test(q, move |snap| {
+            // SAFETY: a leaked title page written back by this frame's work.
+            let word = unsafe { (at as *const u32).read_volatile() };
+            let meta = snap.map(|s| (s.generation, s.jitter[0], s.render, s.reset));
+            rec.lock().unwrap().push((idx, word, meta));
+        });
+    }
+
+    assert!(all_shown(), "queued presents with snapshots did not finish");
+    assert!(wait_fence(f, 3, Duration::from_secs(10)), "fence 3 never landed");
+
+    let got = received.lock().unwrap().clone();
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[0].0, 0);
+    assert_eq!(got[0].1, value(0));
+    let (g0, j0, r0, rst0) = got[0].2.expect("frame 0 must receive snapshot 0");
+    assert!(g0 > 0);
+    assert_eq!((j0, r0, rst0), (0.125, [1280, 720], false));
+
+    assert_eq!(got[1].0, 1);
+    assert_eq!(got[1].1, value(1));
+    let (g1, j1, r1, rst1) = got[1].2.expect("frame 1 must receive snapshot 1");
+    assert!(g1 > g0, "generation must advance ({g0} -> {g1})");
+    assert_eq!((j1, r1, rst1), (0.375, [1920, 1080], true));
+
+    assert_eq!(got[2].0, 2);
+    assert_eq!(got[2].1, value(2));
+    assert!(got[2].2.is_none(), "frame 2 had no snapshot and must fall back to None");
+
+    // Resetting the title lists releases their clones; ring stays empty.
+    reset_title_list(list0, alloc0);
+    reset_title_list(list1, alloc1);
+    assert!(crate::external::take_latest_framegen_snapshot().is_none());
+    assert_eq!(Arc::strong_count(&owned0), 1);
+    assert_eq!(Arc::strong_count(&owned1), 1);
+}

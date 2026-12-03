@@ -240,6 +240,9 @@ pub fn framegen_enabled() -> bool {
 /// `fidelityfx::ffxDispatch` to `Host::present` for frame interpolation.
 #[derive(Clone)]
 pub struct FrameGenSnapshot {
+    /// Monotone generation assigned when the command list carrying this
+    /// snapshot is submitted (`ExecuteCommandLists`), or directly pushed.
+    pub generation: u64,
     pub snapshot: Arc<victory_metal::framegen::Owned>,
     pub render: [u32; 2],
     pub motion_scale: [f32; 2],
@@ -252,6 +255,10 @@ pub struct FrameGenSnapshot {
     pub depth_reversed: bool,
 }
 
+const FG_POOL_LIMIT: usize = 8;
+const FG_RING_LIMIT: usize = 8;
+
+static NEXT_FG_GENERATION: AtomicU64 = AtomicU64::new(1);
 static FG_RING: Mutex<VecDeque<FrameGenSnapshot>> = Mutex::new(VecDeque::new());
 
 struct SnapshotPool {
@@ -262,7 +269,8 @@ struct SnapshotPool {
 static FG_POOL: Mutex<Option<SnapshotPool>> = Mutex::new(None);
 
 /// Acquires a reusable RGBA32Float snapshot texture of `render` size from a
-/// small ring pool (allocating lazily up to 4 textures).
+/// small ring pool (allocating lazily up to [`FG_POOL_LIMIT`] textures so
+/// queued async presents never overwrite an in-flight snapshot).
 pub fn acquire_framegen_snapshot(
     wm: &victory_metal::Winemetal,
     device: victory_metal::Handle,
@@ -274,7 +282,7 @@ pub fn acquire_framegen_snapshot(
         _ => {
             *guard = Some(SnapshotPool {
                 render,
-                slots: Vec::with_capacity(4),
+                slots: Vec::with_capacity(FG_POOL_LIMIT),
             });
             guard.as_mut().unwrap()
         }
@@ -285,22 +293,38 @@ pub fn acquire_framegen_snapshot(
         }
     }
     let tex = Arc::new(victory_metal::framegen::new_snapshot(wm, device, render)?);
-    if pool.slots.len() < 4 {
+    if pool.slots.len() < FG_POOL_LIMIT {
         pool.slots.push(tex.clone());
     }
     Some(tex)
 }
 
-/// Pushes a newly packed snapshot from `ffxDispatch` into the handoff ring.
-pub fn push_framegen_snapshot(snap: FrameGenSnapshot) {
+/// Attaches a packed snapshot to the title command `list` that recorded its
+/// pack pass, so it is published into the handoff ring only when that list is
+/// submitted (`ExecuteCommandLists`) and cleared if the list is reset first.
+pub fn attach_framegen_snapshot(list: *const Object, snap: FrameGenSnapshot) {
+    if list.is_null() {
+        let _ = push_framegen_snapshot(snap);
+    } else {
+        crate::list::set_framegen_snapshot(list, snap);
+    }
+}
+
+/// Pushes a submitted snapshot into the handoff ring with a fresh monotone
+/// generation and returns that generation.
+pub fn push_framegen_snapshot(mut snap: FrameGenSnapshot) -> u64 {
+    let generation = NEXT_FG_GENERATION.fetch_add(1, Ordering::Relaxed);
+    snap.generation = generation;
     let mut ring = FG_RING.lock().unwrap_or_else(|e| e.into_inner());
-    while ring.len() >= 3 {
+    while ring.len() >= FG_RING_LIMIT {
         ring.pop_front();
     }
     ring.push_back(snap);
+    generation
 }
 
-/// Takes the most recent packed snapshot for `Host::present`.
+/// Takes the most recent submitted snapshot for a `PresentX` call and drains
+/// any older unconsumed snapshots from the ring.
 pub fn take_latest_framegen_snapshot() -> Option<FrameGenSnapshot> {
     let mut ring = FG_RING.lock().unwrap_or_else(|e| e.into_inner());
     let latest = ring.pop_back();
@@ -320,4 +344,47 @@ pub(crate) fn take_framegen_presented() -> (u64, u64) {
         FG_PRESENTED[0].swap(0, Ordering::Relaxed),
         FG_PRESENTED[1].swap(0, Ordering::Relaxed),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_snapshot(jitter_x: f32, reset: bool) -> (FrameGenSnapshot, Arc<victory_metal::framegen::Owned>) {
+        let owned = Arc::new(victory_metal::framegen::Owned(0));
+        let snap = FrameGenSnapshot {
+            generation: 0,
+            snapshot: owned.clone(),
+            render: [1280, 720],
+            motion_scale: [1.0, 1.0],
+            jitter: [jitter_x, 0.25],
+            frame_ms: 16.6,
+            near: 0.1,
+            far: 1000.0,
+            fov_radians: 1.0,
+            reset,
+            depth_reversed: true,
+        };
+        (snap, owned)
+    }
+
+    #[test]
+    fn framegen_ring_assigns_monotone_generations_and_drains_completely() {
+        let _ = take_latest_framegen_snapshot();
+        let (s1, o1) = dummy_snapshot(0.1, false);
+        let (s2, o2) = dummy_snapshot(0.2, true);
+        let g1 = push_framegen_snapshot(s1);
+        let g2 = push_framegen_snapshot(s2);
+        assert!(g2 > g1, "generations must increase monotonically ({g1} -> {g2})");
+
+        let taken = take_latest_framegen_snapshot().expect("latest snapshot");
+        assert_eq!(taken.generation, g2);
+        assert_eq!(taken.jitter[0], 0.2);
+        assert!(taken.reset);
+        // Older snapshot was drained and released; ring does not retain entries.
+        assert_eq!(Arc::strong_count(&o1), 1);
+        assert!(take_latest_framegen_snapshot().is_none());
+        drop(taken);
+        assert_eq!(Arc::strong_count(&o2), 1);
+    }
 }

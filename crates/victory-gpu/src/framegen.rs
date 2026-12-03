@@ -236,10 +236,14 @@ impl FrameGenPresenter {
         self.pacer.note_frame_ready(Instant::now());
     }
 
-    /// Clears collected work-time samples when interpolation is skipped
-    /// (menus, resets, or surface recreation).
+    /// Clears collected work-time samples and marks the interpolator history
+    /// for reset when interpolation is skipped (menus, transitions, resets, or
+    /// surface recreation).
     pub(crate) fn reset_pacing(&mut self) {
         self.pacer.reset_window();
+        if let Some(p) = &mut self.pipeline {
+            p.primed = false;
+        }
     }
 
     /// Marks `prev_picture` as populated and records when the real frame's

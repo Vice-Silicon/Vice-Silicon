@@ -70,6 +70,18 @@ pub(crate) enum Bin {
     Xor = 12,
 }
 
+impl Bin {
+    /// Whether `self`, on an integer type, is pure and non-trapping
+    /// (safe for intra-block CSE on identical SSA operands).
+    fn is_pure_int(self) -> bool {
+        !matches!(self, Self::UDiv | Self::SDiv | Self::URem)
+    }
+}
+
+/// Bounded backward scan window within a single basic block for local CSE.
+/// Caps both module-build time and live-range growth.
+const LOCAL_CSE_WINDOW: usize = 64;
+
 /// `atomicrmw` operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rmw {
@@ -408,18 +420,103 @@ impl Module {
         V::Inst(i)
     }
 
+    fn find_in_block(&self, block: usize, ty: Ty, matches_op: impl Fn(&Op) -> bool) -> Option<V> {
+        let body = &self.blocks[block].body;
+        let start = body.len().saturating_sub(LOCAL_CSE_WINDOW);
+        for &i in body[start..].iter().rev() {
+            let inst = &self.insts[i as usize];
+            if inst.ty == ty && matches_op(&inst.op) {
+                return Some(V::Inst(i));
+            }
+        }
+        None
+    }
+
+    fn raw_extract(&mut self, block: usize, ty: Ty, agg: V, index: u32) -> V {
+        if let Some(prev) = self.find_in_block(block, ty, |op| {
+            matches!(*op, Op::Extract(a, k) if a == agg && k == index)
+        }) {
+            return prev;
+        }
+        self.push(block, ty, Op::Extract(agg, index))
+    }
+
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
+        if matches!(self.types[ty.0 as usize], TypeDef::Int(32)) {
+            let av = self.int_value(a).map(|x| x as u32);
+            let bv = self.int_value(b).map(|x| x as u32);
+            match op {
+                Bin::Add | Bin::Or | Bin::Xor => {
+                    if bv == Some(0) {
+                        return a;
+                    }
+                    if av == Some(0) {
+                        return b;
+                    }
+                }
+                Bin::Sub => {
+                    if bv == Some(0) {
+                        return a;
+                    }
+                }
+                Bin::And => {
+                    if bv == Some(u32::MAX) {
+                        return a;
+                    }
+                    if av == Some(u32::MAX) {
+                        return b;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if op.is_pure_int()
+            && matches!(self.types[ty.0 as usize], TypeDef::Int(_))
+            && let Some(prev) = self.find_in_block(block, ty, |prev_op| {
+                matches!(*prev_op, Op::Bin(o, x, y) if o == op && x == a && y == b)
+            })
+        {
+            return prev;
+        }
         self.push(block, ty, Op::Bin(op, a, b))
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
+        if op == Cast::Bitcast
+            && matches!(self.types[to.0 as usize], TypeDef::Float | TypeDef::Int(32))
+        {
+            let from = self.type_of(v);
+            if from == to {
+                return v;
+            }
+            if matches!(self.types[from.0 as usize], TypeDef::Float | TypeDef::Int(32))
+                && let V::Inst(prev) = v
+                && let Op::Cast(Cast::Bitcast, orig) = self.insts[prev as usize].op
+                && self.type_of(orig) == to
+            {
+                return orig;
+            }
+        }
         self.push(block, to, Op::Cast(op, v))
     }
     pub fn cmp(&mut self, block: usize, pred: u8, a: V, b: V) -> V {
         let t = self.int(1);
+        if matches!(pred, pred::EQ..=pred::SLE)
+            && matches!(self.types[self.type_of(a).0 as usize], TypeDef::Int(_))
+            && let Some(prev) = self.find_in_block(block, t, |prev_op| {
+                matches!(*prev_op, Op::Cmp(p, x, y) if p == pred && x == a && y == b)
+            })
+        {
+            return prev;
+        }
         self.push(block, t, Op::Cmp(pred, a, b))
     }
     pub fn select(&mut self, block: usize, c: V, t: V, f: V) -> V {
+        if matches!(self.types[self.type_of(c).0 as usize], TypeDef::Int(1))
+            && let Some(cond) = self.int_value(c)
+        {
+            return if cond != 0 { t } else { f };
+        }
         let ty = self.type_of(t);
         self.push(block, ty, Op::Select(c, t, f))
     }
@@ -429,10 +526,10 @@ impl Module {
             TypeDef::Array(_, t) => *t,
             t => panic!("extractvalue from {t:?}"),
         };
-        let x = self.push(block, ty, Op::Extract(agg, index));
+        let x = self.raw_extract(block, ty, agg, index);
         let x = match self.chosen.get(&agg).copied() {
             Some((cond, other)) => {
-                let y = self.push(block, ty, Op::Extract(other, index));
+                let y = self.raw_extract(block, ty, other, index);
                 self.select(block, cond, x, y)
             }
             None => x,
@@ -440,7 +537,7 @@ impl Module {
         let tail = self.tails.get(&agg).and_then(|fields| *fields.get(index as usize)?);
         match tail {
             Some((cond, other)) => {
-                let y = self.push(block, ty, Op::Extract(other, 0));
+                let y = self.raw_extract(block, ty, other, 0);
                 self.select(block, cond, y, x)
             }
             None => x,
@@ -1798,6 +1895,218 @@ mod tests {
         assert_eq!((m.types.len(), m.consts.len()), (3, 5));
     }
 
+    #[test]
+    fn local_cse_deduplicates_raw_extracts_and_preserves_chosen_and_tails() {
+        let (mut m, b, sink) = module(2);
+        let [entry, next] = b[..] else { unreachable!() };
+        let (i32t, f32t, void) = (m.int(32), m.float(), m.void());
+        let pair_ii = m.named_struct("pair.ii", vec![i32t, i32t]);
+        let pair_fi = m.named_struct("pair.fi", vec![f32t, i32t]);
+        let load_ii_ty = m.func_ty(pair_ii, vec![]);
+        let load_ii = m.function("dx.op.load_ii", load_ii_ty, Some(Attr::ReadOnly), false);
+        let load_fi_ty = m.func_ty(pair_fi, vec![]);
+        let load_fi = m.function("dx.op.load_fi", load_fi_ty, Some(Attr::ReadOnly), false);
+        let sink_f_ty = m.func_ty(void, vec![f32t]);
+        let sink_f = m.function("dx.op.sink_f", sink_f_ty, Some(Attr::NoUnwind), false);
+
+        // Two loads separated by a store get distinct SSA aggregates, so their
+        // extracts must not merge.
+        let cell = m.global("cell", i32t, 3);
+        let one = m.i32(1);
+        let a = m.call(entry, load_ii, vec![]);
+        let a0_first = m.extract(entry, a, 0);
+        let a0_second = m.extract(entry, a, 0);
+        let a1 = m.extract(entry, a, 1);
+        assert_eq!(a0_first, a0_second, "same block/aggregate/field reuses raw extract");
+        assert_ne!(a0_first, a1, "distinct field stays distinct");
+
+        m.store(entry, cell, one);
+        let b_agg = m.call(entry, load_ii, vec![]);
+        let b0 = m.extract(entry, b_agg, 0);
+        assert_ne!(a0_first, b0, "distinct load after store stays distinct");
+
+        // Distinct aggregate type with same field index stays distinct.
+        let fi = m.call(entry, load_fi, vec![]);
+        let fi0_a = m.extract(entry, fi, 0);
+        let fi0_b = m.extract(entry, fi, 0);
+        assert_eq!(fi0_a, fi0_b);
+        assert_ne!(fi0_a, a0_first);
+
+        // `chosen` deduplicates both underlying raw extracts while keeping the
+        // per-extract `select(cond, x, y)`.
+        let cond = m.cmp(entry, pred::EQ, a0_first, b0);
+        let c_main = m.call(entry, load_ii, vec![]);
+        let c_other = m.call(entry, load_ii, vec![]);
+        m.chosen.insert(c_main, (cond, c_other));
+        let c0_first = m.extract(entry, c_main, 0);
+        let c0_second = m.extract(entry, c_main, 0);
+        assert_ne!(c0_first, c0_second, "select wrapper stays intact");
+        let V::Inst(i_c0_first) = c0_first else { unreachable!() };
+        let V::Inst(i_c0_second) = c0_second else { unreachable!() };
+        let Op::Select(c1, x1, y1) = m.insts[i_c0_first as usize].op else {
+            panic!("expected chosen select");
+        };
+        let Op::Select(c2, x2, y2) = m.insts[i_c0_second as usize].op else {
+            panic!("expected chosen select");
+        };
+        assert_eq!((c1, x1, y1), (c2, x2, y2), "chosen shares both raw extracts");
+
+        // `tails` deduplicates both underlying raw extracts on patched fields
+        // and directly reuses unpatched fields.
+        let t_cond = m.cmp(entry, pred::NE, a0_first, b0);
+        let t_main = m.call(entry, load_ii, vec![]);
+        let t_tail = m.call(entry, load_ii, vec![]);
+        m.tails.insert(t_main, [Some((t_cond, t_tail)), None, None, None]);
+        let t0_first = m.extract(entry, t_main, 0);
+        let t0_second = m.extract(entry, t_main, 0);
+        let V::Inst(i_t0_first) = t0_first else { unreachable!() };
+        let V::Inst(i_t0_second) = t0_second else { unreachable!() };
+        let Op::Select(tc1, ty1, tx1) = m.insts[i_t0_first as usize].op else {
+            panic!("expected tails select");
+        };
+        let Op::Select(tc2, ty2, tx2) = m.insts[i_t0_second as usize].op else {
+            panic!("expected tails select");
+        };
+        assert_eq!((tc1, ty1, tx1), (tc2, ty2, tx2), "tails shares both raw extracts");
+        assert_eq!(m.extract(entry, t_main, 1), m.extract(entry, t_main, 1));
+
+        for v in [a0_first, a0_second, a1, b0, c0_first, c0_second, t0_first, t0_second] {
+            let _ = m.call(entry, sink, vec![v]);
+        }
+        let _ = m.call(entry, sink_f, vec![fi0_a]);
+        let _ = m.call(entry, sink_f, vec![fi0_b]);
+        m.terminate(entry, Term::Br(next));
+
+        // Same aggregate & field in another block must not merge across blocks.
+        let a0_next = m.extract(next, a, 0);
+        assert_ne!(a0_next, a0_first, "no cross-block CSE");
+        let _ = m.call(next, sink, vec![a0_next]);
+        m.terminate(next, Term::Ret);
+
+        let plan = m.plan();
+        let written_extracts = |blk: usize| {
+            m.blocks[blk]
+                .body
+                .iter()
+                .filter(|&&i| plan.live[i as usize] && matches!(m.insts[i as usize].op, Op::Extract(..)))
+                .count()
+        };
+        // In `entry`: a.0, a.1, b.0, fi.0, c_main.0, c_other.0, t_main.0, t_tail.0 = 8 raw extracts
+        // (`t_main.1` is unread so dropped by liveness).
+        assert_eq!(written_extracts(entry), 8);
+        assert_eq!(written_extracts(next), 1);
+        let _ = m.write();
+    }
+
+    #[test]
+    fn local_cse_deduplicates_pure_int_bin_and_cmp_within_window_only() {
+        let (mut m, b, sink) = module(2);
+        let [entry, next] = b[..] else { unreachable!() };
+        let (i32t, f32t, void) = (m.int(32), m.float(), m.void());
+        let src_ty = m.func_ty(i32t, vec![]);
+        let src = m.function("dx.op.src_i32", src_ty, Some(Attr::ReadOnly), false);
+        let pure_ty = m.func_ty(i32t, vec![i32t]);
+        let pure = m.function("dx.op.pure", pure_ty, Some(Attr::ReadNone), false);
+        let src_f_ty = m.func_ty(f32t, vec![]);
+        let src_f = m.function("dx.op.src_f32", src_f_ty, Some(Attr::ReadOnly), false);
+        let sink_f_ty = m.func_ty(void, vec![f32t]);
+        let sink_f = m.function("dx.op.sink_f32", sink_f_ty, Some(Attr::NoUnwind), false);
+
+        let x = m.call(entry, src, vec![]);
+        let y = m.call(entry, src, vec![]);
+        let xf = m.call(entry, src_f, vec![]);
+        let yf = m.call(entry, src_f, vec![]);
+
+        // Pure integer Bin ops merge on strictly identical (op, a, b).
+        for op in [
+            Bin::Add,
+            Bin::Sub,
+            Bin::Mul,
+            Bin::Shl,
+            Bin::LShr,
+            Bin::AShr,
+            Bin::And,
+            Bin::Or,
+            Bin::Xor,
+        ] {
+            let v1 = m.bin(entry, op, x, y);
+            let v2 = m.bin(entry, op, x, y);
+            assert_eq!(v1, v2, "pure int {op:?} should CSE");
+            let swapped = m.bin(entry, op, y, x);
+            assert_ne!(v1, swapped, "swapped operands stay distinct for {op:?}");
+            let _ = m.call(entry, sink, vec![v1]);
+            let _ = m.call(entry, sink, vec![swapped]);
+        }
+
+        // Division/remainder and float Bin ops never merge.
+        for op in [Bin::UDiv, Bin::SDiv, Bin::URem] {
+            let v1 = m.bin(entry, op, x, y);
+            let v2 = m.bin(entry, op, x, y);
+            assert_ne!(v1, v2, "{op:?} must not CSE");
+            let _ = m.call(entry, sink, vec![v1]);
+            let _ = m.call(entry, sink, vec![v2]);
+        }
+        for op in [Bin::Add, Bin::Sub, Bin::Mul] {
+            let f1 = m.bin(entry, op, xf, yf);
+            let f2 = m.bin(entry, op, xf, yf);
+            assert_ne!(f1, f2, "float {op:?} must not CSE");
+            let _ = m.call(entry, sink_f, vec![f1]);
+            let _ = m.call(entry, sink_f, vec![f2]);
+        }
+
+        // Integer Cmp merges on strictly identical (pred, a, b); float Cmp and
+        // different predicates or operand order do not.
+        let mut entry_eq = None;
+        for p in [pred::EQ, pred::NE, pred::IULT, pred::SLT, pred::SGE] {
+            let c1 = m.cmp(entry, p, x, y);
+            let c2 = m.cmp(entry, p, x, y);
+            assert_eq!(c1, c2, "int cmp {p} should CSE");
+            let swapped = m.cmp(entry, p, y, x);
+            assert_ne!(c1, swapped, "swapped int cmp stays distinct");
+            if p == pred::EQ {
+                entry_eq = Some(c1);
+            }
+        }
+        assert_ne!(m.cmp(entry, pred::EQ, x, y), m.cmp(entry, pred::NE, x, y));
+        for p in [pred::OEQ, pred::OLT, pred::UNE] {
+            let fc1 = m.cmp(entry, p, xf, yf);
+            let fc2 = m.cmp(entry, p, xf, yf);
+            assert_ne!(fc1, fc2, "float cmp {p} must not CSE");
+        }
+
+        // Calls (even ReadNone) never merge (wave ops depend on active lanes).
+        let p1 = m.call(entry, pure, vec![x]);
+        let p2 = m.call(entry, pure, vec![x]);
+        assert_ne!(p1, p2, "ReadNone call must not CSE");
+        let _ = m.call(entry, sink, vec![p1]);
+        let _ = m.call(entry, sink, vec![p2]);
+
+        // Bounded lookback window: once more than LOCAL_CSE_WINDOW distinct
+        // instructions sit between two identical ops, the earlier one is not
+        // reused.
+        let base_add = m.bin(entry, Bin::Add, x, p1);
+        assert_eq!(m.bin(entry, Bin::Add, x, p1), base_add);
+        for k in 1..=(LOCAL_CSE_WINDOW as u32 + 1) {
+            let c = m.i32(k);
+            let _ = m.bin(entry, Bin::Xor, x, c);
+        }
+        let far_add = m.bin(entry, Bin::Add, x, p1);
+        assert_ne!(far_add, base_add, "CSE is bounded to LOCAL_CSE_WINDOW");
+        let _ = m.call(entry, sink, vec![base_add]);
+        let _ = m.call(entry, sink, vec![far_add]);
+
+        m.terminate(entry, Term::Br(next));
+
+        // Cross-block identical int Bin/Cmp must not merge.
+        let cross_add = m.bin(next, Bin::Add, x, p1);
+        assert_ne!(cross_add, far_add, "no cross-block Bin CSE");
+        let cross_cmp = m.cmp(next, pred::EQ, x, y);
+        assert_ne!(cross_cmp, entry_eq.unwrap(), "no cross-block Cmp CSE");
+        let _ = m.call(next, sink, vec![cross_add]);
+        m.terminate(next, Term::Ret);
+        let _ = m.write();
+    }
+
     /// The written bytes are pinned (anew when the writer began to drop
     /// unread values: the module's last call became one with effects).
     #[test]
@@ -1815,20 +2124,116 @@ mod tests {
     #[ignore = "benchmark: cargo test --release -p victory-shader bitcode -- --ignored --nocapture"]
     fn bench_write() {
         for (regs, stages, read) in [(64, 64, 64), (128, 256, 32), (256, 512, 256)] {
-            let m = synthetic(regs, stages, read);
-            let bytes = m.write();
             let runs = 5;
+            let tb = std::time::Instant::now();
+            let mut m = Module::default();
+            for _ in 0..runs {
+                m = std::hint::black_box(synthetic(regs, stages, read));
+            }
+            let per_build = tb.elapsed() / runs;
+            let bytes = m.write();
             let t = std::time::Instant::now();
             for _ in 0..runs {
                 std::hint::black_box(m.write());
             }
             let per = t.elapsed() / runs;
             println!(
-                "write {regs} regs x {stages} stages ({} insts): {per:?}, {} bytes, fnv {:#018x}",
+                "build+write {regs} regs x {stages} stages ({} insts): build {per_build:?}, write {per:?}, {} bytes, fnv {:#018x}",
                 m.insts.len(),
                 bytes.len(),
                 fnv(&bytes)
             );
         }
+    }
+    #[test]
+    fn i32_identities_constant_select_and_inverse_bitcasts_fold() {
+        let (mut m, b, sink) = module(1);
+        let entry = b[0];
+        let (i32t, f32t, i16t, i1t, void) = (m.int(32), m.float(), m.int(16), m.int(1), m.void());
+        let src_ty = m.func_ty(i32t, vec![]);
+        let src = m.function("dx.op.src_i32", src_ty, Some(Attr::ReadOnly), false);
+        let src_f_ty = m.func_ty(f32t, vec![]);
+        let src_f = m.function("dx.op.src_f32", src_f_ty, Some(Attr::ReadOnly), false);
+        let sink_f_ty = m.func_ty(void, vec![f32t]);
+        let sink_f = m.function("dx.op.sink_f32", sink_f_ty, Some(Attr::NoUnwind), false);
+
+        let x = m.call(entry, src, vec![]);
+        let y = m.call(entry, src, vec![]);
+        let xf = m.call(entry, src_f, vec![]);
+        let (zero, ones, one) = (m.i32(0), m.i32(u32::MAX), m.i32(1));
+
+        // i32 identity folding preserves the operand directly.
+        assert_eq!(m.bin(entry, Bin::Add, x, zero), x);
+        assert_eq!(m.bin(entry, Bin::Add, zero, x), x);
+        assert_eq!(m.bin(entry, Bin::Sub, x, zero), x);
+        assert_eq!(m.bin(entry, Bin::And, x, ones), x);
+        assert_eq!(m.bin(entry, Bin::And, ones, x), x);
+        assert_eq!(m.bin(entry, Bin::Or, x, zero), x);
+        assert_eq!(m.bin(entry, Bin::Or, zero, x), x);
+        assert_eq!(m.bin(entry, Bin::Xor, x, zero), x);
+        assert_eq!(m.bin(entry, Bin::Xor, zero, x), x);
+
+        // Non-identities and non-i32 widths stay emitted.
+        let neg = m.bin(entry, Bin::Sub, zero, x);
+        assert_ne!(neg, x);
+        let cleared = m.bin(entry, Bin::And, x, zero);
+        assert_ne!(cleared, zero);
+        let fzero = m.f32(0);
+        let fadd = m.bin(entry, Bin::Add, xf, fzero);
+        assert_ne!(fadd, xf);
+        let x16 = m.cast(entry, Cast::Trunc, x, i16t);
+        let zero16 = m.int_const(i16t, 0);
+        let add16 = m.bin(entry, Bin::Add, x16, zero16);
+        assert_ne!(add16, x16);
+
+        // Constant i1 select folds; undef and dynamic conditions stay emitted.
+        let t = m.bool(true);
+        let f = m.bool(false);
+        let u = m.undef(i1t);
+        let dyn_c = m.cmp(entry, pred::EQ, x, one);
+        assert_eq!(m.select(entry, t, x, y), x);
+        assert_eq!(m.select(entry, f, x, y), y);
+        let sel_u = m.select(entry, u, x, y);
+        let sel_d = m.select(entry, dyn_c, x, y);
+        assert!(matches!(sel_u, V::Inst(_)) && sel_u != x && sel_u != y);
+        assert!(matches!(sel_d, V::Inst(_)) && sel_d != x && sel_d != y);
+
+        // Inverse i32 <-> f32 bitcasts collapse in both directions; intermediate
+        // survives if another sink reads it.
+        let x_as_f = m.cast(entry, Cast::Bitcast, x, f32t);
+        assert_eq!(m.cast(entry, Cast::Bitcast, x_as_f, i32t), x);
+        let xf_as_i = m.cast(entry, Cast::Bitcast, xf, i32t);
+        assert_eq!(m.cast(entry, Cast::Bitcast, xf_as_i, f32t), xf);
+        let shared_f = m.cast(entry, Cast::Bitcast, y, f32t);
+        let roundtrip_y = m.cast(entry, Cast::Bitcast, shared_f, i32t);
+        assert_eq!(roundtrip_y, y);
+        let _ = m.call(entry, sink_f, vec![shared_f]);
+
+        // Numeric casts must not fold even when types round-trip.
+        let as_fp = m.cast(entry, Cast::SiToFp, x, f32t);
+        let back_i = m.cast(entry, Cast::FpToSi, as_fp, i32t);
+        assert_ne!(back_i, x);
+
+        let _ = m.call(entry, sink, vec![neg]);
+        let _ = m.call(entry, sink, vec![cleared]);
+        let _ = m.call(entry, sink, vec![sel_u]);
+        let _ = m.call(entry, sink, vec![sel_d]);
+        let _ = m.call(entry, sink, vec![back_i]);
+        let _ = m.call(entry, sink, vec![roundtrip_y]);
+        let _ = m.call(entry, sink_f, vec![fadd]);
+        let zext16 = m.cast(entry, Cast::ZExt, add16, i32t);
+        let _ = m.call(entry, sink, vec![zext16]);
+        m.terminate(entry, Term::Ret);
+
+        let plan = m.plan();
+        // `x_as_f` and `xf_as_i` have no remaining live users and are dead;
+        // `shared_f` is still read by `sink_f` and stays live.
+        let V::Inst(i_x_as_f) = x_as_f else { unreachable!() };
+        let V::Inst(i_xf_as_i) = xf_as_i else { unreachable!() };
+        let V::Inst(i_shared_f) = shared_f else { unreachable!() };
+        assert!(!plan.live[i_x_as_f as usize]);
+        assert!(!plan.live[i_xf_as_i as usize]);
+        assert!(plan.live[i_shared_f as usize]);
+        let _ = m.write();
     }
 }

@@ -1236,9 +1236,10 @@ impl HostHeap {
 
     /// Enters the byte stride of `view` (0 for none or not a buffer view)
     /// for slot `index` in the view-stride table, with the integer-format
-    /// bits of a typed buffer view ([`view_kind`]).
+    /// bits of a typed buffer view ([`view_kind`]) and, made raw, its
+    /// layout ([`stride_word`]).
     fn set_stride(&self, index: u32, view: Option<&View>) {
-        self.write_stride(index, view.map_or(0, |v| view_stride(v) | view_kind(v)));
+        self.write_stride(index, view.map_or(0, stride_word));
     }
 
     fn write_stride(&self, index: u32, stride: u32) {
@@ -2205,7 +2206,7 @@ impl HostHeap {
                 }
                 defer.push(later);
                 is_tex.push(is_texture(view));
-                strides.push(view_stride(view) | view_kind(view));
+                strides.push(stride_word(view));
             } else {
                 if QUICK {
                     resolved_bufs.push(None);
@@ -3327,6 +3328,12 @@ impl HostHeap {
         self.made.read(index).is_some_and(|key| key != 0)
     }
 
+    /// The key of the record slot `index` was made from (tests).
+    #[cfg(test)]
+    pub(crate) fn made_key(&self, index: u32) -> Option<u64> {
+        self.made.read(index)
+    }
+
     /// Whether slot `index` holds a host view of a resource.
     pub(crate) fn kept(&self, index: u32) -> bool {
         self.kept_raw.get(index as usize) != 0
@@ -3446,6 +3453,48 @@ fn backend_sampler(desc: &D3D12_SAMPLER_DESC) -> SamplerDesc {
         min_lod: desc.MinLOD,
         max_lod: desc.MaxLOD,
     }
+}
+
+/// The most detailed mip a texture view reads (diagnostics,
+/// `crate::resource::reach_census`): its `MostDetailedMip`, raised by its
+/// `ResourceMinLODClamp`; 0 for views without mips.
+#[cfg(feature = "diagnostics")]
+fn first_mip(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u32 {
+    // SAFETY: each arm reads only the union member matching `desc.ViewDimension`.
+    let (most, clamp) = unsafe {
+        match desc.ViewDimension {
+            D3D12_SRV_DIMENSION_TEXTURE1D => {
+                let t = desc.Anonymous.Texture1D;
+                (t.MostDetailedMip, t.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY => {
+                let t = desc.Anonymous.Texture1DArray;
+                (t.MostDetailedMip, t.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2D => {
+                let t = desc.Anonymous.Texture2D;
+                (t.MostDetailedMip, t.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                let t = desc.Anonymous.Texture2DArray;
+                (t.MostDetailedMip, t.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE3D => {
+                let t = desc.Anonymous.Texture3D;
+                (t.MostDetailedMip, t.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBE => {
+                let t = desc.Anonymous.TextureCube;
+                (t.MostDetailedMip, t.ResourceMinLODClamp)
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+                let t = desc.Anonymous.TextureCubeArray;
+                (t.MostDetailedMip, t.ResourceMinLODClamp)
+            }
+            _ => (0, 0.0),
+        }
+    };
+    most.max(clamp.max(0.0).floor() as u32)
 }
 
 fn backend_srv(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> Option<SrvDesc> {
@@ -3675,6 +3724,282 @@ fn view_kind(view: &View) -> u32 {
     }
 }
 
+/// A view's word in the view-stride table: its stride, the integer bits of
+/// a typed view ([`view_kind`]) and, with typed views made raw
+/// (`VICTORY_TYPED_AS_RAW`), how the shader finds and converts its
+/// elements ([`typed_raw_of`]).
+pub(crate) fn stride_word(view: &View) -> u32 {
+    view_stride(view) | view_kind(view) | typed_raw_of(view).map_or(0, |raw| raw.bits)
+}
+
+/// Whether `view` is a typed buffer view (no structure stride, not raw).
+fn view_typed(view: &View) -> bool {
+    let (unordered, words): (bool, &[u32; 10]) = match view {
+        View::Shader(_, Some(desc)) => (false, desc),
+        View::Unordered(_, _, Some(desc)) => (true, desc),
+        View::Placed(unordered, resource, desc) if resource[0] == 1 => {
+            match desc[..10].try_into() {
+                Ok(words) => (*unordered, words),
+                Err(_) => return false,
+            }
+        }
+        _ => return false,
+    };
+    if words[1] != 1 {
+        return false;
+    }
+    // SAFETY: buffer views' union members.
+    unsafe {
+        if unordered {
+            let b = uav_desc(words).Anonymous.Buffer;
+            typed_buffer(
+                b.StructureByteStride,
+                b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0,
+            )
+        } else {
+            let b = srv_desc(words).Anonymous.Buffer;
+            typed_buffer(
+                b.StructureByteStride,
+                b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0,
+            )
+        }
+    }
+}
+
+/// Where a raw view of a typed view may start in its buffer: any dword on
+/// our D3D12 and D3DMetal, 16 bytes on other hosts (as [`buffer_srv`]'s
+/// structured views made raw).
+fn raw_align() -> u64 {
+    if crate::shader_cache::under_wine() {
+        4
+    } else {
+        16
+    }
+}
+
+/// With `VICTORY_TYPED_AS_RAW`: the raw view that serves `view`, a typed
+/// buffer view (`victory_shader::emit::typed_raw_view` of its format,
+/// first byte and element count). `None` without the switch, for any
+/// other view, and for a typed view the shader cannot read raw (its slot
+/// is then null: [`typed_raw_srv`]).
+fn typed_raw_of(view: &View) -> Option<victory_shader::emit::TypedRawView> {
+    if !victory_shader::emit::typed_as_raw() || !view_typed(view) {
+        return None;
+    }
+    let (unordered, words): (bool, &[u32; 10]) = match view {
+        View::Shader(_, Some(desc)) => (false, desc),
+        View::Unordered(_, _, Some(desc)) => (true, desc),
+        View::Placed(unordered, resource, desc) if resource[0] == 1 => {
+            (*unordered, desc[..10].try_into().ok()?)
+        }
+        _ => return None,
+    };
+    // SAFETY: buffer views' union members.
+    let (format, count) = unsafe {
+        if unordered {
+            let desc = uav_desc(words);
+            (desc.Format.0, desc.Anonymous.Buffer.NumElements)
+        } else {
+            let desc = srv_desc(words);
+            (desc.Format.0, desc.Anonymous.Buffer.NumElements)
+        }
+    };
+    let (start, _) = buffer_range(view)?;
+    victory_shader::emit::typed_raw_view(format as u32, start, count, raw_align())
+}
+
+/// Typed views made raw since the last report, and those that could not be
+/// (null slots), by DXGI format (others in the last counter).
+static TYPED_RAW: [AtomicU64; 129] = [const { AtomicU64::new(0) }; 129];
+static TYPED_RAW_REFUSED: [AtomicU64; 129] = [const { AtomicU64::new(0) }; 129];
+
+/// Typed views made raw so far (tests).
+#[cfg(test)]
+pub(crate) fn typed_raw_made() -> u64 {
+    TYPED_RAW_TOTAL.load(Ordering::Relaxed)
+}
+static TYPED_RAW_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// A typed view of `count` elements in `format` from `start`, made raw in
+/// the slot `at` as [`buffer_srv`] and [`buffer_uav`] make it with
+/// `VICTORY_TYPED_AS_RAW`: the buffer it is on, whether that is a copy of
+/// the view's own, and the view-stride word's bits beside the stride.
+#[cfg(test)]
+pub(crate) fn typed_raw_for_tests(
+    format: i32,
+    start: u64,
+    count: u32,
+    uav: bool,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<(ID3D12Resource, bool, u32)> {
+    let bits = victory_shader::emit::typed_raw_view(format as u32, start, count, raw_align())?.bits;
+    let kept = if uav {
+        typed_raw_uav(format, start, count, at)
+    } else {
+        typed_raw_srv(format, start, count, at)
+    };
+    let (buffer, held) = kept??;
+    Some((buffer, held.is_some(), bits))
+}
+
+/// The frame report's line for typed views made raw, per frame over
+/// `frames` (none while there are none).
+pub(crate) fn log_typed_raw(frames: f64) {
+    let take = |counts: &[AtomicU64; 129]| {
+        let mut formats: Vec<(usize, u64)> = counts
+            .iter()
+            .enumerate()
+            .map(|(f, n)| (f, n.swap(0, Ordering::Relaxed)))
+            .filter(|x| x.1 > 0)
+            .collect();
+        formats.sort_by_key(|x| std::cmp::Reverse(x.1));
+        let total: u64 = formats.iter().map(|x| x.1).sum();
+        let by: Vec<String> = formats
+            .iter()
+            .map(|(f, n)| format!("{f}: {:.1}", *n as f64 / frames))
+            .collect();
+        (
+            total,
+            if by.is_empty() {
+                "none".to_owned()
+            } else {
+                by.join(", ")
+            },
+        )
+    };
+    let (made, by) = take(&TYPED_RAW);
+    let (refused, refused_by) = take(&TYPED_RAW_REFUSED);
+    if made == 0 && refused == 0 {
+        return;
+    }
+    tracing::info!(
+        "typed views made raw per frame: {:.0} (VICTORY_TYPED_AS_RAW; by DXGI format {by}); not made, their slots null: {:.1} (by DXGI format {refused_by})",
+        made as f64 / frames,
+        refused as f64 / frames
+    );
+}
+
+/// The raw view of the title memory a typed view of `count` elements in
+/// `format` from `start` reads, on the copy holding it (the title buffer's
+/// own: no texture buffer and no copy of the view's own): the copy,
+/// whether it is the view's own, its first dword and dwords, and where the
+/// raw view starts. `None` (a null slot) where the shader cannot read the
+/// view raw or no copy holds its dwords.
+fn typed_raw_source(
+    format: i32,
+    start: u64,
+    count: u32,
+) -> Option<(std::sync::Arc<crate::shadow::Shadow>, bool, u64, u32, u64)> {
+    let refused = || {
+        TYPED_RAW_REFUSED[(format as usize).min(128)].fetch_add(1, Ordering::Relaxed);
+    };
+    let Some(raw) = victory_shader::emit::typed_raw_view(format as u32, start, count, raw_align())
+    else {
+        once!(
+            format,
+            start,
+            "typed buffer view not made raw: its format or alignment"
+        );
+        refused();
+        return None;
+    };
+    if raw.len == 0 {
+        refused();
+        return None;
+    }
+    let Some((shadow, own)) = crate::shadow::for_view(raw.start, raw.len, raw_align()) else {
+        once!(
+            format,
+            start,
+            count,
+            "typed buffer view not made raw: no host copy of its dwords"
+        );
+        refused();
+        return None;
+    };
+    let first = shadow.offset(raw.start);
+    let dwords = (raw.len / 4) as u32;
+    if !first.is_multiple_of(4) || !in_buffer(&shadow.buffer, first / 4, dwords, 4) {
+        once!(
+            format,
+            start,
+            count,
+            "typed buffer view not made raw: off its copy's dwords or past it"
+        );
+        refused();
+        return None;
+    }
+    TYPED_RAW[(format as usize).min(128)].fetch_add(1, Ordering::Relaxed);
+    TYPED_RAW_TOTAL.fetch_add(1, Ordering::Relaxed);
+    Some((shadow, own, first / 4, dwords, raw.start))
+}
+
+/// [`buffer_srv`] of a typed view with `VICTORY_TYPED_AS_RAW`.
+fn typed_raw_srv(
+    format: i32,
+    start: u64,
+    count: u32,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<Kept> {
+    let (shadow, own, first, dwords, _) = typed_raw_source(format, start, count)?;
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: first,
+                NumElements: dwords,
+                StructureByteStride: 0,
+                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+            },
+        },
+    };
+    let backend_desc = backend_srv(&desc)?;
+    host()?.create_srv(Some(&shadow.buffer), Some(&backend_desc), at);
+    Some(Some((
+        shadow.buffer.clone(),
+        own.then(|| HeldSource::Shadow(shadow)),
+    )))
+}
+
+/// [`buffer_uav`] of a typed view with `VICTORY_TYPED_AS_RAW`.
+fn typed_raw_uav(
+    format: i32,
+    start: u64,
+    count: u32,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<Kept> {
+    let (shadow, own, first, dwords, raw_start) = typed_raw_source(format, start, count)?;
+    // SAFETY: a live buffer.
+    let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
+    if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+        once!("unordered access to a buffer whose host copy shaders cannot write");
+        return None;
+    }
+    let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                FirstElement: first,
+                NumElements: dwords,
+                StructureByteStride: 0,
+                CounterOffsetInBytes: 0,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+            },
+        },
+    };
+    let backend_desc = backend_uav(&desc)?;
+    host()?.create_uav(Some(&shadow.buffer), Some(&backend_desc), at);
+    // The shader marks from the raw view's start.
+    MARK.with(|m| m.set(shadow.mark_entry(raw_start)));
+    Some(Some((
+        shadow.buffer.clone(),
+        own.then(|| HeldSource::Shadow(shadow)),
+    )))
+}
+
 /// The four-channel host format for a three-channel 32-bit typed SRV.
 fn widened_format(format: i32) -> Option<DXGI_FORMAT> {
     match format {
@@ -3696,7 +4021,7 @@ fn widened_w(format: i32) -> Option<u32> {
 }
 
 /// Whether `view` is a typed three-channel 32-bit SRV backed by a widened
-/// host copy under Wine.
+/// host copy under Wine (not with typed views made raw, [`typed_raw_of`]).
 pub(crate) fn three_channel_srv(view: &View) -> bool {
     let words: &[u32; 10] = match view {
         View::Shader(_, Some(desc)) => desc,
@@ -3713,6 +4038,7 @@ pub(crate) fn three_channel_srv(view: &View) -> bool {
     desc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER
         && matches!(desc.Format.0, 6..=8)
         && typed_buffer(buffer.StructureByteStride, raw)
+        && !victory_shader::emit::typed_as_raw()
 }
 
 /// Whether a DXGI format is an integer one, and if so whether signed:
@@ -3928,6 +4254,12 @@ fn buffer_range_and_align(view: &View) -> Option<(u64, u64, u64)> {
 /// reads, [`crate::shadow::for_view`]) and the view's title range.
 pub(crate) fn view_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
     let (address, len, align) = buffer_range_and_align(view)?;
+    if victory_shader::emit::typed_as_raw() && view_typed(view) {
+        // Made raw: the copy its dwords are in ([`typed_raw_source`]).
+        let raw = typed_raw_of(view)?;
+        let (shadow, _) = crate::shadow::for_view(raw.start, raw.len, raw_align())?;
+        return Some((shadow, address, len));
+    }
     let (shadow, _) = crate::shadow::for_view(address, len, align)?;
     Some((shadow, address, len))
 }
@@ -4300,6 +4632,14 @@ fn buffer_srv(
         once!(len, "buffer view of elements without a size");
         return None;
     }
+    let typed = typed_buffer(
+        buffer.StructureByteStride,
+        buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0,
+    );
+    if typed && victory_shader::emit::typed_as_raw() {
+        let start = address + buffer.FirstElement * element;
+        return typed_raw_srv(desc.Format.0, start, buffer.NumElements, at);
+    }
     let stride = u64::from(buffer.StructureByteStride);
     let raw_struct = raw_structured_srv_align(stride, buffer.NumElements, desc.Format.0);
     // The copy its own bytes are in, its first element counted from there.
@@ -4473,6 +4813,10 @@ fn buffer_uav(
         return None;
     }
     let format = desc.Format.0;
+    if typed_buffer(buffer.StructureByteStride, raw) && victory_shader::emit::typed_as_raw() {
+        let start = address + buffer.FirstElement * element;
+        return typed_raw_uav(format, start, buffer.NumElements, at);
+    }
     let typed_three_channel =
         typed_buffer(buffer.StructureByteStride, raw) && matches!(format, 6..=8);
     // D3DMetal 3.0 reports typed-UAV support for these formats, then tries
@@ -4780,6 +5124,8 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                 if !fits(&copy, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
+                #[cfg(feature = "diagnostics")]
+                copy.note_reached(desc.as_ref().map_or(0, first_mip));
                 let backend_desc = match desc.as_ref() {
                     Some(d) => Some(backend_srv(d)?),
                     None => None,
@@ -5337,7 +5683,8 @@ mod tests {
     /// supplies w in the source format and follows later title writes.
     #[test]
     fn three_channel_srvs_use_a_widened_refreshed_copy() {
-        if !crate::under_wine() {
+        // (Made raw with `VICTORY_TYPED_AS_RAW`: no widened copy.)
+        if !crate::under_wine() || victory_shader::emit::typed_as_raw() {
             return;
         }
         let Some(host) = host() else { return };
@@ -6507,6 +6854,11 @@ mod tests {
     /// store one three-component element, and copy the raw bytes back. Wine
     /// exercises the safe fallback instead, because raw creation aborts.
     fn characterize_r32g32b32(format: DXGI_FORMAT, scalar: &str, value: &str, expected: [u32; 3]) {
+        // (Typed views made raw are read by translated shaders only:
+        // a three-channel view is made raw then, not left null.)
+        if victory_shader::emit::typed_as_raw() {
+            return;
+        }
         eprintln!("typed UAV characterization: {format:?}");
         if crate::under_wine() {
             three_channel_uav_falls_back_under_wine(format);
@@ -8361,7 +8713,10 @@ void main(uint3 id : SV_DispatchThreadID) {
                 "raw-lowered structured SRV view_copy must reuse parent shadow"
             );
             let quick_srv = quick::resolve(&srv_view).expect("quick::resolve");
-            assert!(quick_srv.held().is_none(), "quick::resolve must not allocate exact() copy");
+            assert!(
+                !matches!(quick_srv.held(), Some(HeldSource::Shadow(_) | HeldSource::Widened(..))),
+                "quick::resolve must not allocate exact() copy"
+            );
             assert_eq!(
                 quick_srv.buffer.as_raw(),
                 parent_shadow.buffer.as_raw(),
@@ -8400,7 +8755,10 @@ void main(uint3 id : SV_DispatchThreadID) {
             .expect("buffer_srv succeeds")
             .expect("holds shadow buffer");
         if raw_structured_srv_align(u64::from(STRIDE), COUNT, 0).is_some() {
-            assert!(srv_kept.1.is_none(), "buffer_srv must not allocate exact() copy");
+            assert!(
+                !matches!(srv_kept.1, Some(HeldSource::Shadow(_) | HeldSource::Widened(..))),
+                "buffer_srv must not allocate exact() copy"
+            );
             assert_eq!(srv_kept.0.as_raw(), parent_shadow.buffer.as_raw());
         }
 
@@ -8413,7 +8771,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         let uav_resource = uav_kept.0.clone();
         let uav_reused_parent = raw_structured_uav_align(u64::from(STRIDE), COUNT).is_some();
         if uav_reused_parent {
-            assert!(uav_kept.1.is_none(), "buffer_uav must not allocate exact() copy");
+            assert!(
+                !matches!(uav_kept.1, Some(HeldSource::Shadow(_) | HeldSource::Widened(..))),
+                "buffer_uav must not allocate exact() copy"
+            );
             assert_eq!(uav_kept.0.as_raw(), parent_shadow.buffer.as_raw());
         }
 

@@ -8,8 +8,7 @@ use std::collections::{BTreeSet, HashSet};
 use super::super::bitcode::{Attr, Bin, Term, V, pred};
 use super::{
     Fields, Inst, Lower, Operand, Reg, Role, RootType, Site, Source, TYPED_F32_PROPS,
-    TYPED_I32_PROPS, TYPED_U32_PROPS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES,
-    Value, Why,
+    TYPED_I32_PROPS, TYPED_U32_PROPS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDES, Value, Why,
 };
 
 impl<'a> Lower<'a> {
@@ -167,11 +166,9 @@ impl<'a> Lower<'a> {
             .then(|| (rp.slot, a.offset / 4 + u32::from(*first)))
     }
 
-    /// The byte stride of the buffer view at heap index `index`, from the
-    /// view-stride table (`t`[`VIEW_STRIDES`]).
-    pub(super) fn stride_at(&mut self, index: V) -> V {
-        let word = self.view_word(index);
-        let bits = self.s.m.i32(VIEW_STRIDE_BITS);
+    /// Extracts the byte stride from a loaded `VIEW_STRIDES` dword.
+    pub(super) fn stride_from_word(&mut self, word: V) -> V {
+        let bits = self.s.m.i32(Self::stride_bits());
         self.s.m.bin(self.cur, Bin::And, word, bits)
     }
 
@@ -185,12 +182,8 @@ impl<'a> Lower<'a> {
         self.raw_dword(table, at)
     }
 
-    /// Whether the typed buffer view a handle names has an integer format,
-    /// and whether a signed one, from the view-stride table; `None` if the
-    /// handle's heap index is not known.
-    pub(super) fn integer_view(&mut self, h: V) -> Option<(V, V)> {
-        let index = *self.s.view_index.get(&h)?;
-        let word = self.view_word(index);
+    /// Decodes `(integer, signed)` flags from a loaded `VIEW_STRIDES` dword.
+    pub(super) fn integer_from_word(&mut self, word: V) -> (V, V) {
         let c = self.cur;
         let zero = self.s.m.i32(0);
         let [int, signed] = [VIEW_INTEGER, VIEW_SIGNED].map(|bit| {
@@ -198,7 +191,16 @@ impl<'a> Lower<'a> {
             let x = self.s.m.bin(c, Bin::And, word, bit);
             self.s.m.cmp(c, pred::NE, x, zero)
         });
-        Some((int, signed))
+        (int, signed)
+    }
+
+    /// Whether the typed buffer view a handle names has an integer format,
+    /// and whether a signed one, from the view-stride table; `None` if the
+    /// handle's heap index is not known.
+    pub(super) fn integer_view(&mut self, h: V) -> Option<(V, V)> {
+        let index = *self.s.view_index.get(&h)?;
+        let word = self.view_word(index);
+        Some(self.integer_from_word(word))
     }
 
     /// A 32-bit typed load through independently annotated float and integer
@@ -267,19 +269,25 @@ impl<'a> Lower<'a> {
             .collect()
     }
 
-    /// Unpacks packed 16-bit channels for a `d16` typed buffer store.
+    /// Unpacks packed 16-bit channels for a `d16` typed buffer store, also
+    /// returning `(handle, view_word)` when it loaded `VIEW_STRIDES` so a
+    /// marked store can reuse the same word for its stride calculation.
     pub(super) fn d16_store_values(
         &mut self,
         vals: &[V],
         count: u32,
         halves: bool,
         typed_h: Option<V>,
-    ) -> Vec<V> {
-        let integer = if halves {
+    ) -> (Vec<V>, Option<(V, V)>) {
+        let view_word = if halves {
             None
         } else {
-            typed_h.and_then(|h| self.integer_view(h))
+            typed_h.and_then(|h| {
+                let index = *self.s.view_index.get(&h)?;
+                Some((h, self.view_word(index)))
+            })
         };
+        let integer = view_word.map(|(_, word)| self.integer_from_word(word));
         let c = self.cur;
         let mut wide = Vec::new();
         for k in 0..count {
@@ -305,7 +313,7 @@ impl<'a> Lower<'a> {
             }
             wide.push(w);
         }
-        wide
+        (wide, view_word)
     }
 
     /// Emits a 32-bit typed buffer store with dynamic float/integer dispatch.
@@ -322,19 +330,20 @@ impl<'a> Lower<'a> {
     ) -> Result<(), Why> {
         let h = typed_h.ok_or("a typed buffer store")?;
         let element = index.unwrap_or(self.s.m.i32(0));
+        let view_word = self
+            .s
+            .view_index
+            .get(&h)
+            .copied()
+            .map(|at| self.view_word(at));
         let (byte, bytes) = if self.x.view_marks {
-            let at = self
-                .s
-                .view_index
-                .get(&h)
-                .copied()
-                .ok_or("a typed buffer store")?;
-            let stride = self.stride_at(at);
+            let word = view_word.ok_or("a typed buffer store")?;
+            let stride = self.stride_from_word(word);
             (self.s.m.bin(self.cur, Bin::Mul, element, stride), stride)
         } else {
             (element, self.s.m.i32(0))
         };
-        let integer = self.integer_view(h).map(|(integer, _)| integer);
+        let integer = view_word.map(|word| self.integer_from_word(word).0);
         let integer_h = if integer.is_some() {
             Some(self.handle(site, src, false, (10 | u, TYPED_I32_PROPS))?)
         } else {

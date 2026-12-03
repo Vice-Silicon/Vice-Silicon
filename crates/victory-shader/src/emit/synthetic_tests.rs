@@ -1513,3 +1513,257 @@ fn a_translated_program_runs_on_metal_with_its_root_signature() {
         }
     }
 }
+
+#[test]
+fn branch_and_phi_compute_survives_local_cse_on_gpu() {
+    // A wave32 compute shader with duplicate integer arithmetic in the entry
+    // block, a divergent if/else diamond producing phis, and post-merge raw
+    // UAV output. Exercises bounded local CSE end-to-end through DXIL,
+    // reflection, Metal/D3DMetal, and WARP.
+    let words = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0502,
+        0xFA00_0020, // s_load_dwordx4 s[20:23], s[4:5], 0x20
+        0xF408_0A02,
+        0xFA00_0040, // s_load_dwordx4 s[40:43], s[4:5], 0x40
+        0x3420_0084, // v_lshlrev_b32 v16, 4, v0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE038_1000,
+        0x8005_0C10, // buffer_load_dwordx4 v[12:15], v16, s[20:23], 0 offen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0x4A02_1B0C, // v_add_nc_u32 v1, v12, v13
+        0x4A04_1B0C, // v_add_nc_u32 v2, v12, v13 (duplicate int add in entry)
+        0x3606_1F0E, // v_and_b32 v3, v14, v15
+        0x3808_1F0E, // v_or_b32 v4, v14, v15
+        0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+        0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+        0xBF88_0002, // s_cbranch_execz +2
+        0x4A02_1D01, // v_add_nc_u32 v1, v1, v14
+        0x3804_1F02, // v_or_b32 v2, v2, v15
+        0x897E_147E, // s_xor_b32 exec_lo, exec_lo, s20
+        0xBF88_0002, // s_cbranch_execz +2
+        0x4A02_1F01, // v_add_nc_u32 v1, v1, v15
+        0x3604_1D02, // v_and_b32 v2, v2, v14
+        0xBEFE_0314, // s_mov_b32 exec_lo, s20
+        0x4A06_0303, // v_add_nc_u32 v3, v3, v1
+        0x4A08_0504, // v_add_nc_u32 v4, v4, v2
+        0xE078_1000,
+        0x800A_0110, // buffer_store_dwordx4 v[1:4], v16, s[40:43], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let shader = build(&words).expect("translated");
+    assert!(shader.dxil.starts_with(b"DXBC"));
+    assert!(!shader.heap);
+    assert!(!shader.heap_writes);
+    assert_eq!(shader.user_data_dwords(), 4);
+    assert!(shader.root_srvs.is_empty());
+    assert!(shader.root_uavs.is_empty());
+
+    let mut input = Vec::with_capacity(32 * 4);
+    let mut want = Vec::with_capacity(32 * 4);
+    for lane in 0..32u32 {
+        let a = match lane {
+            0 => 0,
+            1 => u32::MAX,
+            2 => 0x8000_0000,
+            _ => lane.wrapping_mul(0x0101_0101) ^ 0x1357_9BDF,
+        };
+        let b = lane.wrapping_mul(0x0010_0007).wrapping_add(0xDEAD_0001);
+        let c = (lane << 24) | 0x00A5_5A00 | (lane ^ 0x1F);
+        let d = !c ^ (lane.wrapping_mul(17));
+        input.extend([a, b, c, d]);
+
+        let sum = a.wrapping_add(b);
+        let (v1, v2) = if lane < 16 {
+            (sum.wrapping_add(c), sum | d)
+        } else {
+            (sum.wrapping_add(d), sum & c)
+        };
+        let v3 = (c & d).wrapping_add(v1);
+        let v4 = (c | d).wrapping_add(v2);
+        want.extend([v1, v2, v3, v4]);
+    }
+    let views = [
+        View::Buffer {
+            data: &[0],
+            stride: Stride::Raw,
+        },
+        View::Buffer {
+            data: &input,
+            stride: Stride::Structured(16),
+        },
+        View::RawUav(32 * 4),
+    ];
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &views,
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        assert_eq!(out[0], want, "{label}: branch+phi output mismatch");
+        ran += 1;
+    }
+    assert!(ran > 0, "no device");
+}
+
+/// Scalar `i32` identity folding (`+ 0`, `| 0`) and inverse `i32 <-> f32`
+/// bitcast elimination preserve raw bit patterns (`+0`, `-0`, NaN with
+/// payload, `±Inf`, and subnormals) on Metal both outside and inside a
+/// lane-guarded store.
+#[test]
+fn scalar_fold_and_inverse_bitcast_preserve_special_float_bits_on_metal() {
+    use victory_metal::{
+        CommandBufferStatus, Compute, DescriptorEntry, Msc, STORAGE_SHARED, USAGE_READ,
+        USAGE_WRITE, Winemetal, bind,
+    };
+    use windows::Win32::Graphics::Direct3D12::*;
+    let (Some(wm), Some(msc)) = (Winemetal::get(), Msc::get()) else {
+        eprintln!("winemetal or victorymsc is not installed: skipped");
+        return;
+    };
+    let words = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0502,
+        0xFA00_0020, // s_load_dwordx4 s[20:23], s[4:5], 0x20
+        0xF408_0A02,
+        0xFA00_0040, // s_load_dwordx4 s[40:43], s[4:5], 0x40
+        0x3420_0084, // v_lshlrev_b32 v16, 4, v0
+        0x1628_00B0, // v_mul_u32_u24 v20, 48, v0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE038_1000,
+        0x8005_0C10, // buffer_load_dwordx4 v[12:15], v16, s[20:23], 0 offen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        // Exercise i32 identity folding before inverse f32<->i32 bitcast stores:
+        0x4A18_1880, // v_add_nc_u32 v12, 0, v12
+        0x381A_1A80, // v_or_b32 v13, 0, v13
+        // Unguarded store to slot +0:
+        0xE078_1000,
+        0x800A_0C14, // buffer_store_dwordx4 v[12:15], v20, s[40:43], 0 offen
+        // Guarded store (lanes 0..16 only) to slot +16:
+        0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+        0xBE9E_3C6A, // s_and_saveexec_b32 s30, vcc_lo
+        0xE078_1010,
+        0x800A_0C14, // buffer_store_dwordx4 v[12:15], v20, s[40:43], 0 offen offset:16
+        0xBEFE_031E, // s_mov_b32 exec_lo, s30
+        0xBF81_0000, // s_endpgm
+    ];
+    let shader = build(&words).expect("translated");
+    let mut params = [D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: 0,
+                RegisterSpace: super::shader::USER_DATA_SPACE,
+                Num32BitValues: shader.user_data_dwords().max(1),
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }];
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_mut_ptr(),
+                NumStaticSamplers: 0,
+                pStaticSamplers: std::ptr::null_mut(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+            },
+        },
+    };
+    // SAFETY: the description and the parameters it points to outlive the call.
+    let converted = unsafe { msc.convert(&shader.dxil, c"main", (&raw const desc).cast()) }
+        .expect("converted with the root signature");
+    let args = converted.argument_buffer();
+    let device = wm.default_device().expect("a Metal device");
+    // SAFETY: a winemetal call on our device.
+    let queue = unsafe { (wm.MTLDevice_newCommandQueue)(device, 4) };
+    let pso = wm.compute_pipeline(device, &converted.metallib, c"main").expect("pipeline");
+    let shared = |len: u64| wm.new_buffer(device, len, STORAGE_SHARED).expect("buffer");
+    let lanes = 32usize;
+    let (srv, srv_gpu, srv_cpu) = shared(16 * lanes as u64);
+    let (uav, uav_gpu, uav_cpu) = shared(48 * lanes as u64);
+    let patterns: [[u32; 4]; 2] = [
+        [0x0000_0000, 0x8000_0000, 0x7FC1_2345, 0xFFC0_BEEF], // +0, -0, +qNaN(payload), -qNaN(payload)
+        [0x7F80_0000, 0xFF80_0000, 0x0000_0001, 0x8000_0001], // +Inf, -Inf, +subnormal, -subnormal
+    ];
+    let records: Vec<[u32; 4]> = (0..lanes).map(|i| patterns[i % 2]).collect();
+    let sentinel = 0xA5A5_5A5Au32;
+    let init = vec![sentinel; 12 * lanes];
+    // SAFETY: CPU memory of live shared buffers of these sizes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(records.as_ptr().cast::<u8>(), srv_cpu, 16 * lanes);
+        std::ptr::copy_nonoverlapping(init.as_ptr().cast::<u8>(), uav_cpu, 48 * lanes);
+    }
+    let heap_entries = [
+        DescriptorEntry::default(),
+        DescriptorEntry::buffer(srv_gpu, 16 * lanes as u64),
+        DescriptorEntry::buffer(uav_gpu, 48 * lanes as u64),
+    ];
+    let (heap, _, heap_cpu) = shared(size_of_val(&heap_entries) as u64);
+    let args_len = args.iter().map(|(o, s, _)| o + s).max().unwrap_or(16).max(16);
+    let (top, _, top_cpu) = shared(args_len);
+    // SAFETY: live shared buffers; user_data table base is 0.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            heap_entries.as_ptr().cast::<u8>(),
+            heap_cpu,
+            size_of_val(&heap_entries),
+        );
+        std::ptr::write_bytes(top_cpu, 0, args_len as usize);
+    }
+    let status = wm.compute(
+        queue,
+        &Compute {
+            pso,
+            threads: converted.threads().unwrap_or([32, 1, 1]),
+            buffers: &[(bind::RESOURCE_HEAP, heap), (bind::ARGUMENT_BUFFER, top)],
+            used: &[(srv, USAGE_READ), (uav, USAGE_READ | USAGE_WRITE)],
+            groups: [1, 1, 1],
+        },
+    );
+    assert_eq!(status, CommandBufferStatus::Completed);
+    // SAFETY: CPU memory of the live UAV buffer; the GPU work has completed.
+    let out = unsafe { std::slice::from_raw_parts(uav_cpu.cast::<u32>(), 12 * lanes) };
+    for (lane, record) in records.iter().enumerate() {
+        assert_eq!(
+            &out[lane * 12..lane * 12 + 4],
+            record,
+            "unguarded special float bits lane {lane}"
+        );
+        let guarded_want = if lane < 16 { *record } else { [sentinel; 4] };
+        assert_eq!(
+            &out[lane * 12 + 4..lane * 12 + 8],
+            &guarded_want,
+            "guarded special float bits lane {lane}"
+        );
+    }
+    // SAFETY: our objects, released once.
+    unsafe {
+        for h in [pso, srv, uav, heap, top, queue, device] {
+            (wm.NSObject_release)(h);
+        }
+    }
+}

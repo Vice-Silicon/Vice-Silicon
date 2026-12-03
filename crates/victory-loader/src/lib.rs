@@ -24,6 +24,7 @@
 pub mod amd;
 #[cfg(windows)]
 mod crash;
+pub mod descriptor_sites;
 pub mod graphics_experiments;
 pub mod masked;
 pub mod probe_guard;
@@ -36,8 +37,12 @@ pub mod prepare;
 pub(crate) mod publish;
 pub mod resolution;
 pub mod resolve;
+pub mod target_pool;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod step_lines;
 #[cfg(windows)]
 mod threads;
 #[cfg(windows)]

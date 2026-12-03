@@ -867,6 +867,7 @@ dependencies = [
  "victory-formats",
  "victory-game",
  "victory-gpu",
+ "victory-loader",
  "victory-metal",
  "victory-pipeline",
  "victory-shader",

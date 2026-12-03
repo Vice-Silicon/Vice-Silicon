@@ -3341,14 +3341,20 @@ fn scalar_buffer_loads_read_four_dwords_a_load() {
 
 /// Constants at a computed offset of a constant buffer view load each row
 /// the run touches once: one more row than its aligned rows, which an
-/// unaligned run reaches into. The user data take a row, and one more with
-/// the offset in a root constant.
+/// unaligned run reaches into. The user data (table and root-constant offset)
+/// share one 16-byte CBV row.
 #[test]
 fn constants_at_a_computed_offset_load_each_row_once() {
-    let rows = [8, 9, 10, 11, 12].map(|op| root_constants(op, true).cbuffer_rows - 2);
+    let rows = [8, 9, 10, 11, 12].map(|op| {
+        let l = root_constants(op, true);
+        assert_eq!(l.user_data_loads, 1);
+        l.cbuffer_rows - l.user_data_loads
+    });
     assert_eq!(rows, [1, 2, 2, 3, 5]);
     // Per lane: four dwords, two rows.
-    assert_eq!(lane_constants(false).cbuffer_rows - 1, 2);
+    let lane = lane_constants(false);
+    assert_eq!(lane.user_data_loads, 1);
+    assert_eq!(lane.cbuffer_rows - lane.user_data_loads, 2);
 }
 /// Lowers a wave64 compute program of 64 threads as a host of 32-lane waves
 /// runs it (`host_wave32`: the console wave is two halves), with root

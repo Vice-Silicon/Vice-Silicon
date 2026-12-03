@@ -38,6 +38,7 @@ mod half_views;
 mod halves;
 mod marks;
 mod meet;
+pub(super) mod narrow;
 mod packed;
 mod round_mode;
 mod wave_shape;
@@ -46,6 +47,7 @@ mod predicate;
 mod retry;
 mod root_views;
 mod thread_limits;
+mod typed_raw;
 #[cfg(test)]
 use barriers::split_wave_barriers;
 use barriers::{in_step, split_wave_barriers_with_step, step_and_cap};
@@ -174,6 +176,9 @@ pub(crate) struct Lowered {
     /// the exchanges between 32-lane halves.
     #[cfg(test)]
     pub barriers: usize,
+    /// `dx.op.waveReadLaneAt.i32` calls written.
+    #[cfg(all(test, windows))]
+    pub wave_read_lanes: usize,
     /// The `WaveSize` the program declares.
     #[cfg(test)]
     pub wave_size: Option<u32>,
@@ -183,6 +188,12 @@ pub(crate) struct Lowered {
     /// Whether the module contains the 32-lane half mask (`!31`).
     #[cfg(test)]
     pub has_half_wave_mask: bool,
+    /// Written `cbufferLoadLegacy.i32` loads from the user-data CBV.
+    #[cfg(test)]
+    pub user_data_loads: usize,
+    /// Written `rawBufferLoad.f32` loads from the `VIEW_STRIDES` root SRV.
+    #[cfg(test)]
+    pub view_stride_loads: usize,
     /// Whether the module sets DXIL `ForceEarlyDepthStencil`.
     #[cfg(test)]
     pub early_depth_stencil: bool,
@@ -363,6 +374,8 @@ struct Lower<'a> {
     read_phis: HashSet<Value>,
     params: Map<Value, (usize, u32)>,
     user_data: Option<V>,
+    /// Cached 16-byte CBV row loads (`index / 4`) emitted in `self.s.entry`.
+    user_rows: Map<u32, V>,
     user_reads: BTreeMap<u32, UserData>,
     /// Table descriptors read or written sixteen bits a channel
     /// ([`super::HostShader::half_views`]): root parameter, dword offset.
@@ -455,8 +468,11 @@ struct Lower<'a> {
     /// In halves: the group-shared dwords values pass between the halves
     /// through, once made ([`Lower::exchange_halves`]).
     half_words: Option<V>,
-    /// The guarded first-lane exchange's additional dword per half.
+    /// The guarded first-lane and convergent f16 reduction exchanges' second
+    /// dword per half.
     half_ballots: Option<V>,
+    /// The convergent f16 reduction exchange's third dword per half.
+    half_lanes: Option<V>,
     /// In halves, a group of more than one host wave: the divergent
     /// regions where the halves can meet (`lower::meet`).
     meet: Option<meet::Meet>,
@@ -529,6 +545,10 @@ struct Lower<'a> {
     code_table: Option<(V, u32, u32)>,
     /// The null pair's view in the page table ([`Lower::memory_null`]).
     memory_null: Option<V>,
+    /// View-stride words of typed views made raw, taken apart, by handle
+    /// and the block they were read in (`usize::MAX`: the entry block;
+    /// `typed_raw`).
+    typed_raw_views: HashMap<(V, usize), typed_raw::RawView>,
     /// The offsets [`Lower::memory`] returned ([`Lower::raw_run`]).
     memory_offsets: HashSet<V>,
     /// Reads of title memory that may cross onto the next page, by handle
@@ -1011,6 +1031,7 @@ impl<'a> Lower<'a> {
             read_phis: HashSet::new(),
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
+            user_rows: Map::default(),
             user_reads: BTreeMap::new(),
             half_views: BTreeSet::new(),
             halves_only: BTreeSet::new(),
@@ -1065,6 +1086,7 @@ impl<'a> Lower<'a> {
             cap_escaped,
             half_words: None,
             half_ballots: None,
+            half_lanes: None,
             meet,
             meet_plan,
             meet_found,
@@ -1125,6 +1147,7 @@ impl<'a> Lower<'a> {
             section_out: Set::default(),
             code_table: None,
             memory_null: None,
+            typed_raw_views: HashMap::new(),
             memory_offsets: HashSet::new(),
             tails: Map::default(),
             one_page: false,
@@ -1830,12 +1853,38 @@ impl<'a> Lower<'a> {
             split_barriers: self.split_barriers.len(),
             #[cfg(test)]
             barriers: self.s.m.written_calls("dx.op.barrier"),
+            #[cfg(all(test, windows))]
+            wave_read_lanes: self.s.m.written_calls("dx.op.waveReadLaneAt.i32"),
             #[cfg(test)]
             wave_size: self.s.wave_size,
             #[cfg(test)]
             uses_lane_index: self.s.m.has_function("dx.op.waveGetLaneIndex"),
             #[cfg(test)]
             has_half_wave_mask: self.s.m.has_i32_const(!31),
+            #[cfg(test)]
+            user_data_loads: match self.user_data {
+                Some(h) => self
+                    .s
+                    .m
+                    .written_call_blocks_on("dx.op.cbufferLoadLegacy.i32", h)
+                    .len(),
+                None => 0,
+            },
+            #[cfg(test)]
+            view_stride_loads: match self
+                .s
+                .root_srvs
+                .iter()
+                .find(|r| r.0 == VIEW_STRIDES)
+                .map(|&(_, h)| h)
+            {
+                Some(h) => self
+                    .s
+                    .m
+                    .written_call_blocks_on("dx.op.rawBufferLoad.f32", h)
+                    .len(),
+                None => 0,
+            },
             #[cfg(test)]
             early_depth_stencil: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
             #[cfg(test)]
@@ -2244,15 +2293,23 @@ impl<'a> Lower<'a> {
             }
         };
         let entry = self.s.entry;
-        let row = self.s.m.i32(index / 4);
-        let r = self.s.op(
-            entry,
-            "cbufferLoadLegacy.i32",
-            Attr::ReadOnly,
-            self.s.t.cbuf_ret,
-            59,
-            &[h, row],
-        );
+        let row_index = index / 4;
+        let r = match self.user_rows.get(&row_index).copied() {
+            Some(r) => r,
+            None => {
+                let row = self.s.m.i32(row_index);
+                let r = self.s.op(
+                    entry,
+                    "cbufferLoadLegacy.i32",
+                    Attr::ReadOnly,
+                    self.s.t.cbuf_ret,
+                    59,
+                    &[h, row],
+                );
+                self.user_rows.insert(row_index, r);
+                r
+            }
+        };
         self.s.m.extract(entry, r, index % 4)
     }
 
@@ -2681,14 +2738,7 @@ impl<'a> Lower<'a> {
     /// The f32 of the f16 in the low bits of `h` (`dx.op.legacyF16ToF32`), in
     /// `block`.
     fn f16_to_f32(&mut self, block: usize, h: V) -> V {
-        self.s.op(
-            block,
-            "legacyF16ToF32",
-            Attr::ReadNone,
-            self.s.t.f32,
-            131,
-            &[h],
-        )
+        self.s.widen_half(block, h)
     }
 
     /// The f16 of the f32 `f`, rounded to nearest even, in the low bits
@@ -4686,7 +4736,19 @@ impl<'a> Lower<'a> {
                                 && (un.contains("_format_d16_")
                                     || self.format_load_read_as_halves(ui))
                         });
-                    (10 | u, if halves { TYPED_U32_PROPS } else { TYPED_F32_PROPS })
+                    if super::typed_as_raw() {
+                        // A raw view: its elements counted below.
+                        (11 | u, 0)
+                    } else {
+                        (
+                            10 | u,
+                            if halves {
+                                TYPED_U32_PROPS
+                            } else {
+                                TYPED_F32_PROPS
+                            },
+                        )
+                    }
                 } else if *idxen && format.is_none() && stride >= 4 && stride.is_multiple_of(4) {
                     (12 | u, stride)
                 } else {
@@ -4715,6 +4777,10 @@ impl<'a> Lower<'a> {
             _ => return Err("a scalar memory read as data"),
         };
         let h = self.handle(site, &src, false, props)?;
+        // A typed view made raw: its length in elements, not bytes.
+        let typed_elements = super::typed_as_raw()
+            && matches!(ui.fields, Fields::Buffer { .. })
+            && (un.starts_with("buffer_load_format") || un.starts_with("buffer_store_format"));
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
@@ -4764,6 +4830,7 @@ impl<'a> Lower<'a> {
                 let d3 = self.s.m.bin(c, Bin::Or, base, last);
                 vec![(1, d1), (2, d2), (3, d3), (4, depth)]
             }
+            None if typed_elements => vec![(2, self.typed_raw_count(h)?)],
             None => vec![(2, field(self, 0))],
         };
         for k in 0..count {
@@ -5598,7 +5665,7 @@ impl<'a> Lower<'a> {
         let r = self.raw_buffer_load(c, &[table, at, iu, mask, four]);
         let x = self.s.m.extract(c, r, 0);
         let word = self.as_int(x);
-        let bits = self.s.m.i32(VIEW_STRIDE_BITS);
+        let bits = self.s.m.i32(Self::stride_bits());
         Ok(self.s.m.bin(c, Bin::And, word, bits))
     }
 
@@ -10271,10 +10338,11 @@ impl<'a> Lower<'a> {
             let o = vaddr(self, u8::from(*idxen))?;
             off = self.s.m.bin(c, Bin::Add, off, o);
         }
-        if !matches!(
+        let has_soffset = !matches!(
             soffset,
             Operand::Scalar { code: NULL, .. } | Operand::Const(128)
-        ) {
+        );
+        if has_soffset {
             let so = self.operand(inst, soffset)?;
             off = self.s.m.bin(c, Bin::Add, off, so);
         }
@@ -10297,10 +10365,20 @@ impl<'a> Lower<'a> {
             self.halves_only.contains(p) && (d16 || self.format_load_read_as_halves(inst))
         });
         let halves = place.is_some();
-        if let Some(place) = place {
+        // (Made raw, a view shows its bits itself: the host makes no twin.)
+        let typed_raw = typed && format.is_none() && super::typed_as_raw();
+        let mode = match (d16, halves) {
+            (true, _) => typed_raw::TypedMode::D16,
+            (false, true) => typed_raw::TypedMode::Halves,
+            (false, false) => typed_raw::TypedMode::Whole,
+        };
+        if let Some(place) = place
+            && !typed_raw
+        {
             self.half_views.insert(place);
         }
         let (base, extra) = self.built_offset(src)?;
+        let has_offset = *offen || *offset != 0 || has_soffset || base != 0 || extra.is_some();
         if base != 0 {
             let b = self.s.m.i32(base);
             off = self.s.m.bin(c, Bin::Add, off, b);
@@ -10474,6 +10552,32 @@ impl<'a> Lower<'a> {
             let regs = if d16 { count.div_ceil(2) } else { count };
             let mut vals =
                 self.vgprs(inst, data.as_ref().ok_or("buffer store data")?, regs as u8)?;
+            if typed_raw {
+                if count != 4 {
+                    return Err("a typed buffer store of some channels or at an offset");
+                }
+                if *offen || *offset != 0 || matches!(off, V::Inst(_)) {
+                    return Err("a typed buffer store at an offset");
+                }
+                let h = self.handle(site, src, false, (11 | u, 0))?;
+                if d16 {
+                    // Two halves a register, the low one first.
+                    let c = self.cur;
+                    let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+                    vals = (0..4)
+                        .map(|k| {
+                            let x = vals[k / 2];
+                            let x = if k % 2 == 1 {
+                                self.s.m.bin(c, Bin::LShr, x, k16)
+                            } else {
+                                x
+                            };
+                            self.s.m.bin(c, Bin::And, x, low)
+                        })
+                        .collect();
+                }
+                return self.typed_raw_store(h, index, &vals, mode, guard);
+            }
             let typed_h = if typed {
                 let component = if halves {
                     TYPED_U32_PROPS
@@ -10484,14 +10588,17 @@ impl<'a> Lower<'a> {
             } else {
                 None
             };
+            let mut d16_view_word = None;
             if d16 {
-                vals = self.d16_store_values(&vals, count, halves, typed_h);
+                let (unpacked, word) = self.d16_store_values(&vals, count, halves, typed_h);
+                vals = unpacked;
+                d16_view_word = word;
             }
             if typed && !d16 {
                 if count != 4 {
                     return Err("a typed buffer store of some channels or at an offset");
                 }
-                if *offen || *offset != 0 || matches!(off, V::Inst(_)) {
+                if has_offset || matches!(off, V::Inst(_)) {
                     return Err("a typed buffer store at an offset");
                 }
                 return self.typed_buffer_store_32(site, src, u, typed_h, index, &vals, guard);
@@ -10506,7 +10613,7 @@ impl<'a> Lower<'a> {
                 if count != 4 {
                     return Err("a typed buffer store of some channels or at an offset");
                 }
-                if *offen || *offset != 0 || matches!(off, V::Inst(_)) {
+                if has_offset || matches!(off, V::Inst(_)) {
                     return Err("a typed buffer store at an offset");
                 }
                 let h = typed_h.ok_or("a typed buffer store")?;
@@ -10519,13 +10626,19 @@ impl<'a> Lower<'a> {
                 // The element's size is the view's stride, not always 16. It
                 // is needed at run time only for the write marks.
                 (byte, bytes) = if self.x.view_marks {
-                    let at = self
-                        .s
-                        .view_index
-                        .get(&h)
-                        .copied()
-                        .ok_or("a typed buffer store")?;
-                    let stride = self.stride_at(at);
+                    let word = match d16_view_word {
+                        Some((cached_h, word)) if cached_h == h => word,
+                        _ => {
+                            let at = self
+                                .s
+                                .view_index
+                                .get(&h)
+                                .copied()
+                                .ok_or("a typed buffer store")?;
+                            self.view_word(at)
+                        }
+                    };
+                    let stride = self.stride_from_word(word);
                     (self.s.m.bin(self.cur, Bin::Mul, element, stride), stride)
                 } else {
                     (element, self.s.m.i32(0))
@@ -10619,8 +10732,38 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), x, guard);
             return Ok(());
         }
-        if typed && !d16 {
+        if typed_raw {
             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
+                return Err("a typed buffer load at an offset");
+            }
+            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let mut xs = self.typed_raw_load(h, index, count, mode)?;
+            if d16 {
+                // Two halves a register, the low one first.
+                let c = self.cur;
+                let k16 = self.s.m.i32(16);
+                xs = xs
+                    .chunks(2)
+                    .map(|pair| match *pair {
+                        [lo, hi] => {
+                            let hi = self.s.m.bin(c, Bin::Shl, hi, k16);
+                            self.s.m.bin(c, Bin::Or, lo, hi)
+                        }
+                        [lo] => lo,
+                        _ => unreachable!("chunks of one or two"),
+                    })
+                    .collect();
+            }
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("a buffer result");
+            };
+            for (k, x) in xs.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
+        if typed && !d16 {
+            if has_offset || matches!(off, V::Inst(_)) {
                 return Err("a typed buffer load at an offset");
             }
             if uav {
@@ -10637,7 +10780,7 @@ impl<'a> Lower<'a> {
         }
         let mut typed_h = None;
         let r = if typed {
-            if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
+            if has_offset || matches!(off, V::Inst(_)) {
                 return Err("a typed buffer load at an offset");
             }
             if uav {

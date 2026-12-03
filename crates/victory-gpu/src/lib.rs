@@ -21,6 +21,8 @@ mod alias;
 pub mod bench;
 #[cfg(windows)]
 mod back_split;
+mod refresh_split;
+mod mem_census;
 #[cfg(windows)]
 mod backend;
 #[cfg(windows)]
@@ -92,6 +94,9 @@ mod host;
 pub(crate) mod metal;
 #[cfg(windows)]
 mod indirect;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod land_why;
 pub mod list;
 #[cfg(all(windows, test))]
 mod list_bench;
@@ -103,6 +108,10 @@ mod mac_pressure;
 mod memory;
 pub mod object;
 pub mod pipeline;
+// The title's descriptor record writers mark their slots
+// (`VICTORY_DESCRIPTOR_STORES`, off by default).
+#[cfg(windows)]
+pub mod port_descriptors;
 pub mod pipeline_filter;
 #[cfg(windows)]
 mod placement;
@@ -125,6 +134,8 @@ pub mod replay;
 pub mod resource;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
+mod refresh_kinds;
+#[cfg(any(windows, test))]
 mod rewritten;
 pub mod root;
 #[cfg(windows)]
@@ -133,6 +144,8 @@ mod sampler;
 pub mod shader_cache;
 #[cfg(windows)]
 mod shadow;
+#[cfg(any(windows, test))]
+mod slow_frames;
 #[cfg(windows)]
 mod tiled;
 #[cfg(windows)]

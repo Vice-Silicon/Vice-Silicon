@@ -207,7 +207,16 @@ mod tests {
     /// pass, of textures not used in the pass, and 85 % of what it gives up
     /// made again at once. Returns the heaps held and their free bytes.
     fn model(emptying: bool, seed: u64) -> (usize, u64) {
-        const HEAP: u64 = 64 << 20;
+        model_sized(emptying, seed, 64 << 20, 2)
+    }
+
+    /// [`model`] with heaps of `heap` bytes and `spares` empty heaps kept,
+    /// as `VICTORY_TEXTURE_HEAP_MB` / `_SPARE` set them; textures over a
+    /// quarter of a heap are made committed (counted live, in no heap), as
+    /// `placement::fits` does.
+    fn model_sized(emptying: bool, seed: u64, heap: u64, spares: usize) -> (usize, u64) {
+        #[allow(non_snake_case)]
+        let HEAP = heap;
         const K: u64 = 64 << 10;
         let mut rng = seed;
         let mut next = move || {
@@ -290,6 +299,11 @@ mod tests {
             while live < target {
                 // 64 KiB to 16 MiB, small ones most often, as textures are.
                 let size = K << (next() % 9).min(next() % 9);
+                if size > HEAP / 4 {
+                    // Committed: its own memory, no heap slack.
+                    live += size;
+                    continue;
+                }
                 let (h, offset) = place(&mut heaps, &mut ids, size, emptied);
                 held.push((h, offset, size, round));
                 live += size;
@@ -299,13 +313,39 @@ mod tests {
             heaps.retain(|(_, free)| {
                 if free.get(&0) == Some(&HEAP) {
                     spare += 1;
-                    spare <= 2
+                    spare <= spares
                 } else {
                     true
                 }
             });
         }
         (heaps.len(), heaps.iter().flat_map(|h| h.1.values()).sum())
+    }
+
+    /// `VICTORY_TEXTURE_HEAP_MB`: in the same model, heaps of 16 or 32 MiB
+    /// hold less free space than heaps of 64 MiB (they empty whole sooner
+    /// and go back), with emptying as today. The spares
+    /// (`VICTORY_TEXTURE_HEAP_SPARE`) are only printed: their effect in the
+    /// model is small and goes either way (16 MiB with none against two, MB
+    /// free: 185/217, 182/195, 235/267, but 227/169 at seed 1234), so it is
+    /// the measured arm's question, not the model's.
+    #[test]
+    fn smaller_heaps_hold_less_free_space_in_the_model() {
+        for seed in [1, 7, 42, 1234, 99991] {
+            let (_, free64) = model_sized(true, seed, 64 << 20, 2);
+            let (_, free32) = model_sized(true, seed, 32 << 20, 2);
+            let (_, free16) = model_sized(true, seed, 16 << 20, 2);
+            let (_, free16_0) = model_sized(true, seed, 16 << 20, 0);
+            eprintln!(
+                "seed {seed}: free MB at 64 {} / 32 {} / 16 {} / 16 with no spare {}",
+                free64 >> 20,
+                free32 >> 20,
+                free16 >> 20,
+                free16_0 >> 20
+            );
+            assert!(free32 <= free64, "seed {seed}: 32 MiB heaps {free32} free, 64 MiB {free64}");
+            assert!(free16 <= free64, "seed {seed}: 16 MiB heaps {free16} free, 64 MiB {free64}");
+        }
     }
 
     #[test]
