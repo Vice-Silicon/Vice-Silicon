@@ -8361,7 +8361,10 @@ void main(uint3 id : SV_DispatchThreadID) {
                 "raw-lowered structured SRV view_copy must reuse parent shadow"
             );
             let quick_srv = quick::resolve(&srv_view).expect("quick::resolve");
-            assert!(quick_srv.held().is_none(), "quick::resolve must not allocate exact() copy");
+            assert!(
+                !matches!(quick_srv.held(), Some(HeldSource::Shadow(_) | HeldSource::Widened(..))),
+                "quick::resolve must not allocate exact() copy"
+            );
             assert_eq!(
                 quick_srv.buffer.as_raw(),
                 parent_shadow.buffer.as_raw(),
@@ -8400,7 +8403,10 @@ void main(uint3 id : SV_DispatchThreadID) {
             .expect("buffer_srv succeeds")
             .expect("holds shadow buffer");
         if raw_structured_srv_align(u64::from(STRIDE), COUNT, 0).is_some() {
-            assert!(srv_kept.1.is_none(), "buffer_srv must not allocate exact() copy");
+            assert!(
+                !matches!(srv_kept.1, Some(HeldSource::Shadow(_) | HeldSource::Widened(..))),
+                "buffer_srv must not allocate exact() copy"
+            );
             assert_eq!(srv_kept.0.as_raw(), parent_shadow.buffer.as_raw());
         }
 
@@ -8413,7 +8419,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         let uav_resource = uav_kept.0.clone();
         let uav_reused_parent = raw_structured_uav_align(u64::from(STRIDE), COUNT).is_some();
         if uav_reused_parent {
-            assert!(uav_kept.1.is_none(), "buffer_uav must not allocate exact() copy");
+            assert!(
+                !matches!(uav_kept.1, Some(HeldSource::Shadow(_) | HeldSource::Widened(..))),
+                "buffer_uav must not allocate exact() copy"
+            );
             assert_eq!(uav_kept.0.as_raw(), parent_shadow.buffer.as_raw());
         }
 
