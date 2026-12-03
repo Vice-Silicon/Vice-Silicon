@@ -186,6 +186,12 @@ pub(crate) struct Lowered {
     /// Whether the module contains the 32-lane half mask (`!31`).
     #[cfg(test)]
     pub has_half_wave_mask: bool,
+    /// Written `cbufferLoadLegacy.i32` loads from the user-data CBV.
+    #[cfg(test)]
+    pub user_data_loads: usize,
+    /// Written `rawBufferLoad.f32` loads from the `VIEW_STRIDES` root SRV.
+    #[cfg(test)]
+    pub view_stride_loads: usize,
     /// Whether the module sets DXIL `ForceEarlyDepthStencil`.
     #[cfg(test)]
     pub early_depth_stencil: bool,
@@ -366,6 +372,8 @@ struct Lower<'a> {
     read_phis: HashSet<Value>,
     params: Map<Value, (usize, u32)>,
     user_data: Option<V>,
+    /// Cached 16-byte CBV row loads (`index / 4`) emitted in `self.s.entry`.
+    user_rows: Map<u32, V>,
     user_reads: BTreeMap<u32, UserData>,
     /// Table descriptors read or written sixteen bits a channel
     /// ([`super::HostShader::half_views`]): root parameter, dword offset.
@@ -1014,6 +1022,7 @@ impl<'a> Lower<'a> {
             read_phis: HashSet::new(),
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
+            user_rows: Map::default(),
             user_reads: BTreeMap::new(),
             half_views: BTreeSet::new(),
             halves_only: BTreeSet::new(),
@@ -1842,6 +1851,30 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             has_half_wave_mask: self.s.m.has_i32_const(!31),
             #[cfg(test)]
+            user_data_loads: match self.user_data {
+                Some(h) => self
+                    .s
+                    .m
+                    .written_call_blocks_on("dx.op.cbufferLoadLegacy.i32", h)
+                    .len(),
+                None => 0,
+            },
+            #[cfg(test)]
+            view_stride_loads: match self
+                .s
+                .root_srvs
+                .iter()
+                .find(|r| r.0 == VIEW_STRIDES)
+                .map(|&(_, h)| h)
+            {
+                Some(h) => self
+                    .s
+                    .m
+                    .written_call_blocks_on("dx.op.rawBufferLoad.f32", h)
+                    .len(),
+                None => 0,
+            },
+            #[cfg(test)]
             early_depth_stencil: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
             #[cfg(test)]
             raw_loads,
@@ -2249,15 +2282,23 @@ impl<'a> Lower<'a> {
             }
         };
         let entry = self.s.entry;
-        let row = self.s.m.i32(index / 4);
-        let r = self.s.op(
-            entry,
-            "cbufferLoadLegacy.i32",
-            Attr::ReadOnly,
-            self.s.t.cbuf_ret,
-            59,
-            &[h, row],
-        );
+        let row_index = index / 4;
+        let r = match self.user_rows.get(&row_index).copied() {
+            Some(r) => r,
+            None => {
+                let row = self.s.m.i32(row_index);
+                let r = self.s.op(
+                    entry,
+                    "cbufferLoadLegacy.i32",
+                    Attr::ReadOnly,
+                    self.s.t.cbuf_ret,
+                    59,
+                    &[h, row],
+                );
+                self.user_rows.insert(row_index, r);
+                r
+            }
+        };
         self.s.m.extract(entry, r, index % 4)
     }
 
@@ -10482,8 +10523,11 @@ impl<'a> Lower<'a> {
             } else {
                 None
             };
+            let mut d16_view_word = None;
             if d16 {
-                vals = self.d16_store_values(&vals, count, halves, typed_h);
+                let (unpacked, word) = self.d16_store_values(&vals, count, halves, typed_h);
+                vals = unpacked;
+                d16_view_word = word;
             }
             if typed && !d16 {
                 if count != 4 {
@@ -10517,13 +10561,19 @@ impl<'a> Lower<'a> {
                 // The element's size is the view's stride, not always 16. It
                 // is needed at run time only for the write marks.
                 (byte, bytes) = if self.x.view_marks {
-                    let at = self
-                        .s
-                        .view_index
-                        .get(&h)
-                        .copied()
-                        .ok_or("a typed buffer store")?;
-                    let stride = self.stride_at(at);
+                    let word = match d16_view_word {
+                        Some((cached_h, word)) if cached_h == h => word,
+                        _ => {
+                            let at = self
+                                .s
+                                .view_index
+                                .get(&h)
+                                .copied()
+                                .ok_or("a typed buffer store")?;
+                            self.view_word(at)
+                        }
+                    };
+                    let stride = self.stride_from_word(word);
                     (self.s.m.bin(self.cur, Bin::Mul, element, stride), stride)
                 } else {
                     (element, self.s.m.i32(0))

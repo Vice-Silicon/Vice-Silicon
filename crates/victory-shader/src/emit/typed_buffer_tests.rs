@@ -57,6 +57,10 @@ const ROUND_TRIP_WAVE32: &[u32] = &[
 ];
 
 fn lowered() -> lower::Lowered {
+    lowered_with_marks(false)
+}
+
+fn lowered_with_marks(view_marks: bool) -> lower::Lowered {
     let range = |kind, slot| UsedResource {
         kind,
         root: RootType::Table,
@@ -122,7 +126,7 @@ fn lowered() -> lower::Lowered {
         narrow_waves: false,
         uav_size_level0: false,
         host_wave32: false,
-        view_marks: false,
+        view_marks,
     })
     .expect("lower")
 }
@@ -181,6 +185,28 @@ fn typed_accesses_emit_both_component_overloads() {
             assert_ne!(float, integer, "the component overloads must be guarded");
         }
     }
+}
+
+#[test]
+fn user_data_row_is_cached_and_marked_typed_store_reads_view_strides_once() {
+    let unmarked = lowered_with_marks(false);
+    let marked = lowered_with_marks(true);
+    for (label, l) in [("unmarked", &unmarked), ("marked", &marked)] {
+        let indices: Vec<u32> = l.user_data.iter().map(|u| u.index).collect();
+        assert_eq!(indices, [0, 1, 2, 3], "{label}: all four user_data dwords stay reflected");
+        assert_eq!(
+            l.user_data_loads, 1,
+            "{label}: four dwords in one 16-byte CBV row must emit a single cbufferLoadLegacy"
+        );
+        // 1 typed store + 2 typed loads = 3 VIEW_STRIDES loads even with view_marks enabled
+        // (the marked 32-bit typed store decodes stride and integer flag from one load).
+        assert_eq!(
+            l.view_stride_loads, 3,
+            "{label}: marked 32-bit typed store must not double-load VIEW_STRIDES"
+        );
+    }
+    assert!(!unmarked.view_marks);
+    assert!(marked.view_marks);
 }
 
 #[cfg(windows)]

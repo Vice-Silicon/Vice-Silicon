@@ -338,6 +338,18 @@ fn program_at(far: Option<u32>) -> HostShader {
     .expect("lower");
     assert!(l.memory && l.memory_writes && l.view_addresses);
     assert!(l.root_uavs.is_empty(), "the root UAV is read as title memory");
+    let distinct_rows: std::collections::BTreeSet<u32> =
+        l.user_data.iter().map(|u| u.index / 4).collect();
+    assert!(
+        distinct_rows.len() == 2 && l.user_data.len() > distinct_rows.len(),
+        "expected user_data across two 16-byte CBV rows: {:?}",
+        l.user_data
+    );
+    assert_eq!(
+        l.user_data_loads,
+        distinct_rows.len(),
+        "each 16-byte user_data CBV row should be loaded once"
+    );
     let shader = HostShader {
         stage: HwStage::Cs,
         dxil: l.dxil,
