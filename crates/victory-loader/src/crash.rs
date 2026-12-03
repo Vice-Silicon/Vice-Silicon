@@ -350,6 +350,15 @@ unsafe fn step_over(info: *mut EXCEPTION_POINTERS) -> bool {
             "stepped over the title's breakpoint (VICTORY_STEP_OVER): the code behind the trap goes on"
         );
     }
+    // The lines above stop at powers of two; this one gives the steps' times.
+    if let Some(since) = crate::step_lines::LINES.step(crate::step_lines::now_ms()) {
+        tracing::warn!(
+            offset = format_args!("{offset:#x}"),
+            n,
+            since,
+            "stepped over the title's breakpoints since the last such line (VICTORY_STEP_OVER; at most one line a second)"
+        );
+    }
     true
 }
 
@@ -357,6 +366,9 @@ unsafe fn step_over(info: *mut EXCEPTION_POINTERS) -> bool {
 pub fn report_crashes() {
     STEP_OVER.get_or_init(|| {
         let asked = std::env::var("VICTORY_STEP_OVER").unwrap_or_default();
+        if !asked.trim().is_empty() {
+            crate::step_lines::start();
+        }
         if asked
             .split(',')
             .any(|o| o.trim().eq_ignore_ascii_case("pool"))
