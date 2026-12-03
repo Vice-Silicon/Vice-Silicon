@@ -233,6 +233,50 @@ pub fn run(
             Err(why) => println!("lookup guard   not applied: {why}"),
         }
     }
+    // The title's writers of descriptor records into its view heap (its six
+    // record stores, its 128-byte table copy, its two memcpy calls of
+    // tables) and of its data into the same memory mark the slots they
+    // write, and the heap's pages are not guarded
+    // (victory_loader::descriptor_sites, victory_gpu::port_descriptors; after
+    // lobomfz/VIctory-xmem 37bb30f96); off unless VICTORY_DESCRIPTOR_STORES
+    // asks for it. A heap is adopted only if every writer was patched.
+    #[cfg(windows)]
+    if execute && victory_gpu::port_descriptors::asked() {
+        use victory_loader::descriptor_sites::{
+            COPY_128, COPY_CALLS, DATA_SITES, Hooked, SITES, TITLE_MEMCPY, apply, apply_data,
+        };
+        let size = image.info().size_of_image as usize;
+        let marks = victory_gpu::port_descriptors::marks_address();
+        let hook =
+            victory_gpu::port_descriptors::title_copy_hook(image.base() + TITLE_MEMCPY as usize);
+        // SAFETY: the image stays mapped and nothing of it has run yet; the
+        // marks are a static and the hook a function of ours.
+        let mut done = unsafe {
+            apply(
+                image.base(),
+                size,
+                marks,
+                hook,
+                &SITES,
+                &COPY_CALLS,
+                &COPY_128,
+                TITLE_MEMCPY,
+            )
+        };
+        // SAFETY: as above.
+        done.extend(unsafe { apply_data(image.base(), size, marks, &DATA_SITES) });
+        let patched = done.iter().filter(|d| **d == Hooked::Done).count();
+        victory_gpu::port_descriptors::hooked(patched, done.len());
+        println!(
+            "descriptor stores {patched} of {} writers into the title's descriptor heap patched to mark their slots{}",
+            done.len(),
+            if patched == done.len() {
+                ""
+            } else {
+                " (not all: its heap is tracked by its pages as before)"
+            }
+        );
+    }
     // The longest step the title's clamped timers take in a
     // frame, made longer (victory_loader::time_step); off unless asked for.
     if let Some(seconds) =

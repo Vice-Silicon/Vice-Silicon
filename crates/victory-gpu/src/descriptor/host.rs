@@ -3327,6 +3327,12 @@ impl HostHeap {
         self.made.read(index).is_some_and(|key| key != 0)
     }
 
+    /// The key of the record slot `index` was made from (tests).
+    #[cfg(test)]
+    pub(crate) fn made_key(&self, index: u32) -> Option<u64> {
+        self.made.read(index)
+    }
+
     /// Whether slot `index` holds a host view of a resource.
     pub(crate) fn kept(&self, index: u32) -> bool {
         self.kept_raw.get(index as usize) != 0

@@ -576,6 +576,67 @@ pub fn patch(base: u64, list: &std::path::Path) -> (usize, usize) {
     (patched, refused)
 }
 
+/// For a patch that chains onto a split site (`descriptor_sites`): the
+/// site at `base + rva`, whose bytes were `original` (a run of 256-bit
+/// stores of the lengths `stores`), if [`patch`] made it a jump to its
+/// trampoline and the trampoline is exactly the one made from those bytes
+/// there: the address of the trampoline's last instruction, its 5-byte
+/// jump back past the site.
+///
+/// # Safety
+/// The image is mapped at `base` with `original.len()` bytes at `rva`.
+pub(crate) unsafe fn split_tail(
+    base: u64,
+    rva: u32,
+    original: &[u8],
+    stores: &[usize],
+) -> Option<u64> {
+    let site = base + u64::from(rva);
+    let total = original.len();
+    if total < 5 || stores.iter().sum::<usize>() != total {
+        return None;
+    }
+    // SAFETY: by the caller.
+    let now = unsafe { std::slice::from_raw_parts(site as *const u8, total) };
+    if now[0] != 0xe9 || now[5..].iter().any(|&b| b != 0xcc) {
+        return None;
+    }
+    let rel = i32::from_le_bytes(now[1..5].try_into().ok()?);
+    let at = (site as i64 + 5 + i64::from(rel)) as u64;
+    // Waited for (unlike `find`, for crash reports): another image's
+    // trampolines may be being placed.
+    let found = POOLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find_map(|p| p.find(at));
+    if found?
+        != (InPool::Site {
+            image: base,
+            rva,
+            into: 0,
+        })
+    {
+        return None;
+    }
+    let pieces: Vec<Piece> = stores.iter().map(|&n| Piece::Store(n)).collect();
+    let made = trampoline(base, rva, total, &pieces, original, at)?;
+    // SAFETY: a trampoline of the pool `find` named, `made.len()` bytes
+    // long if it is the one made from `original` (checked here).
+    let there = unsafe { std::slice::from_raw_parts(at as *const u8, made.len()) };
+    (there == made.as_slice()).then(|| at + made.len() as u64 - 5)
+}
+
+/// Test images patched as a real start patches them (`descriptor_sites`'s
+/// tests): `lines` as a site list.
+#[cfg(all(test, windows))]
+pub(crate) fn patch_for_test(base: u64, lines: &str) -> (usize, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("list.txt");
+    std::fs::write(&list, lines).unwrap();
+    patch(base, &list)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

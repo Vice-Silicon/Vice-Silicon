@@ -28,6 +28,9 @@ victory-gpu = { path = ".", features = ["replay-testing"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 victory-game.workspace = true
+# The title's descriptor record writers as patched, for the store hooks'
+# exactness tests (`descriptor::stores`).
+victory-loader.workspace = true
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).

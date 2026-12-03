@@ -106,6 +106,10 @@ mod mac_pressure;
 mod memory;
 pub mod object;
 pub mod pipeline;
+// The title's descriptor record writers mark their slots
+// (`VICTORY_DESCRIPTOR_STORES`, off by default).
+#[cfg(windows)]
+pub mod port_descriptors;
 pub mod pipeline_filter;
 #[cfg(windows)]
 mod placement;
