@@ -825,6 +825,7 @@ pub(crate) fn log_frame(frames: f64) {
     }
     crate::refresh_split::log(frames);
     crate::mem_census::log();
+    crate::guard_fast::log(frames);
     if flights == 0 {
         return;
     }
