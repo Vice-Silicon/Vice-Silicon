@@ -24,23 +24,39 @@ shift
 export PATH="$(brew --prefix)/opt/rustup/bin:$PATH"
 target=x86_64-pc-windows-gnullvm
 profile=dev
-profile_next=0
+next_arg=
+target_dir_arg=()
 for arg in "$@"; do
     [ "$arg" != -- ] || break
-    if [ "$profile_next" = 1 ]; then
-        profile="$arg"
-        profile_next=0
+    if [ -n "$next_arg" ]; then
+        case "$next_arg" in
+            --profile) profile="$arg" ;;
+            --target-dir) target_dir_arg=("$arg") ;;
+        esac
+        next_arg=
         continue
     fi
     case "$arg" in
         --release) profile=release ;;
-        --profile) profile_next=1 ;;
+        --profile|--target-dir) next_arg="$arg" ;;
         --profile=*) profile="${arg#--profile=}" ;;
+        --target-dir=*) target_dir_arg=("${arg#--target-dir=}") ;;
     esac
 done
-if [ "$profile_next" = 1 ]; then
-    echo "--profile needs a Cargo profile name" >&2
-    exit 2
+case "$next_arg" in
+    --profile)
+        echo "--profile needs a Cargo profile name" >&2
+        exit 2
+        ;;
+    --target-dir) target_dir_arg=("") ;;
+esac
+# Use the same directory for the DLLs, test executables and Cargo metadata.
+if (( ${#target_dir_arg} )); then
+    if [ -z "${target_dir_arg[1]}" ]; then
+        echo "--target-dir needs a directory" >&2
+        exit 2
+    fi
+    export CARGO_TARGET_DIR="${target_dir_arg[1]}"
 fi
 case "$profile" in
     dev|test) profile_dir=debug ;;
