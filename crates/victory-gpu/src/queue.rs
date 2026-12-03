@@ -156,6 +156,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
                 let waits = segment.waits();
                 held.push(this as usize, Item::Segment(segment, waits));
             }
+            if let Some(snap) = crate::list::clone_framegen_snapshot(l) {
+                crate::external::push_framegen_snapshot(snap);
+            }
         }
         account().submissions += 1;
         if crate::host::async_submit_enabled() {
@@ -1905,6 +1908,17 @@ pub(crate) fn queue_present_for_test(queue: This, show: impl FnOnce() + Send + '
     queue_present_with(queue, show);
 }
 
+/// [`queue_present_with`] for tests: captures this frame's submitted FrameGen
+/// snapshot before waiting at the bound or returning, and delivers it to `show`.
+#[cfg(all(windows, test))]
+pub(crate) fn queue_present_with_framegen_for_test(
+    queue: This,
+    show: impl FnOnce(Option<crate::external::FrameGenSnapshot>) + Send + 'static,
+) {
+    let fg_snap = crate::external::take_latest_framegen_snapshot();
+    queue_present_with(queue, move || show(fg_snap));
+}
+
 /// Tests: waits for the presents queued so far to be shown, and says
 /// whether they were (else the worker went idle with one held).
 #[cfg(all(windows, test))]
@@ -1966,12 +1980,17 @@ extern "system" fn present(
             .iter()
             .map(|p| p.iter().map(|&r| r as usize).collect())
             .collect();
+        // Capture the FrameGen snapshot published by this frame's already-
+        // submitted command lists before waiting at the async-present bound or
+        // returning to the title, so the next frame's work cannot overwrite or
+        // steal it while this present is queued.
+        let fg_snap = crate::external::take_latest_framegen_snapshot();
         queue_present_with(this, move || {
             let found: Vec<Vec<This>> = found
                 .iter()
                 .map(|p| p.iter().map(|&r| r as This).collect())
                 .collect();
-            show(planes, &found, sdr_alternate, false);
+            show(planes, &found, sdr_alternate, false, fg_snap);
             for &r in found.iter().flatten() {
                 object::release_ref(r);
             }
@@ -1997,7 +2016,16 @@ extern "system" fn present(
         let _ = (this, plane_parameters);
         (Vec::new(), false)
     };
-    show(planes, &found, sdr_alternate, true);
+    #[cfg(windows)]
+    let fg_snap = crate::external::take_latest_framegen_snapshot();
+    show(
+        planes,
+        &found,
+        sdr_alternate,
+        true,
+        #[cfg(windows)]
+        fg_snap,
+    );
     S_OK
 }
 
@@ -2059,7 +2087,13 @@ pub(crate) fn present_planes_for_test(
 /// once it `drained` the queued work, or else on the submit worker in its
 /// queue's order (`VICTORY_PRESENT_QUEUED=1`), where what queues hold then
 /// says nothing of the present and is not reported.
-fn show(planes: u32, found: &[Vec<This>], sdr_alternate: bool, drained: bool) {
+fn show(
+    planes: u32,
+    found: &[Vec<This>],
+    sdr_alternate: bool,
+    drained: bool,
+    #[cfg(windows)] fg_snap: Option<crate::external::FrameGenSnapshot>,
+) {
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(windows)]
     account_frame(frame, drained);
@@ -2145,7 +2179,7 @@ fn show(planes: u32, found: &[Vec<This>], sdr_alternate: bool, drained: bool) {
         // eviction can replace the title resource's cached copy at any time.
         let overlay_state = other.as_ref().map(|copy| copy.state.swap(COPY_SOURCE, Relaxed));
         let overlay = other.as_ref().zip(overlay_state).map(|(copy, before)| (&copy.texture, before));
-        let shown = crate::backend::HostPresent::present(host, &texture, state, overlay, frame);
+        let shown = host.present_with_framegen(&texture, state, overlay, frame, fg_snap);
         black_frame = shown.unwrap_or(false);
         if let Some((copy, before)) = other.as_ref().zip(overlay_state) {
             copy.state.store(before, Relaxed);

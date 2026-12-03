@@ -220,7 +220,9 @@ pub struct Owned(pub Handle);
 
 impl Drop for Owned {
     fn drop(&mut self) {
-        if let Some(wm) = Winemetal::get() {
+        if self.0 != 0
+            && let Some(wm) = Winemetal::get()
+        {
             // SAFETY: ours, released once.
             unsafe { (wm.NSObject_release)(self.0) };
         }
