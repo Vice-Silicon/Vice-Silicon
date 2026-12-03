@@ -874,6 +874,209 @@ fn host_textures_copy_and_barrier_roundtrip() {
 }
 
 #[test]
+fn host_volume_uint_clear_preserves_channel_bits() {
+    use crate::backend::{
+        HostExecution, HostTextures, TextureCopyLocation, TextureFootprint, TextureState,
+    };
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    let require_gpu = std::env::var_os("VICTORY_REQUIRE_GPU_TESTS").is_some();
+    let Some(host) = super::host() else {
+        assert!(!require_gpu, "volume UINT clear requires a host GPU");
+        return;
+    };
+    if let Ok(expected) = std::env::var("VICTORY_EXPECT_D3D12_BACKEND") {
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        use windows::core::{s, w};
+
+        // SAFETY: the live host has loaded d3d12.dll. Only query the export.
+        let is_metal = unsafe {
+            let module = GetModuleHandleW(w!("d3d12.dll")).expect("loaded d3d12.dll");
+            GetProcAddress(module, s!("VictoryPipelineArchiveWrite")).is_some()
+        };
+        let actual = if is_metal { "metal" } else { "system" };
+        assert_eq!(actual, expected, "volume clear D3D12 backend");
+        eprintln!("volume clear backend={actual}");
+    }
+    let _mode = super::ModeGuard::new(false, false);
+
+    const WIDTH: u32 = 32;
+    const HEIGHT: u32 = 16;
+    const DEPTH: u16 = 64;
+    const ROW_PITCH: u32 = 256;
+    let bytes = u64::from(ROW_PITCH) * u64::from(HEIGHT) * u64::from(DEPTH);
+    let make_heap = |flags| -> ID3D12DescriptorHeap {
+        // SAFETY: this is a valid one-slot CBV/SRV/UAV heap description.
+        unsafe {
+            host.device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    Flags: flags,
+                    NodeMask: 0,
+                })
+        }
+        .expect("one-slot UAV heap")
+    };
+    let cpu_heap = make_heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE);
+    let gpu_heap = make_heap(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
+    let (readback, readback_ptr) = host.readback_buffer(bytes).expect("volume readback buffer");
+
+    for (name, format, channels, expected) in [
+        (
+            "RGBA8_UNORM",
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            [0x12, 0x34, 0x56, 0x78],
+            0x7856_3412u32,
+        ),
+        (
+            "R11G11B10_FLOAT",
+            DXGI_FORMAT_R11G11B10_FLOAT,
+            [0x380, 0x3c0, 0x1c0, 0],
+            0x701e_0380,
+        ),
+    ] {
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Format: format,
+            ..Default::default()
+        };
+        // SAFETY: the live device receives the matching writable format feature structure.
+        let supported = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut support).cast(),
+                std::mem::size_of_val(&support) as u32,
+            )
+        }
+        .is_ok()
+            && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0;
+        if !supported {
+            assert!(
+                !require_gpu,
+                "{name} typed UAVs are required for volume clear"
+            );
+            continue;
+        }
+
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            Width: u64::from(WIDTH),
+            Height: HEIGHT,
+            DepthOrArraySize: DEPTH,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture3D: D3D12_TEX3D_UAV {
+                    MipSlice: 0,
+                    FirstWSlice: 0,
+                    WSize: u32::from(DEPTH),
+                },
+            },
+        };
+        let mut volume: Option<ID3D12Resource> = None;
+        // SAFETY: valid single-mip texture description, default heap, and owned out-pointer.
+        unsafe {
+            host.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                None,
+                &mut volume,
+            )
+        }
+        .expect("volume UAV resource");
+        let volume = volume.expect("volume UAV resource");
+        let list = host.new_list().expect("volume clear command list");
+        list.set_descriptor_heaps(&[&gpu_heap]);
+        // SAFETY: both live heaps hold one valid UAV. The command list is open,
+        // its shader-visible heap is bound, and the volume is in UAV state.
+        unsafe {
+            let cpu = cpu_heap.GetCPUDescriptorHandleForHeapStart();
+            host.device
+                .CreateUnorderedAccessView(&volume, None, Some(&uav), cpu);
+            host.device.CreateUnorderedAccessView(
+                &volume,
+                None,
+                Some(&uav),
+                gpu_heap.GetCPUDescriptorHandleForHeapStart(),
+            );
+            list.list.ClearUnorderedAccessViewUint(
+                gpu_heap.GetGPUDescriptorHandleForHeapStart(),
+                cpu,
+                &volume,
+                &channels,
+                &[],
+            );
+        }
+        list.texture_barrier(
+            &volume,
+            TextureState::UNORDERED_ACCESS,
+            TextureState::COPY_SOURCE,
+        );
+        let footprint = TextureFootprint {
+            offset: 0,
+            format: format.0 as u32,
+            width: WIDTH,
+            height: HEIGHT,
+            depth: u32::from(DEPTH),
+            row_pitch: ROW_PITCH,
+        };
+        list.copy_texture_region(
+            &TextureCopyLocation::PlacedFootprint {
+                resource: &readback,
+                footprint,
+            },
+            0,
+            0,
+            0,
+            &TextureCopyLocation::Subresource {
+                resource: &volume,
+                index: 0,
+            },
+            None,
+        );
+        HostCommands::close(&list);
+        host.execute(&[&list]);
+        // SAFETY: the device and mapped readback buffer are alive after GPU completion.
+        let data = unsafe {
+            host.device
+                .GetDeviceRemovedReason()
+                .expect("a live volume clear device");
+            std::slice::from_raw_parts(readback_ptr, bytes as usize)
+        };
+        let (rows, _) = data.as_chunks::<{ ROW_PITCH as usize }>();
+        for (row_index, row) in rows.iter().enumerate() {
+            let (texels, _) = row.as_chunks::<4>();
+            for (x, &texel) in texels[..WIDTH as usize].iter().enumerate() {
+                assert_eq!(
+                    u32::from_le_bytes(texel),
+                    expected,
+                    "{name} texel ({x}, {}, {})",
+                    row_index % HEIGHT as usize,
+                    row_index / HEIGHT as usize,
+                );
+            }
+        }
+        eprintln!("{name} volume UINT clear matched all packed texels");
+    }
+}
+
+#[test]
 fn host_present_rejects_unpresentable_format_without_window() {
     use crate::backend::HostPresent;
     use windows::Win32::Graphics::Direct3D12::*;
