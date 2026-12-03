@@ -2812,8 +2812,11 @@ void main() {
             eprintln!("skipped: no D3D12 device for bindless texture dependency readback");
             return;
         };
-        let _worker = crate::heap_worker::serial();
+        // The mode lock first, as every other test takes them (with the
+        // heap worker's lock first, this deadlocked against
+        // `flight1_uploads_releases_heap_worker_drain_after_fence`).
         let _mode = ModeGuard::with_prep_ranges();
+        let _worker = crate::heap_worker::serial();
         until_taken(|| bindless_texture_upload_dependency_once(host, memory, cached_walk));
     }
 
