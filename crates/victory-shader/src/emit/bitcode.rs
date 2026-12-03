@@ -443,13 +443,6 @@ impl Module {
 
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
-        if op.is_pure_int()
-            && matches!(self.types[ty.0 as usize], TypeDef::Int(_))
-            && let Some(prev) = self.find_in_block(block, ty, |prev_op| {
-                matches!(*prev_op, Op::Bin(o, x, y) if o == op && x == a && y == b)
-            })
-        {
-            return prev;
         if matches!(self.types[ty.0 as usize], TypeDef::Int(32)) {
             let av = self.int_value(a).map(|x| x as u32);
             let bv = self.int_value(b).map(|x| x as u32);
@@ -477,6 +470,14 @@ impl Module {
                 }
                 _ => {}
             }
+        }
+        if op.is_pure_int()
+            && matches!(self.types[ty.0 as usize], TypeDef::Int(_))
+            && let Some(prev) = self.find_in_block(block, ty, |prev_op| {
+                matches!(*prev_op, Op::Bin(o, x, y) if o == op && x == a && y == b)
+            })
+        {
+            return prev;
         }
         self.push(block, ty, Op::Bin(op, a, b))
     }
