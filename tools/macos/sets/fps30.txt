@@ -2,7 +2,7 @@
 # m1max set plus every switch from the first four steps of that plan, all of
 # them off by default on main. Run it against VICTORY_SET=m1max with the same
 # save and a fixed VICTORY_BENCH_OUT replay (VICTORY_BENCH_WARMUP=400), and
-# post both per-phase tables with the Mac's chip and memory on the 30 fps
+# post both per-phase tables with the Mac's chip and memory on #1121, the 30 fps
 # tracking issue. Text only, please: no game files and no screenshots.
 #
 # Direct title memory turns itself off below 32 GiB of memory, because its
