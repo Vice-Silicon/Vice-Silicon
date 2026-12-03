@@ -905,6 +905,9 @@ fn open_sorted_pages(g: &mut Held, pages: &[usize]) {
     if pages.is_empty() {
         return;
     }
+    // An opened page is no longer guarded and quiet, whichever path opens
+    // it (VICTORY_GUARD_FAST), before its protection changes.
+    unready(g, pages.iter().copied());
     let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     while i < pages.len() {
