@@ -3,8 +3,8 @@
 # Windows and runs `victory replay` under CrossOver Wine with Apple's
 # D3DMetal, in a Wine prefix of its own, never the one a title runs in.
 #   tools/macos/replay.sh <capture folder> [replay arguments]
-# Paths among the arguments (the capture, --shaders, --retranslate, --image)
-# are macOS paths; they are handed to Wine as Z: paths.
+# Absolute macOS paths are handed to Wine as Z: paths, including those
+# supplied to path options as --option=/path.
 # WINE defaults to this checkout's Wine, then the shared cache link.
 # WINEPREFIX defaults to target/wineprefix-replay. VICTORY_DIAGNOSTICS=1 runs the
 # build with the diagnostics feature (the one a recording run uses). The
@@ -38,14 +38,24 @@ export WINEPREFIX="${WINEPREFIX:-$ROOT/target/wineprefix-replay}"
 export WINEDEBUG="${WINEDEBUG:--all}"
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
 export ROSETTA_ADVERTISE_AVX=1
-# An argument that is an absolute macOS path becomes a Z: path.
+wine_path() {
+    printf 'Z:'
+    printf '%s' "$1" | tr / '\\'
+}
+options=1
 set -- replay "$@"
 n=$#
 while [ "$n" -gt 0 ]; do
     a=$1
     shift
     case "$a" in
-        /*) a="Z:$(printf '%s' "$a" | tr / '\\')" ;;
+        --) options=0 ;;
+        /*) a="$(wine_path "$a")" ;;
+        --dump=/*|--image=/*|--names=/*|--retranslate=/*|--shaders=/*|--shaders-b=/*)
+            if [ "$options" -eq 1 ]; then
+                a="${a%%=*}=$(wine_path "${a#*=}")"
+            fi
+            ;;
     esac
     set -- "$@" "$a"
     n=$((n - 1))
