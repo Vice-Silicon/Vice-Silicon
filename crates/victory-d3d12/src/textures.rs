@@ -30,6 +30,18 @@ pub(crate) fn texture(
     Ok((t, info.gpu_resource_id, mips, slices))
 }
 
+/// The full chain of a volume whose level count was left unspecified.
+pub(crate) fn auto_volume_mips(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
+    (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && desc.MipLevels == 0).then(|| {
+        desc.Width
+            .max(u64::from(desc.Height))
+            .max(u64::from(desc.DepthOrArraySize))
+            .max(1)
+            .ilog2()
+            + 1
+    })
+}
+
 /// The Metal texture a D3D12 texture description makes, its levels and
 /// its slices.
 pub(crate) fn describe(
@@ -40,11 +52,10 @@ pub(crate) fn describe(
         windows_core::Error::from(E_INVALIDARG)
     })?;
     let (w, h) = (desc.Width as u32, desc.Height.max(1));
-    let full = 32 - w.max(h).max(1).leading_zeros();
     let mips = if desc.SampleDesc.Count > 1 {
         1
     } else if desc.MipLevels == 0 {
-        full
+        auto_volume_mips(desc).unwrap_or_else(|| w.max(h).max(1).ilog2() + 1)
     } else {
         u32::from(desc.MipLevels)
     };
@@ -636,11 +647,7 @@ pub(crate) fn footprints(
         bytes: 4,
         block: 1,
     });
-    let mips = if desc.MipLevels == 0 {
-        1
-    } else {
-        u32::from(desc.MipLevels)
-    };
+    let mips = auto_volume_mips(desc).unwrap_or(u32::from(desc.MipLevels.max(1)));
     // A depth and stencil format's two planes, as D3D12 lays them out: the
     // depth's 4-byte texels (`R32_TYPELESS`), then the stencil's bytes
     // (`R8_TYPELESS`), each subresource of a plane in its own rows.

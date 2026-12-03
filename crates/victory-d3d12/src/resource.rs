@@ -12,11 +12,15 @@ pub(crate) fn committed(
 ) -> windows_core::Result<Resource> {
     if desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
         let (texture, texture_id, mips, slices) = textures::texture(gpu, desc)?;
+        let mut desc = *desc;
+        if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && desc.MipLevels == 0 {
+            desc.MipLevels = mips as u16;
+        }
         residency::add(texture);
-        let format = formats::of_resource(desc).map_or(0, |f| f.metal);
+        let format = formats::of_resource(&desc).map_or(0, |f| f.metal);
         return Ok(Resource {
             device,
-            desc: *desc,
+            desc,
             buffer: 0,
             gpu: 0,
             cpu: std::ptr::null_mut(),
@@ -129,7 +133,8 @@ pub(crate) fn allocation(gpu: &Gpu, desc: &D3D12_RESOURCE_DESC) -> Option<(u64, 
                 u32::from(desc.DepthOrArraySize.max(1))
             };
             let mut total = 0u64;
-            let n = u32::from(desc.MipLevels.max(1)) * slices;
+            let mips = textures::auto_volume_mips(desc).unwrap_or(u32::from(desc.MipLevels.max(1)));
+            let n = mips * slices;
             let null = std::ptr::null_mut;
             textures::footprints(
                 desc,
