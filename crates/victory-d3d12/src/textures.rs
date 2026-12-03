@@ -790,7 +790,13 @@ pub(crate) fn copy_region(
                     None => (0, 0, 0, f.Width, f.Height, f.Depth),
                 };
                 let block = formats::of(f.Format).map_or(1, |x| x.block);
-                let rows = h.div_ceil(block);
+                // Cropping a volume does not change the stride between its destination slices.
+                let image_height = if f.Depth > 1 && (dp > 1 || z != 0) {
+                    f.Height
+                } else {
+                    h
+                };
+                let rows = image_height.div_ceil(block);
                 Some(Cmd::TextureToBuffer {
                     src: texture,
                     level,
