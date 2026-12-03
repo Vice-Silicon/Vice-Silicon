@@ -379,22 +379,70 @@ impl Lower<'_> {
         [lo, hi]
     }
 
+    /// Whether `arrays` dedicated exchange arrays of `dwords` each fit within
+    /// the host's 32 KiB group-shared budget alongside the program's own LDS,
+    /// any rendezvous area, and the optional wave ticket.
+    fn half_scratch_fits(&self, group: u32, dwords: u32, arrays: u32) -> bool {
+        let ticket = u32::from(group > HALF && super::super::thread_ticket());
+        let Some(exchange) = arrays
+            .checked_add(self.meet_layout.stride)
+            .and_then(|n| dwords.checked_mul(n))
+        else {
+            return false;
+        };
+        self.s
+            .lds_dwords
+            .checked_add(exchange)
+            .and_then(|used| used.checked_add(ticket))
+            .is_some_and(|used| used <= GROUP_SHARED_DWORDS)
+    }
+
     /// Extra scratch for pairing a first-lane value with its activity flag.
     /// Budget it alongside the normal exchange array, rendezvous words,
     /// and the optional wave ticket. Full LDS retains the borrowed path.
     fn half_ballot_words(&mut self, group: u32, dwords: u32) -> Option<V> {
-        let ticket = u32::from(group > HALF && super::super::thread_ticket());
-        if self.s.lds_dwords + dwords * (2 + self.meet_layout.stride) + ticket > GROUP_SHARED_DWORDS
-        {
-            return None;
-        }
         if let Some(words) = self.half_ballots {
             return Some(words);
+        }
+        let arrays = 2 + u32::from(self.half_lanes.is_some());
+        if !self.half_scratch_fits(group, dwords, arrays) {
+            return None;
         }
         let arr = self.s.m.array(dwords, self.s.t.i32);
         let words = self.s.m.global("half_ballots", arr, 3);
         self.half_ballots = Some(words);
         Some(words)
+    }
+
+    /// Two extra scratch arrays (`half_ballots` and `half_lanes`) so a
+    /// convergent `Shape::Half(Op::AddH)` reduction passes its sum, ballot,
+    /// and lane `hi` value between the two barriers of one exchange.
+    fn half_reduce_words(&mut self, group: u32, dwords: u32) -> Option<(V, V)> {
+        if let (Some(ballots), Some(lanes)) = (self.half_ballots, self.half_lanes) {
+            return Some((ballots, lanes));
+        }
+        if !self.half_scratch_fits(group, dwords, 3) {
+            return None;
+        }
+        let ballots = match self.half_ballots {
+            Some(words) => words,
+            None => {
+                let arr = self.s.m.array(dwords, self.s.t.i32);
+                let words = self.s.m.global("half_ballots", arr, 3);
+                self.half_ballots = Some(words);
+                words
+            }
+        };
+        let lanes = match self.half_lanes {
+            Some(words) => words,
+            None => {
+                let arr = self.s.m.array(dwords, self.s.t.i32);
+                let words = self.s.m.global("half_lanes", arr, 3);
+                self.half_lanes = Some(words);
+                words
+            }
+        };
+        Some((ballots, lanes))
     }
 
     /// Group sync with a group-shared memory fence.
@@ -614,63 +662,103 @@ impl Lower<'_> {
             &[f, sum, signed],
         );
         // In halves, each host wave reduced its own 32 lanes. Pass those f32
-        // totals between the halves before rounding once.
-        let r = if let Some(how) = how {
-            self.reduce_across(super::super::wave::Op::AddH, r, r, false, ident, how)?
-        } else {
-            r
-        };
-        let c = self.cur;
-        let r = self.f32_to_f16(c, r);
-        let r = self.s.m.bin(c, Bin::And, r, low);
-        // Lane `hi` runs the section on the console even where it is
-        // elsewhere on the host; there it holds the identity.
+        // totals between the halves before rounding once. When convergent and
+        // dedicated scratch fits in the LDS budget, exchange the sum, ballot,
+        // and lane `hi` value together between one pair of group barriers
+        // instead of three.
         let i32t = self.s.t.i32;
-        let word = match how {
-            // Lane `hi` may be in the other host wave: both halves' ballots,
-            // as its value is read across them below.
-            Some(Partials::Exchange) => {
-                let (lo, up) = self.ballot_across_halves(on, c)?;
-                if hi < 32 { lo } else { up }
-            }
-            Some(how) => {
-                let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
-                let b = self
-                    .s
-                    .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
-                let own = self.s.m.extract(c, b, 0);
-                let zero = self.s.m.i32(0);
-                let (lo, up) = self.partials(how, 1, own, zero)?;
-                if hi < 32 { lo } else { up }
-            }
-            None => {
-                let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
-                let b = self
-                    .s
-                    .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
-                self.s.m.extract(c, b, hi / 32)
-            }
+        let grouped = if how == Some(Partials::Exchange) {
+            let group: u32 = self.s.threads.map_or(0, |t| t.iter().product());
+            let dwords = group.div_ceil(2 * HALF) * 2;
+            self.half_reduce_words(group, dwords)
+                .map(|(ballots, lanes)| (dwords, ballots, lanes))
+        } else {
+            None
+        };
+        let (r, word, at) = if let Some((dwords, ballots, lanes)) = grouped {
+            let (words, borrowed) = self.exchange_words(dwords)?;
+            let sum_bits = self.as_int(r);
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let b = self
+                .s
+                .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+            let own_ballot = self.s.m.extract(c, b, 0);
+            let index = self.s.m.i32(hi % 32);
+            let own_lane = self.read_lane(x, index);
+            let zero = self.s.m.i32(0);
+            let [[lo_sum, lo_ballot, lo_lane], [hi_sum, hi_ballot, hi_lane]] =
+                self.exchange_half_payload(
+                    [sum_bits, own_ballot, own_lane],
+                    [zero, zero, zero],
+                    [words, ballots, lanes],
+                    borrowed,
+                    c,
+                );
+            let lo_f = self.as_float(lo_sum);
+            let hi_f = self.as_float(hi_sum);
+            let sum = self.s.m.bin(c, Bin::Add, lo_f, hi_f);
+            let r = self.f32_to_f16(c, sum);
+            let r = self.s.m.bin(c, Bin::And, r, low);
+            let word = if hi < 32 { lo_ballot } else { hi_ballot };
+            let at = if hi < 32 { lo_lane } else { hi_lane };
+            (r, word, at)
+        } else {
+            let r = if let Some(how) = how {
+                self.reduce_across(super::super::wave::Op::AddH, r, r, false, ident, how)?
+            } else {
+                r
+            };
+            let c = self.cur;
+            let r = self.f32_to_f16(c, r);
+            let r = self.s.m.bin(c, Bin::And, r, low);
+            // Lane `hi` runs the section on the console even where it is
+            // elsewhere on the host; there it holds the identity.
+            let word = match how {
+                // Lane `hi` may be in the other host wave: both halves' ballots,
+                // as its value is read across them below.
+                Some(Partials::Exchange) => {
+                    let (lo, up) = self.ballot_across_halves(on, c)?;
+                    if hi < 32 { lo } else { up }
+                }
+                Some(how) => {
+                    let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                    let b = self
+                        .s
+                        .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+                    let own = self.s.m.extract(c, b, 0);
+                    let zero = self.s.m.i32(0);
+                    let (lo, up) = self.partials(how, 1, own, zero)?;
+                    if hi < 32 { lo } else { up }
+                }
+                None => {
+                    let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                    let b = self
+                        .s
+                        .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+                    self.s.m.extract(c, b, hi / 32)
+                }
+            };
+            let lane = self.s.m.i32(hi);
+            let at = match how {
+                Some(Partials::Exchange) => self.read_lane_across(x, lane)?,
+                // Each half reads the lane with that index in it, and the lane's
+                // own half gives the value.
+                Some(how) => {
+                    let index = self.s.m.i32(hi % 32);
+                    let own = self.read_lane(x, index);
+                    let zero = self.s.m.i32(0);
+                    let (lo, up) = self.partials(how, 2, own, zero)?;
+                    if hi < 32 { lo } else { up }
+                }
+                None => self.read_lane(x, lane),
+            };
+            (r, word, at)
         };
         let c = self.cur;
         let (sh, one, z) = (self.s.m.i32(hi % 32), self.s.m.i32(1), self.s.m.i32(0));
         let bit = self.s.m.bin(c, Bin::LShr, word, sh);
         let bit = self.s.m.bin(c, Bin::And, bit, one);
         let there = self.s.m.cmp(c, pred::NE, bit, z);
-        let lane = self.s.m.i32(hi);
-        let at = match how {
-            Some(Partials::Exchange) => self.read_lane_across(x, lane)?,
-            // Each half reads the lane with that index in it, and the lane's
-            // own half gives the value.
-            Some(how) => {
-                let index = self.s.m.i32(hi % 32);
-                let own = self.read_lane(x, index);
-                let zero = self.s.m.i32(0);
-                let (lo, up) = self.partials(how, 2, own, zero)?;
-                if hi < 32 { lo } else { up }
-            }
-            None => self.read_lane(x, lane),
-        };
-        let c = self.cur;
         let top = self.s.m.select(c, there, at, id);
         let high = self.s.m.i32(0xFFFF_0000);
         let top = self.s.m.bin(c, Bin::And, top, high);
