@@ -86,3 +86,9 @@ runs/
 *.log
 *.zip
 .DS_Store
+
+target/
+runs/
+*.log
+*.zip
+.DS_Store
