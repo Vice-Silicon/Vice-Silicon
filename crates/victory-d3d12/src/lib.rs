@@ -470,6 +470,7 @@ pub(crate) enum Cmd {
     },
     /// Resource barriers; `aliasing` where one of them is an aliasing
     /// barrier (two resources in the same memory).
+    DiscardAttachment(ID3D12Resource),
     Barrier {
         aliasing: bool,
     },
@@ -734,6 +735,37 @@ pub unsafe extern "system" fn D3D12SerializeRootSignature(
     };
     // SAFETY: a valid description; the caller's out-pointers.
     unsafe { D3D12SerializeVersionedRootSignature(&versioned, blob, error) }
+}
+
+/// Reads a serialized root signature for a D3D12 client.
+///
+/// # Safety
+/// When non-null, `data` points to `size` readable bytes, `riid` points to
+/// a valid interface ID, and `out` points to writable storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn D3D12CreateRootSignatureDeserializer(
+    data: *const u8,
+    size: usize,
+    riid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: by the caller.
+    unsafe { out.write(std::ptr::null_mut()) };
+    if data.is_null() || size == 0 || size > isize::MAX as usize || riid.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: by the caller; the parsed description owns its storage.
+    let Some(parsed) = root::parse(unsafe { std::slice::from_raw_parts(data, size) }) else {
+        return E_INVALIDARG;
+    };
+    let deserializer: ID3D12RootSignatureDeserializer = root::Deserializer::new(parsed).into();
+    match hand_out(deserializer, riid, out) {
+        Ok(()) => S_OK,
+        Err(error) => error.code(),
+    }
 }
 
 /// `D3D12GetDebugInterface`: no debug layer.

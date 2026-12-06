@@ -36,9 +36,8 @@
 //!   2/3 on Series S. More pixels rendered than the console's (2560x1440 on
 //!   Series X) need the title's render target pool and its shared target
 //!   pages made larger ([`crate::target_pool`]). The fork also changes
-//!   FidelityFX's scale (`VICTORY_FFX_SCALE`), but it is left out here: at
-//!   0.5 on Series S FidelityFX's jitter phase count came back 0 and the
-//!   title divided by it (+0x28f03e8).
+//!   FidelityFX's scale too, through the same `VICTORY_RENDER_SCALE`
+//!   switch. Keep the divide clamp installed when changing the scale.
 //! - **Upscaler.** `VICTORY_UPSCALER=<kind>` makes the picker return
 //!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
 // Ported from avatarmanz/VIctory-7900XTX (crates/victory-loader/src/resolution.rs,
@@ -160,7 +159,7 @@ pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
 }
 
 /// `VICTORY_RENDER_SCALE=<s>`, 0.5 to 1.0 (0.5: half the output's width and
-/// height): the title's own upscaler's scale (Series X; 2/3 without it).
+/// height), applied before rendering and before MetalFX receives the image.
 /// Tested at 1.0 (run res-4); below 2/3 the title's largest render size
 /// (+0x94, max(2/3, scale)) stays at 2/3. `None` if unset or out of range
 /// (said why).
@@ -200,21 +199,21 @@ pub fn asked_upscaler() -> Option<u32> {
 /// size (the largest mode when the title's own is left, which the settings
 /// carry) times the scale of the upscaler it picks, truncated as the title
 /// does. Its own upscaler (6) renders at 2/3 or `own`, never below 2/3;
-/// FidelityFX (7) at 1.0 on Series X and 2/3 on Series S. Without
+/// FidelityFX (7) uses the requested scale, or 1.0 on Series X and 2/3 on Series S. Without
 /// `upscaler` Series X picks its own; Series S picks by a flag of the
 /// title's, so the larger of the two is given.
 pub fn render_size(
     output: Asked,
     upscaler: Option<u32>,
-    own: Option<f32>,
+    requested: Option<f32>,
     series_s: bool,
 ) -> (u32, u32) {
     let (w, h) = match output {
         Asked::Size(size) => size,
         Asked::Title => MODES[MODES.len() - 1],
     };
-    let own = own.unwrap_or(2.0 / 3.0).max(2.0 / 3.0);
-    let ffx = if series_s { 2.0 / 3.0 } else { 1.0 };
+    let own = requested.unwrap_or(2.0 / 3.0).max(2.0 / 3.0);
+    let ffx = requested.unwrap_or(if series_s { 2.0 / 3.0 } else { 1.0 });
     let scale = match upscaler {
         Some(7) => ffx,
         Some(_) => own,
@@ -283,6 +282,27 @@ pub const OWN_SCALE: Site = Site {
     what: "the title's own upscaler's render scale",
     bytes: &[0xc7, 0x81, 0x90, 0x00, 0x00, 0x00, 0xab, 0xaa, 0x2a, 0x3f],
 };
+
+/// The FidelityFX size callback selects a scale by the console flag,
+/// then multiplies both dimensions by xmm0. The flag is stored before
+/// this site, and eax is overwritten by the first size conversion after it.
+pub const FFX_SCALE: Site = Site {
+    at: 0x28ef6a4,
+    what: "FidelityFX input render scale",
+    bytes: &[
+        0x84, 0xc0, 0x75, 0x0a, 0xc5, 0xfa, 0x10, 0x05, 0x28, 0x78, 0x6d, 0x03,
+        0xeb, 0x08, 0xc5, 0xfa, 0x10, 0x05, 0xa2, 0xe2, 0x86, 0x03,
+    ],
+};
+
+#[cfg(any(windows, test))]
+fn ffx_scale_code(scale: f32) -> Vec<u8> {
+    let mut code = vec![0xb8]; // mov eax, imm32
+    code.extend(scale.to_le_bytes());
+    code.extend([0xc5, 0xf9, 0x6e, 0xc0]); // vmovd xmm0, eax
+    code.resize(FFX_SCALE.bytes.len(), 0x90);
+    code
+}
 
 /// The upscaler's `divl 0x10c(%rdi)` (a round-robin distributor's divisor),
 /// +0x28f03e8. When the resolution patch shrinks the output the divisor can
@@ -488,9 +508,6 @@ pub unsafe fn apply_asked(base: usize, size: usize, series_s: bool) {
         }
         asked.push((group, format!("{w}x{h}")));
     }
-    if let Some(s) = own {
-        asked.push((vec![(&OWN_SCALE, own_scale_code(s))], format!("{s}")));
-    }
     if let Some(kind) = upscaler {
         asked.push((
             vec![(&PICKER, picker_code(kind))],
@@ -506,10 +523,33 @@ pub unsafe fn apply_asked(base: usize, size: usize, series_s: bool) {
         ],
         "div-by-zero clamp".into(),
     ));
+    // The smaller FidelityFX input and the divide clamp are a single
+    // change on supported builds. A mismatch leaves the stock size intact.
+    let mut applied_scale = None;
+    if let Some(scale) = own {
+        let clamp = &mut asked.last_mut().expect("divide clamp").0;
+        if upscaler != Some(7) {
+            clamp.push((&OWN_SCALE, own_scale_code(scale)));
+        }
+        if upscaler != Some(6) {
+            clamp.push((&FFX_SCALE, ffx_scale_code(scale)));
+        }
+        asked.last_mut().unwrap().1 = format!("render scale {scale} with divide-by-zero clamp");
+    }
     for (group, value) in asked {
         let parts: Vec<(&Site, &[u8])> = group.iter().map(|(s, c)| (*s, c.as_slice())).collect();
         // SAFETY: the caller's promise.
         let done = unsafe { write_together(base, size, &parts) };
+        if group.iter().any(|(site, _)| site.at == FFX_SCALE.at || site.at == OWN_SCALE.at) {
+            if matches!(done, Patched::Done) {
+                applied_scale = own;
+            } else {
+                // The requested render size was refused. The stock scale
+                // still needs the clamp when the output size was changed.
+                let clamp = unsafe { write_together(base, size, &parts[..2]) };
+                println!("resolution: stock scale divide-by-zero clamp: {clamp:?}");
+            }
+        }
         for (site, _) in &parts {
             let offset = format!("{:#x}", site.at);
             match done {
@@ -532,7 +572,7 @@ pub unsafe fn apply_asked(base: usize, size: usize, series_s: bool) {
     // More pixels rendered than the console's need a larger render target
     // pool (a 3840x2160 render stopped at the title's out-of-memory
     // breakpoint).
-    let render = render_size(output, upscaler, own, series_s);
+    let render = render_size(output, upscaler, applied_scale, series_s);
     // SAFETY: the caller's promise.
     unsafe { crate::target_pool::apply_asked(base, size, series_s, render) };
 }
@@ -563,6 +603,12 @@ mod tests {
         // FidelityFX: 1.0 on Series X, 2/3 on Series S.
         assert_eq!(render_size(four_k, Some(7), None, false), (3840, 2160));
         assert_eq!(render_size(four_k, Some(7), None, true), (2560, 1440));
+        let hd = Asked::Size((1920, 1080));
+        assert_eq!(render_size(hd, Some(7), Some(0.5), true), (960, 540));
+        assert_eq!(render_size(hd, Some(7), Some(2.0 / 3.0), true), (1280, 720));
+        let code = ffx_scale_code(0.5);
+        assert_eq!(&code[..9], &[0xb8, 0, 0, 0, 0x3f, 0xc5, 0xf9, 0x6e, 0xc0]);
+        assert_eq!(code.len(), FFX_SCALE.bytes.len());
         // The title's own upscaler: 2/3, the switch's above it, never below.
         assert_eq!(render_size(four_k, None, None, false), (2560, 1440));
         assert_eq!(render_size(four_k, Some(6), Some(1.0), false), (3840, 2160));

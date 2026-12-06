@@ -1090,6 +1090,9 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
         startvertexlocation: u32,
         startinstancelocation: u32,
     ) {
+        if vertexcountperinstance == 0 || instancecount == 0 {
+            return;
+        }
         self.push(Cmd::Draw {
             vertices: vertexcountperinstance,
             instances: instancecount,
@@ -1105,6 +1108,9 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
         basevertexlocation: i32,
         startinstancelocation: u32,
     ) {
+        if indexcountperinstance == 0 || instancecount == 0 {
+            return;
+        }
         self.push(Cmd::DrawIndexed {
             indices: indexcountperinstance,
             instances: instancecount,
@@ -1114,6 +1120,9 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
         });
     }
     fn Dispatch(&self, threadgroupcountx: u32, threadgroupcounty: u32, threadgroupcountz: u32) {
+        if [threadgroupcountx, threadgroupcounty, threadgroupcountz].contains(&0) {
+            return;
+        }
         self.push(Cmd::Dispatch([
             threadgroupcountx,
             threadgroupcounty,
@@ -1589,7 +1598,13 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
         presource: windows_core::Ref<ID3D12Resource>,
         pregion: *const D3D12_DISCARD_REGION,
     ) {
-        stub("ID3D12GraphicsCommandList::DiscardResource");
+        // Only a null region guarantees that all subresources were discarded.
+        if pregion.is_null()
+            && let Some(resource) = presource.as_ref()
+            && resource::of(Some(resource)).is_some_and(|r| r.texture != 0)
+        {
+            self.push(Cmd::DiscardAttachment(resource.clone()));
+        }
     }
     fn BeginQuery(
         &self,
@@ -1810,6 +1825,9 @@ impl ID3D12GraphicsCommandList5_Impl for List_Impl {
 
 impl ID3D12GraphicsCommandList6_Impl for List_Impl {
     fn DispatchMesh(&self, threadgroupcountx: u32, threadgroupcounty: u32, threadgroupcountz: u32) {
+        if [threadgroupcountx, threadgroupcounty, threadgroupcountz].contains(&0) {
+            return;
+        }
         self.push(Cmd::DispatchMesh([
             threadgroupcountx,
             threadgroupcounty,

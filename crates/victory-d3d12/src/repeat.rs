@@ -425,6 +425,11 @@ fn hashes(cmd: &Cmd) -> (usize, u64, u64) {
             }
             8
         }
+        Cmd::DiscardAttachment(resource) => {
+            both(&mut whole, &mut shape, 29);
+            both(&mut whole, &mut shape, resource.as_raw() as u64);
+            10
+        }
         Cmd::Barrier { aliasing } => {
             both(&mut whole, &mut shape, 26 | u64::from(*aliasing) << 8);
             10

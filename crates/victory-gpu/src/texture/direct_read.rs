@@ -1,5 +1,5 @@
-//! Copies tracked texture spans to owned scratch memory under Wine.
-//! A fault on the source returns to the mapped-read path.
+//! Copies memory under Wine with recovery for source faults and opt-in
+//! recovery for destination faults during writeback.
 
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{
@@ -17,9 +17,11 @@ std::arch::global_asm!(
     .def victory_texture_direct_read; .scl 2; .type 32; .endef
     .p2align 4
 # Win64 leaf function. RCX is the destination, RDX the source, R8 the size.
-# The fault handler can redirect a source read to the failure return because
+# R9D tells the recovery handler whether destination faults are expected.
+# The fault handler can redirect a fault to the failure return because
 # the function leaves the stack pointer and nonvolatile registers alone.
 victory_texture_direct_read:
+    movl %r9d, %r10d
     cmpq $64, %r8
     jb .Ltail
 .Lcopy:
@@ -58,7 +60,7 @@ victory_texture_direct_read_failed:
 );
 
 unsafe extern "system" {
-    fn victory_texture_direct_read(dst: *mut u8, src: *const u8, bytes: usize) -> i32;
+    fn victory_texture_direct_read(dst: *mut u8, src: *const u8, bytes: usize, recover_write: u32) -> i32;
     // Recovery address in the same leaf function, entered only by the handler.
     fn victory_texture_direct_read_failed();
 }
@@ -66,7 +68,7 @@ unsafe extern "system" {
 fn installed() -> bool {
     static INSTALLED: OnceLock<bool> = OnceLock::new();
     *INSTALLED.get_or_init(|| {
-        // SAFETY: the handler only recovers reads that fault in this leaf function.
+        // SAFETY: the handler only recovers supported faults in this leaf function.
         let handler = unsafe { AddVectoredExceptionHandler(1, Some(on_read_fault)) };
         !handler.is_null()
     })
@@ -84,12 +86,17 @@ unsafe extern "system" fn on_read_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
             EXCEPTION_ACCESS_VIOLATION | EXCEPTION_IN_PAGE_ERROR | EXCEPTION_GUARD_PAGE
         )
         || record.NumberParameters < 2
-        || record.ExceptionInformation[0] != 0
     {
         return EXCEPTION_CONTINUE_SEARCH;
     }
+    // SAFETY: Windows supplies the writable context for this exception.
+    let context = unsafe { &mut *(*info).ContextRecord };
+    let access = record.ExceptionInformation[0];
+    if access != 0 && !(access == 1 && context.R10 == 1) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     // SAFETY: the faulting leaf function still has its entry stack pointer.
-    unsafe { (*(*info).ContextRecord).Rip = failed as u64 };
+    context.Rip = failed as u64;
     EXCEPTION_CONTINUE_EXECUTION
 }
 
@@ -109,6 +116,57 @@ fn enabled() -> bool {
 }
 
 const MIN_BYTES: usize = 64 << 10;
+
+/// Tries the guarded read into a host buffer.
+///
+/// # Safety
+/// The destination must be writable for `len` bytes, disjoint from the
+/// source, and available for the caller to overwrite even after a fault.
+pub(crate) unsafe fn try_buffer_copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if len < MIN_BYTES
+        || !*ENABLED.get_or_init(|| {
+            let on = crate::switch::on("VICTORY_BUFFER_DIRECT_READ")
+                && crate::under_wine()
+                && installed();
+            if on {
+                tracing::info!("host buffer refreshes can use guarded direct reads");
+            }
+            on
+        })
+    {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    if crate::copystat::mode() != 0 {
+        return false;
+    }
+    // SAFETY: the caller owns the destination and the handler recovers source faults.
+    unsafe { victory_texture_direct_read(dst, src, len, 0) != 0 }
+}
+
+/// Tries a writeback into a title range whose write guards are already open.
+///
+/// # Safety
+/// The source must be readable for `len` bytes and disjoint from the
+/// destination. The caller must hold the title write scope until fallback
+/// completes, including when a fault causes a partial write.
+pub(crate) unsafe fn try_writeback(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_DIRECT_WRITEBACK")
+            && crate::under_wine()
+            && installed();
+        if on {
+            tracing::info!("host buffer writeback can use guarded direct writes");
+        }
+        on
+    }) {
+        return false;
+    }
+    // SAFETY: the caller owns the source and the handler recovers destination faults.
+    unsafe { victory_texture_direct_read(dst, src, len, 1) != 0 }
+}
 
 pub(super) fn copy(dst: &mut [u8], src: *const u8) {
     let use_direct = dst.len() >= MIN_BYTES && enabled();
@@ -144,7 +202,7 @@ fn try_copy(dst: &mut [u8], src: *const u8) -> bool {
 fn guarded_copy(dst: &mut [u8], src: *const u8) -> bool {
     // SAFETY: scratch and title memory are disjoint. The installed handler
     // recovers source read faults, and the function writes only within dst.
-    unsafe { victory_texture_direct_read(dst.as_mut_ptr(), src, dst.len()) != 0 }
+    unsafe { victory_texture_direct_read(dst.as_mut_ptr(), src, dst.len(), 0) != 0 }
 }
 
 #[cfg(test)]
@@ -203,6 +261,13 @@ mod tests {
         assert_eq!(crate::host::copy_mapped_fallbacks(), fallbacks + 1);
         assert!(dst[..MIN_BYTES].iter().all(|&byte| byte == 0x35));
         assert!(dst[MIN_BYTES..].iter().all(|&byte| byte == 0));
+        dst.fill(0x42);
+        // SAFETY: the handler is installed, the source is a distinct
+        // allocation, and the final destination page remains inaccessible.
+        assert_eq!(unsafe { victory_texture_direct_read(source, dst.as_ptr(), SIZE, 1) }, 0);
+        // SAFETY: the first MIN_BYTES of the allocation remain readable.
+        let written = unsafe { std::slice::from_raw_parts(source, MIN_BYTES) };
+        assert!(written.iter().all(|&byte| byte == 0x42));
         // SAFETY: release the allocation from VirtualAlloc.
         assert_ne!(unsafe { VirtualFree(source.cast(), 0, MEM_RELEASE) }, 0);
     }

@@ -44,7 +44,7 @@ use crate::object::This;
 use windows::core::Interface;
 
 #[cfg(target_arch = "x86_64")]
-mod direct_read;
+pub(crate) mod direct_read;
 
 macro_rules! once {
     ($($arg:tt)*) => {{
@@ -329,6 +329,118 @@ static BUFFERS: Mutex<Buffers> = Mutex::new(Buffers {
 const KEPT_BYTES: u64 = 64 << 20;
 const KEPT_BYTES_MAX: u64 = 256 << 20;
 
+// Optional shared budget for idle GPU upload buffers. Flight-owned buffers
+// remain protected by the submission slot's existing lifetime rules.
+fn idle_staging_budget() -> Option<u64> {
+    static BYTES: OnceLock<Option<u64>> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_IDLE_STAGING_MB")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .and_then(|mb| mb.checked_mul(1 << 20))
+    })
+}
+
+// Outstanding pool allocations include both reusable and flight-owned buffers.
+static STAGING_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STAGING_PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STAGING_DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn staging_budget() -> Option<u64> {
+    static BYTES: OnceLock<Option<u64>> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_STAGING_MB")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|&mb| mb > 0)
+            .and_then(|mb| mb.checked_mul(1 << 20))
+    })
+}
+
+fn reserve_staging(bytes: u64, cap: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Ok(previous) = STAGING_BYTES.fetch_update(Relaxed, Relaxed, |used| {
+        used.checked_add(bytes).filter(|&total| total <= cap)
+    }) else {
+        return false;
+    };
+    STAGING_PEAK.fetch_max(previous + bytes, Relaxed);
+    true
+}
+
+/// Reserved bytes, peak reservation, budget, and deferrals since the last report.
+pub(crate) fn staging_stats() -> Option<(u64, u64, u64, u64)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    Some((
+        STAGING_BYTES.load(Relaxed),
+        STAGING_PEAK.load(Relaxed),
+        staging_budget()?,
+        STAGING_DEFERRED.swap(0, Relaxed),
+    ))
+}
+
+fn release_staging(bytes: u64) {
+    if staging_budget().is_some() {
+        STAGING_BYTES.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn reserve_staging_reclaim(bytes: u64, cap: u64, mut reclaim: impl FnMut() -> bool) -> bool {
+    if bytes > cap {
+        return false;
+    }
+    loop {
+        if reserve_staging(bytes, cap) {
+            return true;
+        }
+        if !reclaim() {
+            return false;
+        }
+    }
+}
+
+fn reclaim_idle_staging(can_lock_chunks: bool) -> bool {
+    let buffer = {
+        let mut pool = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+        let buffer = pool.free.pop_front();
+        if let Some((bytes, _, _)) = &buffer {
+            pool.free_bytes -= bytes;
+        }
+        buffer
+    };
+    if let Some((bytes, buffer, _)) = buffer {
+        drop(buffer);
+        release_staging(bytes);
+        return true;
+    }
+    if can_lock_chunks {
+        let chunk = CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).free.pop();
+        if let Some((buffer, _)) = chunk {
+            drop(buffer);
+            release_staging(CHUNK);
+            return true;
+        }
+    }
+    false
+}
+
+fn new_staging_buffer(bytes: u64, can_lock_chunks: bool) -> Option<(ID3D12Resource, *mut u8)> {
+    let host = host()?;
+    if staging_budget().is_some_and(|cap| {
+        !reserve_staging_reclaim(bytes, cap, || reclaim_idle_staging(can_lock_chunks))
+    }) {
+        // Preparation must return before its uploads can be submitted.
+        // The texture refresh path retries a deferred upload.
+        STAGING_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    }
+    let buffer = host.upload_buffer(bytes);
+    if buffer.is_none() {
+        release_staging(bytes);
+    }
+    buffer
+}
+
 /// Called before a submission's uploads: the buffers of the last one are
 /// free again (the oldest dropped past what any submission needed lately,
 /// `KEPT_BYTES` to `KEPT_BYTES_MAX`), and so are its chunks, of which the
@@ -355,7 +467,12 @@ pub(crate) fn recycle_slot(slot: usize) {
     let freed = big.trim(now);
     drop(big);
     drop(freed);
-    {
+    let budget = match (idle_staging_budget(), staging_budget()) {
+        (Some(idle), Some(total)) => Some(idle.min(total / 2)),
+        (None, Some(total)) => Some(total / 2),
+        (idle, None) => idle,
+    };
+    let idle_chunk_bytes = {
         let mut c = CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
         let c = &mut *c;
         if let Some(cur) = c.current.take() {
@@ -363,43 +480,80 @@ pub(crate) fn recycle_slot(slot: usize) {
             c.used = 0;
         }
         let needed = c.in_use[slot].len();
-        let kept = c.lately.begin(now, needed).min(CHUNKS_KEPT);
+        let chunk_cap = budget.map_or(CHUNKS_KEPT, |bytes| {
+            (bytes / CHUNK).min(CHUNKS_KEPT as u64) as usize
+        });
+        let kept = c.lately.begin(now, needed).min(chunk_cap);
         c.free.append(&mut c.in_use[slot]);
+        let released = c.free.len().saturating_sub(kept) as u64 * CHUNK;
         c.free.truncate(kept);
-    }
+        release_staging(released);
+        c.free.len() as u64 * CHUNK
+    };
     let mut b = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
     let b = &mut *b;
     let needed: u64 = b.in_use[slot].iter().map(|e| e.0).sum();
     let kept = (b.lately.begin(now, needed as usize) as u64).clamp(KEPT_BYTES, KEPT_BYTES_MAX);
+    let kept = budget.map_or(kept, |bytes| kept.min(bytes.saturating_sub(idle_chunk_bytes)));
     for e in b.in_use[slot].drain(..) {
         b.free_bytes += e.0;
         b.free.push_back(e);
     }
     while b.free_bytes > kept
-        && let Some((n, ..)) = b.free.pop_front()
+        && let Some((n, buffer, _)) = b.free.pop_front()
     {
         b.free_bytes -= n;
+        drop(buffer);
+        release_staging(n);
     }
 }
 
-/// A free staging buffer of `size` bytes, or a new one.
-/// Sizes are taken in powers of two (at least 64 KiB), so a buffer serves
-/// textures of other sizes too: a new shot's textures came in new sizes and
-/// made buffers 10 % of the submitting thread (run evict5).
+// Use smaller allocation classes in memory-constrained runs. These buffers
+// are reused only after their existing flight slot has been recycled.
+fn staging_class(size: u64, compact: bool) -> Option<u64> {
+    if compact {
+        size.max(1 << 16).checked_next_multiple_of(4 << 20)
+    } else {
+        size.max(1 << 16).checked_next_power_of_two()
+    }
+}
+
+fn staging_reuse_index(
+    classes: impl Iterator<Item = u64>,
+    class: u64,
+    compact: bool,
+) -> Option<usize> {
+    let next_class = class.saturating_add(4 << 20);
+    let mut larger = None;
+    for (i, bytes) in classes.enumerate() {
+        if bytes == class {
+            return Some(i);
+        }
+        if compact && bytes == next_class && larger.is_none() {
+            larger = Some(i);
+        }
+    }
+    larger
+}
+
+/// A free staging buffer in the requested size class, or a new one.
 fn staging_buffer(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let slot = ACTIVE_SLOT.load(std::sync::atomic::Ordering::Acquire)
         % crate::host::MAX_FLIGHTS_CAP;
-    let class = size.max(1 << 16).next_power_of_two();
+    let compact = idle_staging_budget().is_some();
+    let class = staging_class(size, compact)?;
     let taken = {
         let mut b = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
-        let i = b.free.iter().position(|e| e.0 == class);
-        i.and_then(|i| b.free.remove(i)).inspect(|_| b.free_bytes -= class)
+        let classes = b.free.iter().map(|e| e.0);
+        staging_reuse_index(classes, class, compact)
+            .and_then(|i| b.free.remove(i))
+            .inspect(|e| b.free_bytes -= e.0)
     };
     // Made without the pool's lock (refreshes run on several threads).
     let e = match taken {
         Some(e) => e,
         None => {
-            let (buffer, data) = host()?.upload_buffer(class)?;
+            let (buffer, data) = new_staging_buffer(class, true)?;
             crate::host::name(&buffer, || "texture staging".into());
             (class, buffer, data as usize)
         }
@@ -467,7 +621,7 @@ fn staging_space(size: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
         let next = match c.free.pop() {
             Some(chunk) => chunk,
             None => {
-                let (buffer, data) = host()?.upload_buffer(CHUNK)?;
+                let (buffer, data) = new_staging_buffer(CHUNK, false)?;
                 crate::host::name(&buffer, || "texture staging chunk".into());
                 (buffer, data as usize)
             }
@@ -527,6 +681,18 @@ pub(crate) fn flags_title_written(flags: u32) -> bool {
 /// Copies [`alias_copy`] recorded since the last frame-rate line.
 pub(crate) static ALIAS_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+fn alias_direct_copy(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    a.Format == b.Format
+        && a.Dimension == b.Dimension
+        && a.Width == b.Width
+        && a.Height == b.Height
+        && a.DepthOrArraySize == b.DepthOrArraySize
+        && a.MipLevels == b.MipLevels
+        && a.SampleDesc.Count == 1
+        && b.SampleDesc.Count == 1
+        && !(a.Flags | b.Flags).contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+}
+
 /// Records, once per list, the copy of `from`'s host texture into `to`'s:
 /// two title textures at one memory that cannot share a host texture
 /// (`resource::alias_source`: block-compressed against plain formats of
@@ -567,6 +733,21 @@ pub(crate) fn alias_copy(list: &HostList, from: This, to: This) -> bool {
             u32::from(d.MipLevels) * u32::from(d.DepthOrArraySize).max(1)
         }
     };
+    fn sub(r: &ID3D12Resource, i: u32) -> TextureCopyLocation<'_, ID3D12Resource> {
+        TextureCopyLocation::Subresource {
+            resource: r,
+            index: i,
+        }
+    }
+    if alias_direct_copy(&da, &db) {
+        crate::texture::host_writes(list, to);
+        crate::list::ensure_state(list, to, COPY_DEST);
+        for i in 0..count(&da) {
+            list.copy_texture_region(&sub(&b, i), 0, 0, 0, &sub(&a, i), None);
+        }
+        ALIAS_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
     let footprints = |d: &D3D12_RESOURCE_DESC, n: u32| {
         let mut f = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n as usize];
         let mut rows = vec![0u32; n as usize];
@@ -578,8 +759,9 @@ pub(crate) fn alias_copy(list: &HostList, from: This, to: This) -> bool {
         }
         (f, rows, total)
     };
-    let (fa, ra, total) = footprints(&da, count(&da));
-    let (fb, rb, _) = footprints(&db, count(&db));
+    let (count_a, count_b) = (count(&da), count(&db));
+    let (fa, ra, total_a) = footprints(&da, count_a);
+    let (fb, rb, total_b) = footprints(&db, count_b);
     // Subresources in order while both have the same bytes there (mips of
     // a block-compressed texture past its last whole block do not).
     let n = (0..fa.len().min(fb.len()))
@@ -590,22 +772,35 @@ pub(crate) fn alias_copy(list: &HostList, from: This, to: This) -> bool {
         .count() as u32;
     if n == 0 {
         once!(?da, ?db, "an aliased texture not copied: its layouts differ on the host");
+        list.forget_alias_source(&b, &a);
         return false;
     }
-    let Some(buffer) = host.default_buffer(total) else { return false };
-    list.keep(&buffer);
+    let prefix_bytes = |d: &D3D12_RESOURCE_DESC, count, full| {
+        if n == count {
+            return full;
+        }
+        let mut bytes = u64::MAX;
+        // SAFETY: only the single total-size output is requested.
+        unsafe {
+            host.device.GetCopyableFootprints(d, 0, n, 0, None, None, None, Some(&mut bytes));
+        }
+        bytes
+    };
+    let total = prefix_bytes(&da, count_a, total_a).max(prefix_bytes(&db, count_b, total_b));
+    if total == 0 || total == u64::MAX {
+        list.forget_alias_source(&b, &a);
+        return false;
+    }
+    let Some(buffer) = list.alias_scratch(total) else {
+        list.forget_alias_source(&b, &a);
+        return false;
+    };
     crate::texture::host_writes(list, to);
     crate::list::ensure_state(list, to, COPY_DEST);
     fn place(r: &ID3D12Resource, f: D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> TextureCopyLocation<'_, ID3D12Resource> {
         TextureCopyLocation::PlacedFootprint {
             resource: r,
             footprint: host_footprint(f),
-        }
-    }
-    fn sub(r: &ID3D12Resource, i: u32) -> TextureCopyLocation<'_, ID3D12Resource> {
-        TextureCopyLocation::Subresource {
-            resource: r,
-            index: i,
         }
     }
     for i in 0..n {
@@ -629,6 +824,7 @@ pub(crate) fn alias_copy(list: &HostList, from: This, to: This) -> bool {
             None,
         );
     }
+    list.buffer_barrier(&buffer, BufferState::CopySource, BufferState::CopyDest);
     ALIAS_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static LOGGED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
     let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1165,6 +1361,15 @@ impl Staging {
         {
             return (0, None);
         }
+        let detile = |staging: &Self, bytes: &[u8], subresources: &[Sub]| {
+            let upload = detile(staging, bytes, subresources);
+            if upload.is_none() {
+                // The next submission can retry even within this frame.
+                self.checked_frame
+                    .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+            }
+            upload
+        };
         let all = || {
             (0..self.footprints.len() as u32)
                 .map(|i| (i, None))
@@ -1812,12 +2017,19 @@ fn read_tracked_spans(
         zeroed += zeros;
     };
     if coalesce {
-        let mut merged = crate::ranges::Ranges::new();
-        for (a, b) in spans {
-            merged.insert(a, b, 0);
-        }
-        for (a, b) in merged.iter() {
-            read_span(a, b);
+        let mut sorted: Vec<_> = spans.into_iter().filter(|&(a, b)| a < b).collect();
+        sorted.sort_unstable();
+        if let Some((&(first_start, first_end), rest)) = sorted.split_first() {
+            let (mut start, mut end) = (first_start, first_end);
+            for &(next_start, next_end) in rest {
+                if next_start <= end {
+                    end = end.max(next_end);
+                } else {
+                    read_span(start, end);
+                    (start, end) = (next_start, next_end);
+                }
+            }
+            read_span(start, end);
         }
     } else {
         let mut done = Vec::new();
@@ -2032,6 +2244,27 @@ pub(crate) mod tests {
     use super::*;
 
     mod compact_upload;
+
+    #[test]
+    #[ignore = "run alone with VICTORY_TEXTURE_STAGING_MB=64 and a Metal-capable Wine"]
+    fn staging_cap_defers_until_a_slot_recycles() {
+        assert_eq!(staging_stats(), Some((0, 0, 2 * CHUNK, 0)));
+        let first = staging_space(CHUNK).expect("first staging chunk");
+        let second = staging_space(CHUNK).expect("second staging chunk");
+        assert_ne!(first.0.as_raw(), second.0.as_raw());
+        assert!(staging_space(CHUNK).is_none());
+        assert_eq!(staging_stats(), Some((2 * CHUNK, 2 * CHUNK, 2 * CHUNK, 1)));
+
+        // The test never submits GPU work, so both reservations are idle.
+        drop((first, second));
+        recycle_slot(0);
+        let _retried = staging_space(CHUNK).expect("retry after recycling");
+        let (reserved, peak, cap, deferred) = staging_stats().unwrap();
+        assert!((CHUNK..=cap).contains(&reserved));
+        assert_eq!(peak, cap);
+        assert_eq!(deferred, 0);
+    }
+
 
     pub(crate) fn untracked_bytes(staging: &Staging) -> Vec<(usize, usize)> {
         let start = staging.memory as usize;

@@ -34,6 +34,21 @@ pub(crate) const COMPUTE_BUDGET: Duration = Duration::from_secs(10);
 /// or being made: a backstop should a pipeline never be started.
 pub(crate) const COMPUTE_WAIT_MAX: Duration = Duration::from_secs(120);
 
+/// Give a cold pipeline extra time during explicit prewarm runs. Keep the
+/// normal ten-second limit and the overall queued-plus-build backstop.
+#[cfg(windows)]
+pub(crate) fn compute_pipeline_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("VICTORY_COMPUTE_PIPELINE_BUDGET")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|secs| *secs > 0)
+            .map(|secs| Duration::from_secs(secs).min(COMPUTE_WAIT_MAX))
+            .unwrap_or(COMPUTE_BUDGET)
+    })
+}
+
 /// How often a waiting compute dispatch looks at whether its pipeline has
 /// been in the making for longer than [`COMPUTE_BUDGET`].
 const COMPUTE_WAIT_SLICE: Duration = Duration::from_millis(50);
@@ -218,7 +233,7 @@ impl WaitBudgets {
     pub(crate) fn new() -> Self {
         Self::with_frame_window(
             GRAPHICS_BUDGET,
-            COMPUTE_BUDGET,
+            compute_pipeline_budget(),
             compute_frame_window(),
             COMPUTE_WAIT_MAX,
         )

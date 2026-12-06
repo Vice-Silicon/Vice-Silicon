@@ -1,0 +1,8 @@
+# Relative to the capture window. Keys keep the keyboard-backed controller
+# connected, whereas the first nonzero replay stick activates a different pad.
+{"from":0,"to":19,"keys":["W"]}
+{"from":20,"to":39,"keys":["D"]}
+{"from":40,"to":59,"keys":["S"]}
+{"from":60,"to":79,"keys":["A"]}
+{"from":80,"to":99,"keys":["L"]}
+{"from":100,"to":119,"keys":["J"]}

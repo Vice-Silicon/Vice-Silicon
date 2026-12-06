@@ -80,3 +80,9 @@ Thumbs.db
 # Private notes, kept out of the repository
 AGENTS.md
 HANDOFF.md
+
+target/
+runs/
+*.log
+*.zip
+.DS_Store

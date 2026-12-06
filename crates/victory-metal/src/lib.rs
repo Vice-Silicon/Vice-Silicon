@@ -607,17 +607,14 @@ impl Winemetal {
         bytes: &[u8],
         function: &std::ffi::CStr,
     ) -> Result<Handle, &'static str> {
-        // SAFETY: winemetal calls; `bytes` and `function` outlive them.
+        let library = self.library(device, bytes)?;
+        // SAFETY: the library is retained; the returned function owns its
+        // reference independently of the temporary autoreleased objects.
         unsafe {
-            let data = (self.DispatchData_alloc_init)(bytes.as_ptr() as u64, bytes.len() as u64);
-            let mut error = 0;
-            let library = (self.MTLDevice_newLibrary)(device, data, &mut error);
-            (self.NSObject_release)(data);
-            if library == 0 {
-                return Err("the metallib was refused");
-            }
+            let pool = (self.NSAutoreleasePool_alloc_init)();
             let f = (self.MTLLibrary_newFunction)(library, function.as_ptr());
             (self.NSObject_release)(library);
+            (self.NSObject_release)(pool);
             if f == 0 {
                 Err("no such function in the metallib")
             } else {
@@ -628,12 +625,15 @@ impl Winemetal {
 
     /// The Metal library of the metallib `bytes`, retained.
     pub fn library(&self, device: Handle, bytes: &[u8]) -> Result<Handle, &'static str> {
-        // SAFETY: winemetal calls; `bytes` outlives them.
+        // SAFETY: winemetal calls; `bytes` outlives them. The pool keeps
+        // temporary objects and any error until the call returns.
         unsafe {
+            let pool = (self.NSAutoreleasePool_alloc_init)();
             let data = (self.DispatchData_alloc_init)(bytes.as_ptr() as u64, bytes.len() as u64);
             let mut error = 0;
             let library = (self.MTLDevice_newLibrary)(device, data, &mut error);
             (self.NSObject_release)(data);
+            (self.NSObject_release)(pool);
             if library == 0 {
                 Err("the metallib was refused")
             } else {
@@ -665,10 +665,13 @@ impl Winemetal {
         function: &std::ffi::CStr,
     ) -> Result<Handle, &'static str> {
         // SAFETY: winemetal calls on the caller's live device and library;
-        // `function` outlives them.
+        // `function` outlives them. The returned pipeline is retained
+        // independently of the temporary objects in the pool.
         unsafe {
+            let pool = (self.NSAutoreleasePool_alloc_init)();
             let f = (self.MTLLibrary_newFunction)(library, function.as_ptr());
             if f == 0 {
+                (self.NSObject_release)(pool);
                 return Err("no such function in the library");
             }
             let info = ComputePipelineInfo {
@@ -686,6 +689,7 @@ impl Winemetal {
             let mut error = 0;
             let pso = (self.MTLDevice_newComputePipelineState)(device, &info, &mut error);
             (self.NSObject_release)(f);
+            (self.NSObject_release)(pool);
             if pso == 0 {
                 Err("the compute pipeline was refused")
             } else {

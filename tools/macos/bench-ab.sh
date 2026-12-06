@@ -18,7 +18,13 @@
 # zerocopy set needs series-s); the title's default, series-x, without it.
 #
 # Then: cargo xtask bench-compare <out dir> --frames <measured frames>
+# --jail runs the same installed Direct Metal build twice with isolated saves
+# and prewarmed cache clones. See --jail --help for its inputs.
 set -eu
+if [ "${1:-}" = --jail ]; then
+    shift
+    exec python3 "$(dirname "$0")/bench/jail-run.py" "$@"
+fi
 caller="$PWD"
 cd "$(dirname "$0")/../.."
 root="$PWD"

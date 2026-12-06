@@ -167,6 +167,12 @@ pub(crate) fn batched() -> bool {
     *ON.get_or_init(|| lean_level() >= 2 && !sync() && !profile())
 }
 
+/// Reuse an identical compute pipeline within a single bridge call.
+pub(crate) fn reuse_compute_pso() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_D3D12_REUSE_COMPUTE_PSO").map_or(true, |v| v == "1"))
+}
+
 /// Commands an encoder's chain takes before they go to Metal ([`batched`]).
 pub(crate) const BATCHED: usize = 1024;
 
@@ -195,8 +201,10 @@ fn copy_encoders_merge() -> bool {
     *MERGE.get_or_init(|| {
         !sync()
             && !profile()
-            && std::env::var("VICTORY_D3D12_COPY_ENCODERS")
-                .is_ok_and(|v| v.split(',').any(|w| w == "merge"))
+            && std::env::var("VICTORY_D3D12_COPY_ENCODERS").map_or_else(
+                |_| order::mode() == order::Mode::Chain,
+                |v| v.split(',').any(|w| w == "merge"),
+            )
     })
 }
 
@@ -254,12 +262,7 @@ pub(crate) enum Open {
         dispatches: u32,
     },
     Render(draw::Pass),
-    /// With what its copies read and wrote.
-    Blit {
-        encoder: Handle,
-        reads: Vec<order::Span>,
-        writes: Vec<order::Span>,
-    },
+    Blit { encoder: Handle },
 }
 
 /// The command buffer being encoded and its open encoder, for one
@@ -269,6 +272,8 @@ pub(crate) struct Batch {
     pool: Handle,
     cmdbuf: Handle,
     pub open: Open,
+    /// Whole texture discarded before the next graphics command in this list.
+    pub discard_attachment: Option<Handle>,
     /// Memory of the command buffer's argument buffers and draw parameters.
     pub arena: draw::Arena,
     /// Objects released once the command buffer is done.
@@ -297,6 +302,8 @@ pub(crate) struct Batch {
     /// converter's heap and argument buffer indices (`bind`), none known
     /// after a kernel of ours set its own.
     pub compute_bound: [Option<(Handle, u64)>; 3],
+    /// Pipeline and threadgroup size in the pending bridge call.
+    pub compute_pso: Option<(Handle, [u64; 3])>,
     /// Where [`batched`]: dispatches not yet given to the open compute
     /// encoder ([`Batch::flush_compute`]).
     pub compute_pending: cmds::Cmds,
@@ -308,6 +315,9 @@ pub(crate) struct Batch {
     /// Where [`batched`]: blit commands (including wait/update fences) kept
     /// for the open blit encoder ([`Batch::flush_blit`]).
     pub blit_pending: cmds::Cmds,
+    // Reused after each blit encoder ends; the spans themselves are local to it.
+    blit_reads: Vec<order::Span>,
+    blit_writes: Vec<order::Span>,
     /// Reusable buffer of fence handles to wait on when opening an encoder.
     waits_scratch: Vec<Handle>,
     /// Cached `draw::Bound` allocation reused across render passes.
@@ -323,6 +333,9 @@ pub(crate) struct Batch {
     detail: bool,
     failure: Option<(CommandBufferStatus, String)>,
     started: Instant,
+    slot_wait: Duration,
+    pub(crate) inline_pso: Duration,
+    other_wait: Duration,
     /// The queue (its address) and the submission's number, for the stall
     /// report.
     queue: usize,
@@ -359,19 +372,26 @@ impl Batch {
             args: [None; 2],
             indirect_params: [None; 3],
             compute_bound: [None; 3],
+            compute_pso: None,
             compute_pending: cmds::Cmds::default(),
             compute_scratch: cmds::Cmds::default(),
             render_pending: cmds::Cmds::default(),
             render_scratch: cmds::Cmds::default(),
             blit_pending: cmds::Cmds::default(),
+            blit_reads: Vec::new(),
+            blit_writes: Vec::new(),
             waits_scratch: Vec::new(),
             bound_pool: None,
+            discard_attachment: None,
             generation: 1,
             update: 0,
             timed: None,
             detail: false,
             failure: None,
             started: Instant::now(),
+            slot_wait: Duration::ZERO,
+            inline_pso: Duration::ZERO,
+            other_wait: Duration::ZERO,
             queue,
             submission,
             _holding: holding,
@@ -384,6 +404,7 @@ impl Batch {
             let _t = prof::time(prof::P::CommandBuffer);
             let (wm, msc) = (self.gpu.wm, debug::msc(self.gpu));
             phase(Phase::CommandBuffer);
+            self.slot_wait += wait_for_command_buffer_slot();
             // SAFETY: winemetal calls on our queue; the command buffer comes
             // back autoreleased and is retained until it is done.
             unsafe {
@@ -427,6 +448,7 @@ impl Batch {
         let encoder = self.compute_for_dispatch();
         let before = self.dispatch_in_encoder();
         self.compute_bound = [None; 3];
+        self.compute_pso = None;
         if self.batching_encoders() {
             encode(&mut self.compute_pending, before);
             if self.compute_pending.len() >= BATCHED {
@@ -477,6 +499,7 @@ impl Batch {
         }
         add(S::ComputeEncoders, 1);
         self.compute_bound = [None; 3];
+        self.compute_pso = None;
         self.open = Open::Compute {
             encoder,
             dispatches: 0,
@@ -545,11 +568,14 @@ impl Batch {
         let wm = self.gpu.wm;
         let each = copy_encoder_each() || sync() || profile();
         let can_join = !each
-            && matches!(&self.open, Open::Blit { reads: r, writes: w, .. }
-            if !order::depends(&reads, &writes, r, w));
+            && matches!(self.open, Open::Blit { .. })
+            && !order::depends(&reads, &writes, &self.blit_reads, &self.blit_writes);
         // Behind copies since the last barrier that it depends on, which
         // may run beside the work after them (`order`).
-        let (conflicts, noted) = if can_join {
+        let track_siblings = order::mode() == order::Mode::D3d12;
+        let (conflicts, noted) = if !track_siblings {
+            (false, false)
+        } else if can_join {
             let conflicts = order::order().try_join_copy(reads, writes);
             (conflicts, !conflicts)
         } else {
@@ -581,24 +607,14 @@ impl Batch {
                 self.notes.push(label);
             }
             add(S::BlitEncoders, 1);
-            self.open = Open::Blit {
-                encoder,
-                reads: Vec::new(),
-                writes: Vec::new(),
-            };
+            self.open = Open::Blit { encoder };
         }
-        let Open::Blit {
-            encoder,
-            reads: r,
-            writes: w,
-        } = &mut self.open
-        else {
+        let Open::Blit { encoder } = self.open else {
             return;
         };
-        r.push(reads);
-        w.push(writes);
-        let encoder = *encoder;
-        if !noted {
+        order::record_span(&mut self.blit_reads, reads);
+        order::record_span(&mut self.blit_writes, writes);
+        if track_siblings && !noted {
             order::order().note_copy(reads, writes);
         }
         if let Some(m) = debug::msc(self.gpu) {
@@ -682,8 +698,11 @@ impl Batch {
     /// everything before them (`order`).
     pub(crate) fn barrier(&mut self, aliasing: bool) {
         add(S::Barriers, 1);
-        let blit_stays = !aliasing && copy_encoders_merge();
-        self.order_barrier(blit_stays);
+        if aliasing {
+            self.full_barrier();
+        } else {
+            self.order_barrier(copy_encoders_merge());
+        }
     }
 
     /// A barrier in the order of encoders; an open blit encoder stays open
@@ -691,6 +710,12 @@ impl Batch {
     fn order_barrier(&mut self, blit_stays: bool) {
         let blit = matches!(self.open, Open::Blit { .. });
         let can_keep = !blit || blit_stays;
+        if order::mode() == order::Mode::Chain && can_keep {
+            if blit {
+                add(S::BlitsKept, 1);
+            }
+            return;
+        }
         if order::order().barrier_if_kept(can_keep) {
             self.end();
             order::order().barrier();
@@ -721,8 +746,14 @@ impl Batch {
     /// A command list starts: with encoders ordered as D3D12 orders them, it
     /// waits for everything before it (as at a barrier).
     pub(crate) fn list_start(&mut self) {
-        if order::mode() == order::Mode::D3d12 {
-            self.order_barrier(false);
+        match order::mode() {
+            order::Mode::D3d12 => self.order_barrier(false),
+            order::Mode::Chain if concurrent_dispatches() && matches!(self.open, Open::Compute { .. }) => {
+                // The new list's dispatch cannot race the previous list
+                // even when both are encoded in the same concurrent encoder.
+                self.helper_wrote = true;
+            }
+            _ => {}
         }
     }
 
@@ -794,6 +825,7 @@ impl Batch {
             unsafe { (self.gpu.wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head) };
         }
         self.compute_pending.clear();
+        self.compute_pso = None;
     }
 
     /// Gives the open blit encoder `encoder` the blit commands kept for it
@@ -919,7 +951,9 @@ impl Batch {
                 // SAFETY: winemetal call on our open encoder.
                 unsafe { (wm.MTLCommandEncoder_endEncoding)(encoder) };
             }
-            Open::Blit { encoder, .. } => {
+            Open::Blit { encoder } => {
+                self.blit_reads.clear();
+                self.blit_writes.clear();
                 if f != 0 {
                     self.blit_pending.push(CmdFence {
                         base: CmdBase::new(blit::UPDATE_FENCE),
@@ -1039,7 +1073,9 @@ impl Batch {
         if sync() || fence(self.gpu) == 0 {
             let waited = Instant::now();
             let failure = finish(self.gpu, done, !self.detail);
-            add(S::WaitUs, waited.elapsed().as_micros() as u64);
+            let elapsed = waited.elapsed();
+            self.other_wait += elapsed;
+            add(S::WaitUs, elapsed.as_micros() as u64);
             if self.detail {
                 self.failure = failure;
             }
@@ -1054,7 +1090,9 @@ impl Batch {
         let started = Instant::now();
         self.commit();
         phase(Phase::Draining);
+        let idle = Instant::now();
         wait_idle();
+        self.other_wait += idle.elapsed();
         phase(Phase::Encoding);
         let (n, us) = match why {
             Drain::Counted => (S::DrainsCounted, S::DrainCountedUs),
@@ -1106,7 +1144,12 @@ impl Drop for Batch {
         self.commit_as(true);
         // SAFETY: the pool this batch pushed, popped once, on its thread.
         unsafe { (self.gpu.wm.NSObject_release)(self.pool) };
-        add(S::EncodeUs, self.started.elapsed().as_micros() as u64);
+        let elapsed = self.started.elapsed();
+        let encode = elapsed.saturating_sub(self.slot_wait + self.inline_pso + self.other_wait);
+        add(S::EncodeUs, elapsed.as_micros() as u64);
+        add(S::EncodeRemainderNs, encode.as_nanos() as u64);
+        add(S::SlotWaitNs, self.slot_wait.as_nanos() as u64);
+        add(S::InlinePsoNs, self.inline_pso.as_nanos() as u64);
     }
 }
 
@@ -1233,6 +1276,29 @@ pub(crate) fn signal(queue: usize, fence: &ID3D12Fence, value: u64) -> windows_c
 
 /// The most command buffers in flight at once since the last line.
 static IN_FLIGHT_MAX: AtomicU64 = AtomicU64::new(0);
+
+/// Optional backpressure during streaming bursts. Completion runs on its
+/// own thread and does not need the encoding lock.
+fn wait_for_command_buffer_slot() -> Duration {
+    static LIMIT: OnceLock<Option<u64>> = OnceLock::new();
+    let Some(limit) = *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_D3D12_MAX_IN_FLIGHT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&v| v > 0)
+    }) else {
+        return Duration::ZERO;
+    };
+    let mut p = pending();
+    if p.in_flight < limit {
+        return Duration::ZERO;
+    }
+    let started = Instant::now();
+    while p.in_flight >= limit {
+        p = FINISHED.wait(p).unwrap_or_else(|e| e.into_inner());
+    }
+    started.elapsed()
+}
 
 /// Waits until every command buffer committed so far is done.
 pub(crate) fn wait_idle() {
@@ -1685,6 +1751,9 @@ pub(crate) enum S {
     DrainsClear,
     DrainClearUs,
     EncodeUs,
+    EncodeRemainderNs,
+    SlotWaitNs,
+    InlinePsoNs,
     WaitUs,
     DrawCompiles,
     DrawCompileUs,
@@ -1804,7 +1873,7 @@ pub(crate) fn report() {
         "victory-d3d12: per {unit} ({presents} presents in {secs:.1} s): {:.1} submissions of {:.1} lists, \
          {:.1} command buffers (at most {} in flight), encoders {:.1} render {:.1} compute {:.1} blit; \
          {:.0} draws, {:.0} dispatches, {:.0} copies, {:.1} recorded Metal work; indirect {:.0} on the GPU ({:.1} calls counted there, {:.1} of geometry pipelines), {:.0} read on the CPU; \
-         ms: in ExecuteCommandLists {:.1}, GPU busy {:.1} (command buffers end to end {:.1}); CPU waits \
+         ms: in ExecuteCommandLists {:.1} (slot wait {:.2}, inline PSO {:.2}, remaining encoding {:.2}), GPU busy {:.1} (command buffers end to end {:.1}); CPU waits \
          for the GPU: {}; pipelines made at a draw {:.1} ({:.1} ms), made {:.1} ({:.1} ms: conversions {:.1}, \
          Metal functions {:.1}, Metal pipeline states {:.1}), shaders converted \
          {:.1} and read from the cache {:.1}; {} failed{patched}{buffers}",
@@ -1824,6 +1893,9 @@ pub(crate) fn report() {
         n(S::GeometryGroups),
         n(S::IndirectCpu),
         ms(S::EncodeUs, 1e3),
+        ms(S::SlotWaitNs, 1e6),
+        ms(S::InlinePsoNs, 1e6),
+        ms(S::EncodeRemainderNs, 1e6),
         ms(S::GpuBusyNs, 1e6),
         ms(S::GpuSumNs, 1e6),
         if waits.is_empty() {

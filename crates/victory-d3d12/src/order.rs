@@ -63,14 +63,16 @@ pub(crate) fn mode() -> Mode {
 
 /// Whether a copy's hazards with the copies before it are told by the
 /// bytes and texels they touch (`VICTORY_D3D12_COPY_ENCODERS=regions`, or
-/// `merge`), rather than by the Metal buffer or texture alone: copies into
+/// `merge`, also the default in chain mode), rather than by the Metal buffer or texture alone: copies into
 /// a texture's mips and slices, or into a buffer's separate ranges, then
 /// share a blit encoder.
 pub(crate) fn copy_regions() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("VICTORY_D3D12_COPY_ENCODERS")
-            .is_ok_and(|v| v.split(',').any(|w| w == "regions" || w == "merge"))
+        std::env::var("VICTORY_D3D12_COPY_ENCODERS").map_or_else(
+            |_| mode() == Mode::Chain,
+            |v| v.split(',').any(|w| w == "regions" || w == "merge"),
+        )
     })
 }
 
@@ -142,6 +144,26 @@ impl Span {
             return false;
         }
         (0..3).all(|i| self.lo[i] < o.hi[i] && o.lo[i] < self.hi[i])
+    }
+}
+
+/// Extends a contiguous run without covering any previously untouched texels.
+pub(crate) fn record_span(spans: &mut Vec<Span>, span: Span) {
+    if span.handle == 0 {
+        return;
+    }
+    if let Some(last) = spans.last_mut()
+        && last.handle == span.handle
+        && last.sub == span.sub
+        && last.lo[1..] == span.lo[1..]
+        && last.hi[1..] == span.hi[1..]
+        && last.lo[0] <= span.hi[0]
+        && span.lo[0] <= last.hi[0]
+    {
+        last.lo[0] = last.lo[0].min(span.lo[0]);
+        last.hi[0] = last.hi[0].max(span.hi[0]);
+    } else {
+        spans.push(span);
     }
 }
 

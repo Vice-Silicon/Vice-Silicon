@@ -172,7 +172,16 @@ pub(crate) fn step_and_cap(
     st: &Structured,
     need_step: bool,
 ) -> (Vec<bool>, Vec<bool>, Set<Value>) {
-    step_and_cap_with(p, st, &st.exits, &Set::default(), need_step)
+    step_and_cap_for_group(p, st, need_step, true)
+}
+
+pub(super) fn step_and_cap_for_group(
+    p: &Program,
+    st: &Structured,
+    need_step: bool,
+    single_console_wave: bool,
+) -> (Vec<bool>, Vec<bool>, Set<Value>) {
+    step_and_cap_with(p, st, &st.exits, &Set::default(), need_step, single_console_wave)
 }
 
 /// [`step_and_cap`] evaluated over `exits` (either `st.exits` or exits after
@@ -187,7 +196,11 @@ pub(crate) fn step_and_cap_with(
     exits: &[LaneExit],
     uniform_branches: &Set<usize>,
     need_step: bool,
+    single_console_wave: bool,
 ) -> (Vec<bool>, Vec<bool>, Set<Value>) {
+    // A literal EXEC vote is wave-uniform, which implies group uniformity
+    // only when the guest group occupies one console wave.
+    let literal_group_uniform = st.literal && single_console_wave;
     let n = p.blocks.len();
     // Reverse postorder ranks, as lowering numbers them: a Jump to a block at
     // or before the jump is a back edge.
@@ -294,7 +307,7 @@ pub(crate) fn step_and_cap_with(
                 .iter()
                 .all(|a| match *a {
                     Atom::Uniform(v) => alike.contains(&v),
-                    Atom::Any(_) => st.literal,
+                    Atom::Any(_) => literal_group_uniform,
                     _ => false,
                 })
     };
@@ -316,7 +329,7 @@ pub(crate) fn step_and_cap_with(
         }))
         .collect();
     let tracked = |v| {
-        st.literal
+        literal_group_uniform
             && (st.masks.contains_key(&v)
                 || st.highs.contains_key(&v)
                 || st.scc_votes.contains_key(&v))
@@ -535,7 +548,7 @@ pub(crate) fn step_and_cap_with(
                 let from_scalar = inst.reads.iter().all(|&(r, v)| {
                     scalar(r) && (!mask(r) || tracked(v) || scratch(v)) && alike.contains(&v)
                 });
-                let lane_read = st.literal
+                let lane_read = literal_group_uniform
                     && step[b]
                     && match name {
                         "v_readfirstlane_b32" => true,
@@ -723,7 +736,7 @@ pub(crate) fn in_step_with(
     exits: &[LaneExit],
     uniform_branches: &Set<usize>,
 ) -> Vec<bool> {
-    step_and_cap_with(p, st, exits, uniform_branches, true).0
+    step_and_cap_with(p, st, exits, uniform_branches, true, true).0
 }
 
 /// Per block, whether each lane of the group runs it exactly once: no cycle
@@ -755,4 +768,32 @@ pub(crate) fn once_per_lane(p: &Program) -> Vec<bool> {
             !reach(b, false, None)[b] && !ends_around
         })
         .collect()
+}
+
+#[cfg(test)]
+mod group_uniform_tests {
+    use super::*;
+
+    #[test]
+    fn literal_exec_branch_is_not_uniform_across_multiple_console_waves() {
+        let code: Vec<_> = [
+            0x7D86_00A8u32, // v_cmp_le_u32 vcc, 40, v0
+            0xBE94_246A,    // s_and_saveexec_b64 s[20:21], vcc
+            0xBF88_0001,    // s_cbranch_execz done
+            0x7E06_0280,    // v_mov_b32 v3, 0
+            0xBF81_0000,    // done: s_endpgm
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        let program = crate::ir::build(&code, true, 4).unwrap();
+        let literal = crate::structure::split_literal(&program).unwrap();
+        let LaneExit::Branch { not_taken, .. } = literal.exits[0] else {
+            panic!("expected a guest EXEC branch");
+        };
+        let single = step_and_cap_for_group(&program, &literal, true, true).0;
+        let multiple = step_and_cap_for_group(&program, &literal, true, false).0;
+        assert!(single[not_taken]);
+        assert!(!multiple[not_taken]);
+    }
 }

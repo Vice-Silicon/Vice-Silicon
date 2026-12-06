@@ -201,7 +201,8 @@ fn lower_halves(
 /// leave where the program can (`emit::Options::thread_limits`). With
 /// `limits` the program goes through the translation's own entry, where
 /// `literal` retries a refusal in whole-wave halves; without, `literal`
-/// takes a 64-thread wave64 program straight to the whole-wave translation.
+/// takes a single-wave compute group spanning both host halves straight to
+/// the whole-wave translation.
 pub(super) fn lower_halves_limited(
     native: &NativeProgram,
     host_wave32: bool,
@@ -241,7 +242,7 @@ pub(super) fn lower_halves_limited(
         StageIo::Cs(cs) => cs.threads.iter().product::<u32>(),
         _ => 0,
     };
-    if literal && !limits && threads == 64 {
+    if literal && !limits && (33..=64).contains(&threads) {
         lower::lower_literal(&parts, None, false)
     } else {
         lower::lower_limited(&parts, None, false, literal, limits)
@@ -2525,10 +2526,9 @@ fn literal_wave64_recovers_refusals_in_exactly_one_wave() {
         }
     }
     let words = literal_lane_reads(false);
-    for threads in [48, 96, 128] {
+    for threads in [96, 128] {
         let n = native(&words, true, threads, 0);
-        // The retry is limited to 64 threads: other sizes translate as the
-        // per-lane translation does, or are refused as it refuses them.
+        // More than one console wave still takes the per-lane path.
         let plain = lower_halves(&n, true, true, false).map(|_| ());
         let retried = lower_halves(&n, true, true, true).map(|_| ());
         assert_eq!(
@@ -2648,6 +2648,13 @@ fn literal_wave64_programs_match_the_console_on_every_gpu() {
         let failed = differences_in(true, &words, 64, 1, &want, lds, true, true);
         assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
+}
+
+#[test]
+fn literal_wave64_partial_upper_half_matches_reference() {
+    let want: Vec<_> = (0..48).map(|lane| if lane >= 40 { 40 } else { 0 }).collect();
+    let failed = differences_in(true, &literal_lane_reads(true), 48, 1, &want, 0, true, true);
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
 /// A number kept in VCC_HI on its way into a scalar load's offset: the

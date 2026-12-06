@@ -461,7 +461,43 @@ pub struct HostShader {
     pub half_views: Vec<(u8, u32)>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UniformWave64Dispatch {
+    pub logical_group_size: [u32; 3],
+    pub logical_total: u32,
+    pub physical_threads_per_group: u32,
+}
+
+impl UniformWave64Dispatch {
+    fn new(logical_group_size: [u32; 3]) -> Option<Self> {
+        let logical_total = logical_group_size.into_iter().try_fold(1u32, u32::checked_mul)?;
+        if !(1..=1024).contains(&logical_total) {
+            return None;
+        }
+        Some(Self {
+            logical_group_size,
+            logical_total,
+            physical_threads_per_group: logical_total.next_multiple_of(64),
+        })
+    }
+}
+
 impl HostShader {
+    /// Proposed dispatch layout for the uniform Wave64 scheduler. The current
+    /// DXIL still uses the dimensions in PSV0 for its actual dispatch.
+    pub fn uniform_wave64_dispatch(&self) -> Option<UniformWave64Dispatch> {
+        if self.stage != HwStage::Cs {
+            return None;
+        }
+        let container = Container::parse(&self.dxil).ok()?;
+        let psv = container.part(FourCC::PSV0)?.data;
+        let read = |offset| crate::dxbc::u32_at(psv, offset).ok();
+        if read(0)? < 48 {
+            return None;
+        }
+        UniformWave64Dispatch::new([read(40)?, read(44)?, read(48)?])
+    }
+
     /// Size of the user-data buffer the shader declares, in dwords (a
     /// multiple of 4; 0 when it reads none). Root constants must cover it.
     pub fn user_data_dwords(&self) -> u32 {
@@ -946,6 +982,21 @@ fn pixel_input_reads(dxil: &[u8]) -> Result<lower::KeptOutputs, ShaderError> {
 /// shader container, without write marks.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     translate_with(container, Options::default())
+}
+
+/// Declared guest LDS bytes for the first compute program in a console container.
+pub fn guest_compute_lds_bytes(container: &[u8]) -> Result<Option<u32>, ShaderError> {
+    let container = Container::parse(container)?;
+    let program = container
+        .part(FourCC::DXIL)
+        .or(container.part(FourCC::ACCC))
+        .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    Ok(crate::native_programs(program.data)?.into_iter().find_map(|program| {
+        match program.io {
+            crate::native::StageIo::Cs(compute) => Some(compute.lds_bytes()),
+            _ => None,
+        }
+    }))
 }
 
 /// [`translate`] made as `options` say.

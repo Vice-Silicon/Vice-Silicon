@@ -48,6 +48,8 @@ mod retry;
 mod root_views;
 mod thread_limits;
 mod typed_raw;
+#[allow(dead_code)] // The padded dispatch path does not yet consume the reconstructed IDs.
+mod uniform_wave64;
 #[cfg(test)]
 use barriers::split_wave_barriers;
 use barriers::{in_step, split_wave_barriers_with_step, step_and_cap};
@@ -57,6 +59,7 @@ pub(crate) use mesh::{KeptOutputs, idle_clip, plan_layout};
 use mesh::prune_signature;
 pub(crate) use meet::MeetSite;
 use super::bitcode::Rmw;
+use uniform_wave64::{RegisterBridge, UniformWave64};
 use packed::packed_half;
 use round_mode::round16;
 pub(super) use round_mode::round16_after;
@@ -438,6 +441,7 @@ struct Lower<'a> {
     pred: predicate::PredicatePlan,
     /// Per-lane active predicate for each IR block under predication.
     block_active: Vec<Option<V>>,
+    use_uniform_wave64: bool,
     /// Per-lane active predicate for each predicated CFG edge `(from, to)`.
     pred_edge_active: Map<(usize, usize), V>,
     /// Outer active predicate saved before entering a lockstep loop header.
@@ -905,7 +909,7 @@ impl<'a> Lower<'a> {
             let one_wave_lds = (x.narrow_waves || x.st.literal) && one_wave && group > 32 && s.lds_dwords > 0;
             let step_plan = if x.st.literal {
                 // Whole-wave control flow keeps its own branches.
-                predicate::PredicatePlan::empty(in_step(p, x.st))
+                predicate::PredicatePlan::empty(barriers::step_and_cap_for_group(p, x.st, true, one_wave).0)
             } else if x.native.wave64
                 && group > 32
                 && (x.host_wave32 || one_wave_lds)
@@ -1008,7 +1012,12 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        let (step, cap_escaped, group_scalars) = step_and_cap(p, x.st, halves);
+        let single_console_wave = s.threads.is_none_or(|t| t.iter().product::<u32>() <= 64);
+        let (step, cap_escaped, group_scalars) = if x.st.literal {
+            barriers::step_and_cap_for_group(p, x.st, halves, single_console_wave)
+        } else {
+            step_and_cap(p, x.st, halves)
+        };
         let one_host_wave = s.threads.is_some_and(|t| t.iter().product::<u32>() <= 32);
         let meet = (halves && !one_host_wave && x.halves_rendezvous)
             .then(|| meet::meet_regions(p, x.st, &step, x.halves_first_meet, x.halves_wide_meet));
@@ -1075,6 +1084,7 @@ impl<'a> Lower<'a> {
             },
             pred,
             block_active: vec![None; p.blocks.len()],
+            use_uniform_wave64: false,
             pred_edge_active: Map::default(),
             loop_outer_active: Map::default(),
             loop_act_phis: Vec::new(),
@@ -1645,9 +1655,11 @@ impl<'a> Lower<'a> {
         }
         self.cur = self.s.entry;
         self.level = self.s.entry;
-        if self.x.st.literal && order.iter().any(|&b| !self.step[b]) {
+        if self.x.st.literal
+            && let Some(&b) = order.iter().find(|&&b| !self.step[b])
+        {
             return Err(unsupported(
-                0,
+                p.blocks[b].offset,
                 "literal wave64 halves without uniform group control flow",
             ));
         }
@@ -1749,6 +1761,430 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        self.finish()
+    }
+
+    /// Emit the flat Wave64 loop only for instructions whose EXEC and
+    /// cross-block state this path can represent.
+    fn run_uniform_wave64(mut self) -> Result<Lowered, Stop> {
+        let p = self.x.p;
+        let logical = self.s.threads.ok_or_else(|| unsupported(0, "uniform Wave64 requires a compute group"))?;
+        let layout = super::UniformWave64Dispatch::new(logical)
+            .ok_or_else(|| unsupported(0, "invalid uniform Wave64 group size"))?;
+        if !self.halves || logical != [layout.physical_threads_per_group, 1, 1] {
+            return Err(unsupported(0, "uniform Wave64 requires an aligned one-dimensional dispatch"));
+        }
+        if self.s.lds_dwords > 8192 - UniformWave64::scratch_dwords(layout) {
+            return Err(unsupported(0, "guest LDS leaves no room for uniform Wave64 scratch"));
+        }
+        let order = crate::ir::reverse_postorder(&p.blocks);
+        let mut mask_slots = Map::default();
+        let mut mask_edges = vec![Vec::new(); p.blocks.len()];
+        let mut barrier_blocks = Set::default();
+        for &b in &order {
+            let block = &p.blocks[b];
+            for phi in &block.phis {
+                if matches!(phi.reg, Reg::S(code) if code == EXEC || code == EXEC + 1) {
+                    continue;
+                }
+                if self.x.st.scc_votes.contains_key(&phi.value) {
+                    return Err(unsupported(block.offset, "uniform Wave64 SCC vote join is unsupported"));
+                }
+                if self.x.st.masks.contains_key(&phi.value) {
+                    let slot = mask_slots.len() * 2;
+                    mask_slots.insert(phi.value, slot);
+                    let inputs = self.x.st.mask_inputs.iter()
+                        .find_map(|(&(lo, _), inputs)| (lo == phi.value).then_some(inputs));
+                    for (edge, (&pred, &arg)) in block.preds.iter().zip(&phi.args).enumerate() {
+                        let lane = inputs.and_then(|inputs| inputs.get(edge)).copied();
+                        mask_edges[pred].push((b, slot, arg, lane));
+                    }
+                }
+            }
+            let mut memory_before_barrier = false;
+            for inst in &block.insts {
+                if inst.name() == "s_barrier" {
+                    if memory_before_barrier || !barrier_blocks.insert(b) {
+                        return Err(unsupported(inst.machine.offset, "uniform Wave64 needs a separate barrier block after memory access"));
+                    }
+                    continue;
+                }
+                memory_before_barrier |= !matches!(inst.fields, Fields::Sop { .. } | Fields::Valu(_) | Fields::Sopp { .. });
+                let save_exec = inst.name() == "s_and_saveexec_b64";
+                let mask_op = matches!(inst.name(), "s_mov_b64" | "s_and_b64" | "s_or_b64" | "s_xor_b64" | "s_andn2_b64")
+                    && inst.writes.iter().any(|&(_, value)| self.x.st.masks.contains_key(&value));
+                let exec_write = save_exec || mask_op;
+                let compare = matches!(inst.fields, Fields::Valu(_))
+                    && (inst.name().starts_with("v_cmp_") || inst.name().starts_with("v_cmpx_"))
+                    && inst.writes.iter().any(|&(_, value)| self.x.st.masks.contains_key(&value));
+                if compare || exec_write {
+                    for &(reg, value) in &inst.writes {
+                        if self.x.st.masks.contains_key(&value) && reg != Reg::S(EXEC) {
+                            let next = mask_slots.len() * 2;
+                            mask_slots.entry(value).or_insert(next);
+                        }
+                    }
+                }
+                let scalar_load = matches!(inst.fields, Fields::Smem { .. })
+                    && (smem_dwords(inst.name()).is_some()
+                        || matches!(
+                            inst.name().strip_prefix("s_buffer_load_dword"),
+                            Some("" | "x2" | "x4" | "x8" | "x16")
+                        ));
+                let lane_lds = matches!(inst.fields, Fields::Ds { .. })
+                    && (inst.name().starts_with("ds_read")
+                        || inst.name().starts_with("ds_write")
+                        || ["add", "sub", "inc", "dec", "min", "max", "cmpst", "wrxchg", "and", "or", "xor"]
+                            .into_iter()
+                            .any(|op| inst.name().strip_prefix("ds_").is_some_and(|name| {
+                                name.strip_prefix(op).is_some_and(|suffix| suffix.starts_with('_'))
+                            })));
+                let ordinary = (scalar_load
+                    || lane_lds
+                    || matches!(inst.fields, Fields::Sop { .. } | Fields::Valu(_) | Fields::Sopp { .. }
+                        | Fields::Buffer { .. } | Fields::Image { .. })
+                    || matches!(inst.fields, Fields::Flat { .. }) && inst.name().starts_with("global_"))
+                    && inst.writes.iter().all(|&(reg, value)| {
+                        !matches!(reg, Reg::S(code) if code == EXEC || code == EXEC + 1)
+                            && !self.x.st.masks.contains_key(&value)
+                            && !self.x.st.highs.contains_key(&value)
+                            && !self.x.st.scc_votes.contains_key(&value)
+                    });
+                if !ordinary && !exec_write && !compare {
+                    return Err(unsupported(inst.machine.offset, inst.name()));
+                }
+            }
+        }
+        self.cur = self.s.entry;
+        self.level = self.s.entry;
+        self.inputs()?;
+        let bridge = RegisterBridge::new(&self);
+        let exit_pc = u32::MAX;
+        let state = UniformWave64::new(
+            &mut self, layout, bridge.slot_count() + 2 * mask_slots.len(),
+            order[0] as u32, exit_pc,
+        );
+        bridge.seed_entry_inputs(&mut self, &state).map_err(|why| unsupported(0, why))?;
+        let dispatch = state.begin_dispatch(&mut self, exit_pc);
+        self.use_uniform_wave64 = true;
+        self.step.fill(true);
+        for &b in &order {
+            self.cur_ir = b;
+            self.mode16 = self.round16[b];
+            self.floats.clear();
+            self.low16.clear();
+            let (mut wave_active, _) = state.block_masks(&mut self, b as u32);
+            if barrier_blocks.contains(&b) {
+                let ready = state.barrier_ready(&mut self, b as u32, exit_pc);
+                wave_active = self.s.m.bin(self.cur, Bin::And, wave_active, ready);
+            }
+            bridge.load_inputs(&mut self, &state, b);
+            self.ballots.clear();
+            for phi in &p.blocks[b].phis {
+                let lane = if phi.reg == Reg::S(EXEC) {
+                    state.exec(&mut self)
+                } else if let Some(&slot) = mask_slots.get(&phi.value) {
+                    let (lo, hi) = state.mask_words(&mut self, bridge.slot_count() + slot);
+                    let lane = state.mask_lane(&mut self, lo, hi);
+                    self.ballots.insert(phi.value, (lo, hi));
+                    self.lane_bits.insert(phi.value, lane);
+                    lane
+                } else {
+                    continue;
+                };
+                self.mask_phis.insert(Atom::Phi(phi.value), lane);
+                for &(low, high) in self.x.st.mask_inputs.keys() {
+                    if low == phi.value || phi.reg == Reg::S(EXEC) && high == phi.value {
+                        self.mask_phis.insert(Atom::PairPhi(low, high), lane);
+                    }
+                }
+            }
+            for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+                for &(_, read) in &inst.reads {
+                    let value = self.x.st.highs.get(&read).copied().unwrap_or(read);
+                    if let Some(&slot) = mask_slots.get(&value) {
+                        let slot = bridge.slot_count() + slot;
+                        let (lo, hi) = state.mask_words(&mut self, slot);
+                        self.ballots.insert(value, (lo, hi));
+                        let lane = state.mask_lane(&mut self, lo, hi);
+                        self.lane_bits.insert(value, lane);
+                    }
+                }
+                self.level = self.cur;
+                let exec = state.exec(&mut self);
+                self.block_active[b] = Some(self.s.m.bin(self.cur, Bin::And, wave_active, exec));
+                if inst.name() == "s_barrier" {
+                    self.group_barrier();
+                } else if matches!(inst.fields, Fields::Sop { .. })
+                    && (inst.write(Reg::S(EXEC)).is_some()
+                        || inst.writes.iter().any(|&(_, value)| mask_slots.contains_key(&value)))
+                {
+                    let Fields::Sop { src, dst, .. } = &inst.fields else { unreachable!() };
+                    self.mask_ok = true;
+                    let mask_operand = |l: &mut Self, index: usize| {
+                        let source = src.get(index).ok_or_else(|| unsupported(inst.machine.offset, "missing mask source"))?;
+                        let pair = match source {
+                        Operand::Scalar { code, .. } if *code == EXEC => state.exec_words(l),
+                        Operand::Scalar { code, .. } if *code != NULL => {
+                            let mut word = |half| inst.read(Reg::S(code + half))
+                                .ok_or("an unread EXEC source")
+                                .and_then(|value| l.i32_of(value))
+                                .map_err(|why| unsupported(inst.machine.offset, why));
+                            (word(0)?, word(1)?)
+                        }
+                        Operand::Scalar { .. } => (l.s.m.i32(0), l.s.m.i32(0)),
+                        op => {
+                            let lo = scalar_constant(*op).ok_or_else(|| {
+                                unsupported(inst.machine.offset, "uniform Wave64 EXEC source is not supported")
+                            })?;
+                            let hi = if matches!(op, Operand::Const(_)) && (lo as i32) < 0 {
+                                u32::MAX
+                            } else {
+                                0
+                            };
+                            (l.s.m.i32(lo), l.s.m.i32(hi))
+                        }
+                        };
+                        Ok::<_, Stop>(pair)
+                    };
+                    let (mut lo, mut hi) = mask_operand(&mut self, 0)?;
+                    if inst.name() == "s_and_saveexec_b64" {
+                        let Some(Operand::Scalar { code, .. }) = dst else {
+                            return Err(unsupported(inst.machine.offset, "uniform Wave64 saveexec requires an SGPR pair"));
+                        };
+                        let slot = inst.write(Reg::S(*code)).and_then(|value| mask_slots.get(&value))
+                            .copied().ok_or_else(|| unsupported(inst.machine.offset, "missing uniform Wave64 saved EXEC slot"))?;
+                        let (old_lo, old_hi) = state.exec_words(&mut self);
+                        let slot = bridge.slot_count() + slot;
+                        state.store_register(&mut self, slot, wave_active, old_lo);
+                        state.store_register(&mut self, slot + 1, wave_active, old_hi);
+                        let lo = self.s.m.bin(self.cur, Bin::And, lo, old_lo);
+                        let hi = self.s.m.bin(self.cur, Bin::And, hi, old_hi);
+                        let bits = self.s.m.bin(self.cur, Bin::Or, lo, hi);
+                        let zero = self.s.m.i32(0);
+                        let scc = self.s.m.cmp(self.cur, pred::NE, bits, zero);
+                        self.set(inst.write(Reg::Scc), Val::Bit(scc));
+                        state.restore_exec_words(&mut self, wave_active, lo, hi);
+                    } else {
+                        if inst.name() != "s_mov_b64" {
+                            let (mut rhs_lo, mut rhs_hi) = mask_operand(&mut self, 1)?;
+                            let op = match inst.name() {
+                                "s_and_b64" => Bin::And,
+                                "s_or_b64" => Bin::Or,
+                                "s_xor_b64" => Bin::Xor,
+                                "s_andn2_b64" => {
+                                    let all = self.s.m.i32(u32::MAX);
+                                    rhs_lo = self.s.m.bin(self.cur, Bin::Xor, rhs_lo, all);
+                                    rhs_hi = self.s.m.bin(self.cur, Bin::Xor, rhs_hi, all);
+                                    Bin::And
+                                }
+                                _ => return Err(unsupported(inst.machine.offset, inst.name())),
+                            };
+                            lo = self.s.m.bin(self.cur, op, lo, rhs_lo);
+                            hi = self.s.m.bin(self.cur, op, hi, rhs_hi);
+                            let bits = self.s.m.bin(self.cur, Bin::Or, lo, hi);
+                            let zero = self.s.m.i32(0);
+                            let scc = self.s.m.cmp(self.cur, pred::NE, bits, zero);
+                            self.set(inst.write(Reg::Scc), Val::Bit(scc));
+                        }
+                        if inst.write(Reg::S(EXEC)).is_some() {
+                            state.restore_exec_words(&mut self, wave_active, lo, hi);
+                        } else {
+                            let slot = inst.writes.iter().find_map(|&(_, value)| mask_slots.get(&value))
+                                .copied().ok_or_else(|| unsupported(inst.machine.offset, "missing uniform Wave64 mask slot"))?;
+                            let slot = bridge.slot_count() + slot;
+                            state.store_register(&mut self, slot, wave_active, lo);
+                            state.store_register(&mut self, slot + 1, wave_active, hi);
+                        }
+                    }
+                } else if matches!(inst.fields, Fields::Smem { .. }) {
+                    self.uniform_wave64_scalar_load(inst, (b, i), wave_active)
+                        .map_err(|why| unsupported(inst.machine.offset, why))?;
+                } else if matches!(inst.fields, Fields::Ds { .. } | Fields::Buffer { .. } | Fields::Image { .. } | Fields::Flat { .. }) {
+                    self.uniform_wave64_lane_memory(inst, b, i)
+                        .map_err(|why| unsupported(inst.machine.offset, why))?;
+                } else {
+                    self.inst(b, i)?;
+                    if inst.name().starts_with("v_cmpx_")
+                        && let Some(value) = inst.write(Reg::S(EXEC))
+                    {
+                        let bit = self.lane_bits.get(&value).copied().ok_or_else(|| {
+                            unsupported(inst.machine.offset, "uniform Wave64 comparison did not produce EXEC")
+                        })?;
+                        state.restore_exec(&mut self, wave_active, bit);
+                    }
+                    for &(_, value) in &inst.writes {
+                        if let Some(&slot) = mask_slots.get(&value) {
+                            let bit = self.lane_bits.get(&value).copied().ok_or_else(|| {
+                                unsupported(inst.machine.offset, "uniform Wave64 compare did not emit a lane mask")
+                            })?;
+                            let (lo, hi) = state.ballot_words(&mut self, bit);
+                            let slot = bridge.slot_count() + slot;
+                            state.store_register(&mut self, slot, wave_active, lo);
+                            state.store_register(&mut self, slot + 1, wave_active, hi);
+                        }
+                    }
+                }
+                self.mode16 = round16_after(inst, self.mode16);
+            }
+            let offset = p.blocks[b].offset;
+            bridge.write_outputs(&mut self, &state, b, wave_active)
+                .map_err(|why| unsupported(offset, why))?;
+            let next = match self.x.st.exits[b] {
+                LaneExit::End => self.s.m.i32(exit_pc),
+                LaneExit::Indirect => return Err(unsupported(offset, "indirect branch in uniform Wave64")),
+                LaneExit::Jump(to) => self.s.m.i32(to as u32),
+                LaneExit::Branch { taken, not_taken, .. } => {
+                    let inst = p.blocks[b].insts.last().expect("branch terminator");
+                    let (condition, yes, no) = match inst.name() {
+                        "s_cbranch_execz" => (state.exec_is_zero(&mut self), taken, not_taken),
+                        "s_cbranch_execnz" => (state.exec_is_zero(&mut self), not_taken, taken),
+                        name @ ("s_cbranch_vccz" | "s_cbranch_vccnz") => {
+                            self.mask_ok = true;
+                            let mut word = |reg| {
+                                inst.read(Reg::S(reg))
+                                    .ok_or("an unread VCC word")
+                                    .and_then(|value| self.i32_of(value))
+                                    .map_err(|why| unsupported(inst.machine.offset, why))
+                            };
+                            let vcc_lo = word(VCC)?;
+                            let vcc_hi = word(VCC + 1)?;
+                            self.mask_ok = false;
+                            let (exec_lo, exec_hi) = state.exec_words(&mut self);
+                            let lo = self.s.m.bin(self.cur, Bin::And, vcc_lo, exec_lo);
+                            let hi = self.s.m.bin(self.cur, Bin::And, vcc_hi, exec_hi);
+                            let bits = self.s.m.bin(self.cur, Bin::Or, lo, hi);
+                            let zero = self.s.m.i32(0);
+                            let pred = if name == "s_cbranch_vccz" { pred::EQ } else { pred::NE };
+                            (self.s.m.cmp(self.cur, pred, bits, zero), taken, not_taken)
+                        }
+                        name @ ("s_cbranch_scc0" | "s_cbranch_scc1") => {
+                            let bit = self.scc_in(inst)
+                                .map_err(|why| unsupported(inst.machine.offset, why))?;
+                            let (lo, _) = state.ballot_words(&mut self, bit);
+                            let one = self.s.m.i32(1);
+                            let first = self.s.m.bin(self.cur, Bin::And, lo, one);
+                            let set = self.s.m.cmp(self.cur, pred::EQ, first, one);
+                            if name == "s_cbranch_scc1" {
+                                (set, taken, not_taken)
+                            } else {
+                                (set, not_taken, taken)
+                            }
+                        }
+                        name => return Err(unsupported(inst.machine.offset, name)),
+                    };
+                    let yes = self.s.m.i32(yes as u32);
+                    let no = self.s.m.i32(no as u32);
+                    self.s.m.select(self.cur, condition, yes, no)
+                }
+            };
+            // Read every incoming pair before writing destinations: a loop
+            // edge can carry or exchange the previous iteration's masks.
+            let mut incoming = Vec::new();
+            for &(target, dst, arg, lane) in &mask_edges[b] {
+                let (lo, hi) = if let Some(&src) = mask_slots.get(&arg) {
+                    state.mask_words(&mut self, bridge.slot_count() + src)
+                } else if let Some(lane) = lane {
+                    self.level = self.cur;
+                    let bit = self.boolean(lane, self.cur).map_err(|why| unsupported(offset, why))?;
+                    let bit = self.s.m.bin(self.cur, Bin::And, bit, state.valid_lane);
+                    state.ballot_words(&mut self, bit)
+                } else {
+                    return Err(unsupported(offset, "missing incoming uniform Wave64 mask"));
+                };
+                let target = self.s.m.i32(target as u32);
+                let edge = self.s.m.cmp(self.cur, pred::EQ, next, target);
+                let selected = self.s.m.bin(self.cur, Bin::And, wave_active, edge);
+                incoming.push((bridge.slot_count() + dst, selected, lo, hi));
+            }
+            for (slot, selected, lo, hi) in incoming {
+                state.store_register(&mut self, slot, selected, lo);
+                state.store_register(&mut self, slot + 1, selected, hi);
+            }
+            state.update_pc(&mut self, wave_active, next);
+        }
+        // Slots do not materialize opaque descriptor words. Validate numeric
+        // reads of joins after every predecessor (including back edges) has
+        // been emitted and its descriptor provenance is known.
+        let mut checked = Set::default();
+        let mut pending: Vec<_> = self.read_phis.iter().copied().collect();
+        while let Some(value) = pending.pop() {
+            if !checked.insert(value) {
+                continue;
+            }
+            if let Some(Val::Missing(why)) = self.vals.get(&value) {
+                return Err(unsupported(0, why));
+            }
+            if let Some(&(block, phi)) = self.phi_at.get(&value) {
+                pending.extend(p.blocks[block].phis[phi].args.iter().copied());
+            }
+        }
+        UniformWave64::finish_dispatch(&mut self, dispatch);
+        self.s.m.terminate(self.cur, Term::Ret);
+        self.finish()
+    }
+
+    fn uniform_wave64_scalar_load(
+        &mut self,
+        inst: &Inst,
+        site: Site,
+        wave_active: V,
+    ) -> Result<(), Why> {
+        let guard = self.begin_guarded(Some(wave_active));
+        self.smem(inst, site)?;
+        let zero = self.s.m.i32(0);
+        let mut values = Vec::new();
+        let mut writes = Vec::new();
+        for &(_, value) in &inst.writes {
+            match self.vals.get(&value).copied() {
+                Some(Val::I32(loaded)) => {
+                    writes.push(value);
+                    values.push((loaded, zero));
+                }
+                // Some descriptor dwords are represented by resource
+                // provenance instead of a numeric DXIL value.
+                Some(Val::Missing(_)) | None => {}
+                Some(Val::Bit(_)) => return Err("a scalar buffer load returned a bit"),
+            }
+        }
+        for (value, loaded) in writes.into_iter().zip(self.end_guarded(guard, &values)) {
+            self.vals.insert(value, Val::I32(loaded));
+        }
+        Ok(())
+    }
+
+    fn uniform_wave64_lane_memory(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+        let active = self.pred_active(b).expect("scheduled lane predicate");
+        let mut preserved = Vec::new();
+        for &(reg, value) in &inst.writes {
+            if matches!(reg, Reg::V(_)) {
+                let previous = match inst.read(reg) {
+                    Some(previous) => self.i32_of(previous)?,
+                    None => self.s.m.i32(0),
+                };
+                preserved.push((value, previous));
+            }
+        }
+        // The inactive path never calculates or dereferences a guest address.
+        let guard = self.begin_guarded(Some(active));
+        match inst.fields {
+            Fields::Ds { .. } => self.ds(inst, b, i)?,
+            Fields::Buffer { .. } => self.buffer(inst, b, i)?,
+            Fields::Image { .. } => self.image(inst, b, i)?,
+            Fields::Flat { .. } => self.flat(inst, b, i)?,
+            _ => unreachable!("scheduled lane memory instruction"),
+        }
+        let values = preserved
+            .iter()
+            .map(|&(value, previous)| self.i32_of(value).map(|loaded| (loaded, previous)))
+            .collect::<Result<Vec<_>, _>>()?;
+        for ((value, _), merged) in preserved.into_iter().zip(self.end_guarded(guard, &values)) {
+            self.vals.insert(value, Val::I32(merged));
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Lowered, Stop> {
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -3387,6 +3823,9 @@ impl<'a> Lower<'a> {
     }
 
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
+        if self.use_uniform_wave64 {
+            return Ok(self.pred_active(b));
+        }
         let base = match self.x.st.guards[b][i] {
             None => None,
             Some(g) => Some(self.boolean(g, self.cur)?),
@@ -4707,6 +5146,19 @@ impl<'a> Lower<'a> {
         let used = self.used_kind(&src);
         let ui: &Inst = &self.x.p.blocks[at.0].insts[at.1];
         let un = ui.name();
+        if self.use_uniform_wave64
+            && used.is_some_and(|u| u.kind == ResourceType::Cbv)
+        {
+            // A CBV's descriptor is already tracked by resource provenance.
+            // Its native descriptor bits have no numeric DXIL representation.
+            for k in 0..count {
+                self.set(
+                    inst.write(Reg::S(code + k as u8)),
+                    Val::Missing("a constant buffer's descriptor read as data"),
+                );
+            }
+            return Ok(());
+        }
         let uav = un.contains("store")
             || un.contains("atomic")
             || used.is_some_and(|u| u.kind == ResourceType::Uav);
@@ -8625,6 +9077,13 @@ impl<'a> Lower<'a> {
             }
         };
         if let Some(lo) = code.and_then(|c| inst.write(Reg::S(c))) {
+            let r = if self.use_uniform_wave64
+                && let Some(active) = self.pred_active(self.cur_ir)
+            {
+                self.s.m.bin(self.cur, Bin::And, active, r)
+            } else {
+                r
+            };
             self.lane_bits.insert(lo, r);
         }
         for &(_, w) in &inst.writes {

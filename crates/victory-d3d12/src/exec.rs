@@ -7,7 +7,6 @@ use super::*;
 use cmds::Out;
 use order::Span;
 use submit::{Batch, Open};
-use victory_metal::render::Chain;
 use victory_metal::{
     CmdBase, CmdCopyBuffer, CmdCopyBufferToTexture, CmdCopyTextureToBuffer,
     CmdCopyTextureToTexture, CmdDispatch, CmdDispatchIndirect, CmdFillBuffer, CmdMemoryBarrier,
@@ -368,7 +367,7 @@ fn part(cmd: &Cmd) -> prof::P {
         | Cmd::TextureToTexture { .. } => P::Copy,
         Cmd::ClearColor { .. } | Cmd::ClearDepth { .. } => P::Clear,
         Cmd::ClearUav { .. } => P::ClearUav,
-        Cmd::Barrier { .. } => P::Barrier,
+        Cmd::DiscardAttachment(_) | Cmd::Barrier { .. } => P::Barrier,
         Cmd::Translate(_) | Cmd::Metal(_) => P::Other,
     }
 }
@@ -417,6 +416,31 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
         } else {
             prof::Timer::off()
         };
+        // Keep a discard through CPU-only state updates. Other commands may
+        // use or alias the texture before it becomes an attachment.
+        if batch.discard_attachment.is_some()
+            && !matches!(
+                cmd,
+                Cmd::Heaps(_)
+                    | Cmd::Pipeline(_)
+                    | Cmd::Targets { .. }
+                    | Cmd::Topology(_)
+                    | Cmd::Viewports(_)
+                    | Cmd::Scissors(_)
+                    | Cmd::VertexBuffers { .. }
+                    | Cmd::IndexBuffer(_)
+                    | Cmd::BlendFactor(_)
+                    | Cmd::StencilRef(_)
+                    | Cmd::Constants { .. }
+                    | Cmd::Table { .. }
+                    | Cmd::RootView { .. }
+                    | Cmd::Draw { .. }
+                    | Cmd::DrawIndexed { .. }
+                    | Cmd::DispatchMesh(_)
+            )
+        {
+            batch.discard_attachment = None;
+        }
         match cmd {
             Cmd::Heaps(h) => {
                 s.heaps.clear();
@@ -579,7 +603,7 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
                 src_offset,
                 len,
             } => {
-                if *len > 0 {
+                if *len > 0 && (src != dst || src_offset != dst_offset) {
                     let c = CmdCopyBuffer {
                         base: CmdBase::new(blit::COPY_BUFFER_TO_BUFFER),
                         src: *src,
@@ -677,6 +701,16 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
                 src_block,
                 dst_size,
             } => {
+                // Equal handles are enough only for the same region of the
+                // same subresource and when no format conversion is needed.
+                if *via == 0
+                    && src == dst
+                    && src_level == dst_level
+                    && src_slice == dst_slice
+                    && src_origin == dst_origin
+                {
+                    continue;
+                }
                 if *via != 0 {
                     blocks_copy(
                         batch,
@@ -807,6 +841,9 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
                     }
                 }
             }
+            Cmd::DiscardAttachment(resource) => {
+                batch.discard_attachment = resource::of(Some(resource)).map(|r| r.texture);
+            }
             Cmd::Barrier { aliasing } => {
                 s.barrier = true;
                 batch.barrier(*aliasing);
@@ -818,6 +855,7 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
             Cmd::Metal(work) => external::run(batch, work),
         }
     }
+    batch.discard_attachment = None;
 }
 
 /// Encodes `ExecuteIndirect`'s `max` records of `sig` from `args` at
@@ -1101,6 +1139,7 @@ fn geometry_groups(
             | Cmd::ClearUav { .. }
             | Cmd::Translate(_)
             | Cmd::Metal(_)
+            | Cmd::DiscardAttachment(_)
             | Cmd::Barrier { .. } => {
                 end = i;
                 break;
@@ -1385,17 +1424,13 @@ fn dispatch(
         height: s[1],
         depth: s[2],
     };
-    // Where lean, the commands go into the batch's buffers (kept for the
-    // encoder's next dispatches where batched), else a chain of their own.
-    let batching = lean && submit::batched() && debug::msc(gpu).is_none();
-    if lean && !batching {
-        batch.compute_scratch.clear();
-    }
-    let mut chain = if !lean {
-        Out::Chain(Chain::default())
-    } else if batching {
+    // Batching is independent of residency. The fallback still emits its
+    // resource declarations before each dispatch, in the same command stream.
+    let batching = batch.batching_encoders();
+    let mut chain = if batching {
         Out::Cmds(&mut batch.compute_pending)
     } else {
+        batch.compute_scratch.clear();
         Out::Cmds(&mut batch.compute_scratch)
     };
     let helper = std::mem::take(&mut batch.helper_wrote);
@@ -1405,11 +1440,17 @@ fn dispatch(
             scope: scope::BUFFERS | scope::TEXTURES,
         });
     }
-    chain.push(CmdSetPso {
-        base: CmdBase::new(compute::SET_PSO),
-        pso: p.pso,
-        threadgroup_size: size(p.threads),
-    });
+    let pso = (p.pso, p.threads);
+    // winemetal keeps the threadgroup size only within one encodeCommands call.
+    let reuse_pso = batching && submit::reuse_compute_pso();
+    if !reuse_pso || batch.compute_pso != Some(pso) {
+        chain.push(CmdSetPso {
+            base: CmdBase::new(compute::SET_PSO),
+            pso: p.pso,
+            threadgroup_size: size(p.threads),
+        });
+        batch.compute_pso = reuse_pso.then_some(pso);
+    }
     let bound = &mut batch.compute_bound;
     let mut set_buffer = |chain: &mut Out, index: u8, buffer: Handle, offset: u64| {
         if lean {
@@ -1488,30 +1529,15 @@ fn dispatch(
     if let (Some(m), Some(label)) = (msc, &label) {
         m.push_group(encoder, label);
     }
-    match chain {
-        Out::Chain(mut chain) => {
-            // After what is kept for the encoder, in order.
+    if batching {
+        if batch.compute_pending.len() >= submit::BATCHED {
             batch.flush_compute(encoder);
-            if let Some(head) = chain.link() {
-                let _t = prof::time(prof::P::DispatchMetal);
-                // SAFETY: a winemetal call on the batch's open encoder; the
-                // chain and what it points to live until it returns.
-                unsafe { (gpu.wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head) };
-            }
         }
-        Out::Cmds(_) if batching => {
-            if batch.compute_pending.len() >= submit::BATCHED {
-                batch.flush_compute(encoder);
-            }
-        }
-        Out::Cmds(_) => {
-            if let Some(head) = batch.compute_scratch.link() {
-                let _t = prof::time(prof::P::DispatchMetal);
-                // SAFETY: a winemetal call on the batch's open encoder; the
-                // commands and what they point to live until it returns.
-                unsafe { (gpu.wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head) };
-            }
-        }
+    } else if let Some(head) = batch.compute_scratch.link() {
+        let _t = prof::time(prof::P::DispatchMetal);
+        // SAFETY: the encoder is open and the scratch commands live through
+        // the bridge call.
+        unsafe { (gpu.wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head) };
     }
     if let Some(m) = msc {
         m.pop_group(encoder);
@@ -1606,15 +1632,20 @@ pub(crate) fn write_roots(
     });
 }
 
-/// The bytes a copy between a buffer and a texture of `size` texels takes
-/// in the buffer, `row` bytes a row and `image` an image (0: rows
-/// together); all of it from there where neither is known.
+/// Conservative buffer span for a texture copy. Full image strides reach
+/// the last slice, but untouched rows after that slice need no hazard.
 fn rows_extent(row: u32, image: u32, size: [u32; 3]) -> u64 {
     let depth = u64::from(size[2].max(1));
+    let rows = u64::from(row) * u64::from(size[1].max(1));
     if image > 0 {
-        u64::from(image) * depth
+        let stride = u64::from(image);
+        // Texel height overestimates the row count of compressed formats.
+        // Keep the smaller conservative bound. A missing row pitch cannot
+        // narrow the last image.
+        let last = if row == 0 { stride } else { rows.min(stride) };
+        stride * (depth - 1) + last
     } else if row > 0 {
-        u64::from(row) * u64::from(size[1].max(1)) * depth
+        rows.saturating_mul(depth)
     } else {
         u64::MAX / 2
     }

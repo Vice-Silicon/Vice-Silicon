@@ -1,6 +1,6 @@
-//! The lowering's entry: a program in the per-lane form, and a 64-thread
-//! console wave64 on a 32-lane host that form refuses at a cross-half gate
-//! again with whole-wave control flow (#435). Where that refuses too, its
+//! The lowering's entry: a program in the per-lane form, and a single
+//! console wave64 spanning two 32-lane host waves that form refuses at a
+//! cross-half gate again with whole-wave control flow. Where that refuses too, its
 //! refusal names the per-lane one alongside.
 //!
 //! A resource waterfall (`resource::Waterfall`) translates in whole-wave
@@ -80,12 +80,13 @@ fn lower_limited_as_structured(
     literal_halves: bool,
     limits: bool,
 ) -> Result<Lowered, ShaderError> {
-    // Retry refusals from the legacy cross-half gates with whole-wave control flow.
+    // Retry cross-half refusals with whole-wave control flow. Multi-wave
+    // groups still have to pass Lower's workgroup convergence check.
     let original = lower_with_structure(parts, keep, per_vertex_center, limits);
     if !literal_halves
         || !parts.host_wave32
         || !parts.native.wave64
-        || !matches!(&parts.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+        || !matches!(&parts.native.io, StageIo::Cs(cs) if (33..=1024).contains(&cs.threads.iter().product::<u32>()))
         || !matches!(
             &original,
             Err(ShaderError::Unsupported {
@@ -137,8 +138,8 @@ fn interned(text: String) -> &'static str {
     s
 }
 
-/// The whole-wave translation of a 64-thread wave64 compute program on a
-/// 32-lane host, tried when the per-lane halves translation refuses it.
+/// The whole-wave translation of a wave64 compute group occupying two
+/// host waves. A partial upper wave keeps its original thread count.
 pub(crate) fn lower_literal(
     parts: &Parts,
     keep: Option<&KeptOutputs>,
@@ -151,20 +152,36 @@ pub(crate) fn lower_literal(
     let st = crate::structure::split_literal(&p)?;
     let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))?;
     let io = crate::io::raise(&p, native)?;
-    lower_with_structure(
-        &Parts {
-            p: &p,
-            st: &st,
-            res: &res,
-            io: &io,
-            ..parts.clone()
-        },
+    let literal = Parts {
+        p: &p,
+        st: &st,
+        res: &res,
+        io: &io,
+        ..parts.clone()
+    };
+    let lowered = lower_with_structure(
+        &literal,
         keep,
         per_vertex_center,
         // A group in literal halves takes one path: its lanes never leave
         // past a count of threads (`Lower::can_leave_past_a_count`).
         false,
-    )
+    );
+    if !matches!(&lowered, Err(ShaderError::Unsupported {
+        what: "literal wave64 halves without uniform group control flow",
+        ..
+    })) {
+        return lowered;
+    }
+
+    let bad = HashMap::new();
+    let plan = Set::default();
+    let found = std::cell::RefCell::new(Set::default());
+    match Lower::new(&literal, &bad, keep, per_vertex_center, &plan, &found).run_uniform_wave64() {
+        Ok(shader) => Ok(shader),
+        Err(Stop::Fail(error)) => Err(error),
+        Err(Stop::Retry(..)) => lowered,
+    }
 }
 
 fn lower_with_structure(

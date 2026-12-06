@@ -2059,6 +2059,8 @@ impl Lower<'_> {
                 let any = self
                     .group_any_true(next_act, cur)
                     .map_err(|w| unsupported(offset, w))?;
+                let cur = self.cur;
+                self.tail[b] = Some(cur);
                 let ok = self.count_iteration(header, pred::IULT);
                 let go = self.s.m.bin(cur, Bin::And, any, ok);
                 let exit_blk = self.edge(b, exit);
@@ -2097,6 +2099,8 @@ impl Lower<'_> {
                 let any = self
                     .group_any_true(next_act, cur)
                     .map_err(|w| unsupported(offset, w))?;
+                let cur = self.cur;
+                self.tail[b] = Some(cur);
                 let ok = self.count_iteration(header, pred::IULT);
                 let go = self.s.m.bin(cur, Bin::And, any, ok);
                 let exit_blk = self.edge(b, exit);

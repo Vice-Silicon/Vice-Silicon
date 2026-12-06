@@ -798,6 +798,28 @@ pub(crate) unsafe fn remap_title_buffer(
     })
 }
 
+/// Title allocations admitted to zero-copy aliasing. The reservation is
+/// shared by alternate views of a buffer and released with the last one.
+static ALIAS_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) struct AliasReservation(u64);
+
+impl Drop for AliasReservation {
+    fn drop(&mut self) {
+        ALIAS_BYTES.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn alias_budget() -> Option<u64> {
+    static BUDGET: OnceLock<Option<u64>> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("VICTORY_ALIAS_BUDGET_MB")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .and_then(|mb| mb.checked_mul(1 << 20))
+    })
+}
+
 /// Aliases `[base, base + len)` onto a zero-copy host buffer (or reuses an
 /// existing canonical buffer when `[base, base + len)` maps the same physical
 /// pages).
@@ -840,13 +862,33 @@ pub fn alias_region(base: usize, len: usize, preserve_contents: bool) -> bool {
         }
         crate::shadow::CanonicalAlias::None => {}
     }
+    let reservation = if let Some(budget) = alias_budget() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let bytes = len as u64;
+        if ALIAS_BYTES
+            .fetch_update(Relaxed, Relaxed, |used| {
+                used.checked_add(bytes).filter(|&total| total <= budget)
+            })
+            .is_err()
+        {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::info!(budget_mb = budget >> 20, "title buffer alias budget reached");
+            });
+            return false;
+        }
+        Some(AliasReservation(bytes))
+    } else {
+        None
+    };
     let Some(h) = host() else {
         return false;
     };
     // SAFETY: `base..end` is page-aligned, committed, and owned by the caller.
-    let Some(tb) = (unsafe { h.title_buffer(base, len, preserve_contents) }) else {
+    let Some(mut tb) = (unsafe { h.title_buffer(base, len, preserve_contents) }) else {
         return false;
     };
+    tb.residency.alias_reservation = reservation;
     crate::host::name(&tb.buffer, || {
         format!("aliased title buffer {base:#x}+{len:#x}")
     });

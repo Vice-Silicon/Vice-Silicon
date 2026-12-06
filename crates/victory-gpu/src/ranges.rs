@@ -191,6 +191,7 @@ const REFRESH_TOP: usize = 8;
 #[cfg(any(feature = "diagnostics", test))]
 #[derive(Default)]
 pub(crate) struct RefreshSummary {
+    copied: u64,
     bytes: u64,
     ranges: u64,
     largest: BinaryHeap<Reverse<RefreshedRange>>,
@@ -225,7 +226,8 @@ impl PartialOrd for RefreshedRange {
 #[cfg(any(feature = "diagnostics", test))]
 impl RefreshSummary {
     /// Counts a range of `len` title bytes and where it lands in host memory.
-    pub(crate) fn record(&mut self, title: u64, len: u64, host_gpu: u64) {
+    pub(crate) fn record(&mut self, title: u64, len: u64, host_gpu: u64, copied: u64) {
+        self.copied = self.copied.saturating_add(copied);
         self.bytes = self.bytes.saturating_add(len);
         self.ranges = self.ranges.saturating_add(1);
         if len == 0 {
@@ -253,7 +255,7 @@ impl RefreshSummary {
 #[cfg(any(feature = "diagnostics", test))]
 impl fmt::Display for RefreshSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ranges, {} bytes", self.ranges, self.bytes)?;
+        write!(f, "{} ranges, {} bytes requested, {} bytes copied", self.ranges, self.bytes, self.copied)?;
         let mut largest: Vec<_> = self.largest.iter().copied().collect();
         largest.sort_unstable();
         for Reverse(range) in largest {
@@ -289,14 +291,14 @@ mod tests {
         ];
         let mut summary = RefreshSummary::default();
         for &(title, len, host_gpu) in &ranges {
-            summary.record(title, len, host_gpu);
+            summary.record(title, len, host_gpu, if title == 0x7000 { 16 } else { 0 });
         }
         assert_eq!(summary.ranges, ranges.len() as u64);
         assert_eq!(summary.bytes, ranges.iter().map(|r| r.1).sum());
         assert_eq!(
             summary.to_string(),
             concat!(
-                "10 ranges, 1560 bytes",
+                "10 ranges, 1560 bytes requested, 16 bytes copied",
                 "; title 0x7000+0x200 host_gpu 0xb000",
                 "; title 0x2000+0x100 host_gpu 0x4000",
                 "; title 0x5000+0x100 host_gpu 0x9000",

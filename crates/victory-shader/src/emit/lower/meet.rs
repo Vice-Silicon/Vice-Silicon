@@ -158,6 +158,14 @@ pub(crate) enum MeetSite {
     Reduce(Value, u8),
 }
 
+impl MeetSite {
+    fn value(self) -> Value {
+        match self {
+            Self::Mask(value) | Self::First(value, _) | Self::Reduce(value, _) => value,
+        }
+    }
+}
+
 /// A divergent region whose branch block is in step ([`meet_regions`]).
 pub(super) struct MeetRegion {
     /// `B`: the branch block, in step.
@@ -441,12 +449,10 @@ impl Lower<'_> {
         };
         let mut sites: Vec<(usize, usize, MeetSite)> = Vec::new();
         for &site in self.meet_plan {
-            let (lo, after) = match site {
-                MeetSite::Mask(lo) => (lo, 1),
-                // At the read itself, which writes it; a reduction at the
-                // instruction its section leaves it in.
-                MeetSite::First(w, _) | MeetSite::Reduce(w, _) => (w, 0),
-            };
+            let lo = site.value();
+            // A ballot goes after the mask write. Other exchanges take
+            // place at the instruction writing their value.
+            let after = usize::from(matches!(site, MeetSite::Mask(_)));
             let Some(&b) = self.def_block.get(&lo) else {
                 continue;
             };
@@ -475,7 +481,7 @@ impl Lower<'_> {
             layout.region_base[r] = word;
             word += 2;
             for &site in &layout.region_sites[r] {
-                let &(b, _, _) = sites.iter().find(|s| s.2 == site).expect("listed");
+                let b = self.def_block[&site.value()];
                 layout.slots.insert(
                     site,
                     MeetSlot {

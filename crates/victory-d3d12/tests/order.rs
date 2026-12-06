@@ -576,8 +576,8 @@ fn copies_in_a_row_read_what_the_copy_before_wrote() {
 
 /// Copies into separate halves of one buffer (which may share a blit
 /// encoder where copies are told apart by the bytes they touch,
-/// `VICTORY_D3D12_COPY_ENCODERS=regions`), then a copy of the first half
-/// and one of a range across both: each reads what was written before it.
+/// `VICTORY_D3D12_COPY_ENCODERS=merge`), separated by a resource barrier.
+/// The next copies read first one half and then a range across both.
 #[test]
 fn copies_into_parts_of_a_buffer_are_read_after_them() {
     let Some(k) = kit() else { return };
@@ -596,6 +596,7 @@ fn copies_into_parts_of_a_buffer_are_read_after_them() {
         // SAFETY: an open list; ranges inside the buffers.
         unsafe {
             l.CopyBufferRegion(&x, 0, &s, 0, half);
+            barrier(l, &[uav_barrier()]);
             l.CopyBufferRegion(&x, half, &t, half, half);
             l.CopyBufferRegion(&y, 0, &x, 0, half);
             l.CopyBufferRegion(&z, half / 2, &x, half / 2, half);
@@ -904,7 +905,8 @@ fn time(k: &Kit, list: &ID3D12CommandList, runs: u32) -> (f64, f64, f64) {
 fn bench_small_work() {
     let Some(k) = kit() else { return };
     let x = k.buffer(1024 * 64, 0);
-    let (src, dst) = (k.buffer(1024 * 64, 3), k.buffer(1024 * 64, 0));
+    const STREAM_COPIES: u32 = 5_000;
+    let (src, dst) = (k.buffer(STREAM_COPIES * 64, 3), k.buffer(STREAM_COPIES * 64, 0));
     let targets: Vec<Target> = (0..2).map(|_| target(&k)).collect();
     let tiny = |l: &ID3D12GraphicsCommandList, i: u32| {
         dispatch(l, &k.tiny, &x, &x, [0, 0, i, 0], 1);
@@ -914,9 +916,9 @@ fn bench_small_work() {
         unsafe {
             l.CopyBufferRegion(
                 &dst,
-                u64::from(i % 1024) * 256,
+                u64::from(i) * 256,
                 &src,
-                u64::from(i % 1024) * 256,
+                u64::from(i) * 256,
                 256,
             )
         };
@@ -964,6 +966,15 @@ fn bench_small_work() {
             "1024 copies, a barrier after each",
             k.list(|l| {
                 for i in 0..1024 {
+                    small_copy(l, i);
+                    barrier(l, &[uav_barrier()]);
+                }
+            }),
+        ),
+        (
+            "5000 copies to disjoint ranges, a barrier after each",
+            k.list(|l| {
+                for i in 0..STREAM_COPIES {
                     small_copy(l, i);
                     barrier(l, &[uav_barrier()]);
                 }

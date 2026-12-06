@@ -1983,6 +1983,21 @@ impl Drop for Writing {
     }
 }
 
+impl Writing {
+    /// Keep the mapping stable while installing a host view. An unmap
+    /// announces its range in `busy` before changing the virtual pages.
+    pub(crate) fn with_stable_mapping<T>(&self, f: impl FnOnce() -> Option<T>) -> Option<T> {
+        let g = guards();
+        let overlapping = g.busy.iter().filter(|&&(from, to)| {
+            from < self.last && self.first < to
+        });
+        if overlapping.count() != 1 {
+            return None;
+        }
+        f()
+    }
+}
+
 /// Before our own write into title memory `[at, at + len)` through the
 /// kernel (which does not fault into our handler) or another write the
 /// guards do not see: opens its guarded blocks, marks them changed and
@@ -2031,6 +2046,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
         g.wait(&GUARDING_CV);
     }
     drop(g);
+    crate::shadow::forget_mapped_alias(at, len);
     crate::shadow::forget_range(at, len);
 }
 
@@ -2068,6 +2084,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) -> Writing {
         break;
     }
     drop(g);
+    crate::shadow::forget_mapped_alias(at, len);
     crate::shadow::forget_range(at, len);
     Writing { first, last }
 }
@@ -2431,6 +2448,10 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
     });
     if need_guard && protect(&mut g, &[page]).is_empty() {
         changed(&mut g, page, page + 1, false, Open::Remap);
+    }
+    drop(g);
+    for &other in others {
+        crate::shadow::forget_mapped_alias(other, PAGE);
     }
 }
 

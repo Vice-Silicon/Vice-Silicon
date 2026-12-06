@@ -83,6 +83,95 @@ impl Parsed {
     }
 }
 
+/// Owned storage for the version 1.0 description exposed through the GPU API.
+#[windows_core::implement(ID3D12RootSignatureDeserializer)]
+pub(crate) struct Deserializer {
+    desc: D3D12_ROOT_SIGNATURE_DESC,
+    _parameters: Vec<D3D12_ROOT_PARAMETER>,
+    _tables: Vec<Vec<D3D12_DESCRIPTOR_RANGE>>,
+    _samplers: Vec<D3D12_STATIC_SAMPLER_DESC>,
+}
+
+impl Deserializer {
+    pub(crate) fn new(
+        Parsed {
+            flags,
+            params,
+            ranges,
+            samplers,
+            ..
+        }: Parsed,
+    ) -> Self {
+        let mut tables = Vec::with_capacity(ranges.len());
+        let mut source_tables = ranges.iter();
+        let mut parameters = Vec::with_capacity(params.len());
+        for parameter in params {
+            // SAFETY: `parse` initializes the union member named by ParameterType.
+            let data = unsafe {
+                match parameter.ParameterType {
+                    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                        let source = source_tables.next().expect("one range list per table");
+                        let table: Vec<_> = source
+                            .iter()
+                            .map(|range| D3D12_DESCRIPTOR_RANGE {
+                                RangeType: range.RangeType,
+                                NumDescriptors: range.NumDescriptors,
+                                BaseShaderRegister: range.BaseShaderRegister,
+                                RegisterSpace: range.RegisterSpace,
+                                OffsetInDescriptorsFromTableStart: range
+                                    .OffsetInDescriptorsFromTableStart,
+                            })
+                            .collect();
+                        let desc = D3D12_ROOT_DESCRIPTOR_TABLE {
+                            NumDescriptorRanges: table.len() as u32,
+                            pDescriptorRanges: table.as_ptr(),
+                        };
+                        tables.push(table);
+                        D3D12_ROOT_PARAMETER_0 {
+                            DescriptorTable: desc,
+                        }
+                    }
+                    D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => D3D12_ROOT_PARAMETER_0 {
+                        Constants: parameter.Anonymous.Constants,
+                    },
+                    _ => {
+                        let view = parameter.Anonymous.Descriptor;
+                        D3D12_ROOT_PARAMETER_0 {
+                            Descriptor: D3D12_ROOT_DESCRIPTOR {
+                                ShaderRegister: view.ShaderRegister,
+                                RegisterSpace: view.RegisterSpace,
+                            },
+                        }
+                    }
+                }
+            };
+            parameters.push(D3D12_ROOT_PARAMETER {
+                ParameterType: parameter.ParameterType,
+                Anonymous: data,
+                ShaderVisibility: parameter.ShaderVisibility,
+            });
+        }
+        Self {
+            desc: D3D12_ROOT_SIGNATURE_DESC {
+                NumParameters: parameters.len() as u32,
+                pParameters: parameters.as_ptr(),
+                NumStaticSamplers: samplers.len() as u32,
+                pStaticSamplers: samplers.as_ptr(),
+                Flags: flags,
+            },
+            _parameters: parameters,
+            _tables: tables,
+            _samplers: samplers,
+        }
+    }
+}
+
+impl ID3D12RootSignatureDeserializer_Impl for Deserializer_Impl {
+    fn GetRootSignatureDesc(&self) -> *mut D3D12_ROOT_SIGNATURE_DESC {
+        std::ptr::from_ref(&self.desc).cast_mut()
+    }
+}
+
 /// `desc` in our format, or `None` for a version we do not know.
 ///
 /// # Safety
@@ -279,6 +368,9 @@ pub fn parse(bytes: &[u8]) -> Option<Parsed> {
     }
     let flags = D3D12_ROOT_SIGNATURE_FLAGS(it.next()? as i32);
     let (nparams, nsamplers) = (it.next()?, it.next()?);
+    if nparams as usize > it.len() / 2 || nsamplers as usize > it.len() / 13 {
+        return None;
+    }
     let mut params = Vec::with_capacity(nparams as usize);
     let mut ranges: Vec<Vec<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
     for _ in 0..nparams {
@@ -287,6 +379,9 @@ pub fn parse(bytes: &[u8]) -> Option<Parsed> {
         let anon = match kind {
             D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
                 let n = it.next()?;
+                if n as usize > it.len() / 6 {
+                    return None;
+                }
                 let mut table = Vec::with_capacity(n as usize);
                 for _ in 0..n {
                     table.push(D3D12_DESCRIPTOR_RANGE1 {
@@ -387,6 +482,64 @@ mod tests {
         out.extend((part.len() as u32).to_le_bytes());
         out.extend(part);
         out
+    }
+
+    #[test]
+    fn deserializer_exposes_version_one_parameters_for_both_formats() {
+        use windows_core::Interface;
+
+        let standard = container();
+        let parsed = parse(&standard).unwrap();
+        // SAFETY: parsed keeps the description's arrays alive.
+        let private = unsafe { serialize(&parsed.desc()) }.unwrap();
+        for mut bytes in [standard, private] {
+            let mut out = std::ptr::null_mut();
+            // SAFETY: the bytes, interface ID and output pointer are valid.
+            let result = unsafe {
+                crate::D3D12CreateRootSignatureDeserializer(
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    &ID3D12RootSignatureDeserializer::IID,
+                    &mut out,
+                )
+            };
+            assert_eq!(result, crate::S_OK);
+            bytes.fill(0);
+            drop(bytes);
+            // SAFETY: the export returned an owned deserializer interface.
+            let reader = unsafe { ID3D12RootSignatureDeserializer::from_raw(out) };
+            // SAFETY: the reader owns the description and its arrays.
+            unsafe {
+                let desc = &*reader.GetRootSignatureDesc();
+                assert_eq!(desc.NumParameters, 3);
+                assert_eq!(desc.NumStaticSamplers, 1);
+                let table = (*desc.pParameters).Anonymous.DescriptorTable;
+                assert_eq!(table.NumDescriptorRanges, 1);
+                let range = &*table.pDescriptorRanges;
+                assert_eq!(
+                    (
+                        range.NumDescriptors,
+                        range.BaseShaderRegister,
+                        range.RegisterSpace
+                    ),
+                    (4, 2, 1)
+                );
+                assert_eq!(
+                    (*desc.pParameters.add(1))
+                        .Anonymous
+                        .Constants
+                        .Num32BitValues,
+                    8
+                );
+                assert_eq!(
+                    (*desc.pParameters.add(2))
+                        .Anonymous
+                        .Descriptor
+                        .ShaderRegister,
+                    1
+                );
+            }
+        }
     }
 
     #[test]

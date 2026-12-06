@@ -2334,7 +2334,10 @@ pub(crate) fn evict_unused() {
     stamp_read(&read, frame, now);
     part.lap(EvictPart::ReadMarks);
     let pressure = over.max(ram_left);
-    let texture_bytes = if whole_pass_due(frame, pressure) {
+    // A lower soft budget can remain exceeded while only hot textures are
+    // eligible to stay. Rescan periodically in that case. Kernel pressure
+    // still gets a reclamation pass on each frame.
+    let texture_bytes = if whole_pass_due(frame, over, ram_left) {
         WHOLE_PASS_IN.store(frame, Relaxed);
         let candidates = candidates();
         part.lap(EvictPart::Candidates);
@@ -2353,6 +2356,9 @@ pub(crate) fn evict_unused() {
     // only system memory pressure asks them to go, as before #754.
     let copy_pressure = if unified() { remaining_pressure(pressure, texture_bytes) } else { ram_left };
     crate::shadow::release_idle(frame, copy_pressure);
+    if unified() {
+        crate::shadow::release_cold_loose(frame);
+    }
     part.lap(EvictPart::IdleCopies);
     crate::shadow::release_stale(frame);
     part.lap(EvictPart::StaleCopies);
@@ -2450,9 +2456,10 @@ fn whole_pass_every() -> u64 {
 /// Whether [`evict_unused`] goes over every host texture at `frame` with
 /// `pressure` bytes to give up.
 #[cfg(windows)]
-fn whole_pass_due(frame: u64, pressure: u64) -> bool {
+fn whole_pass_due(frame: u64, over: u64, ram: u64) -> bool {
     let last = WHOLE_PASS_IN.load(std::sync::atomic::Ordering::Relaxed);
-    pressure > 0 || whole_pass_after(last, frame, whole_pass_every())
+    let interval = if over > 0 { whole_pass_every().min(8) } else { whole_pass_every() };
+    ram > 0 || whole_pass_after(last, frame, interval)
 }
 
 /// [`whole_pass_due`]'s rule without pressure: the first pass, or `every`
@@ -2624,16 +2631,19 @@ fn ram_over() -> u64 {
     if !unified() {
         return 0;
     }
+    let Some((available, total)) = physical_memory() else { return 0 };
+    let free = ram_excess(available, total, ram_marks());
+    free.max(pressure_excess(crate::mac_pressure::now(), total))
+}
+
+#[cfg(windows)]
+fn physical_memory() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data, its length set as the call asks.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a valid out pointer.
-    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
-        return 0;
-    }
-    let free = ram_excess(m.ullAvailPhys, m.ullTotalPhys, ram_marks());
-    free.max(pressure_excess(crate::mac_pressure::now(), m.ullTotalPhys))
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some((m.ullAvailPhys, m.ullTotalPhys))
 }
 
 /// The share of the computer's memory given up each presented frame while
@@ -2797,7 +2807,38 @@ fn budget_mb(device: f64) -> f64 {
         }
         mb
     });
-    set.unwrap_or(device)
+    static UMA_BUDGET: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    set.unwrap_or_else(|| {
+        UMA_BUDGET.get_or_init(|| {
+            let budget = small_unified_mac().then_some(5800.0)?;
+            tracing::info!(mb = budget, "reserving unified memory with a soft streaming GPU budget");
+            Some(budget)
+        }).map_or(device, |budget| device.min(budget))
+    })
+}
+
+/// Reclaim only reconstructible textures on this memory tier. The device
+/// budget also includes active allocations that the evictor cannot free.
+#[cfg(windows)]
+fn small_unified_tier(on_mac: bool, total: u64) -> bool {
+    on_mac && ((15_u64 << 30)..=(16_u64 << 30)).contains(&total)
+}
+
+#[cfg(windows)]
+pub(crate) fn small_unified_mac() -> bool {
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SMALL.get_or_init(|| {
+        crate::watch::rosetta() && unified()
+            && physical_memory().is_some_and(|(_, total)| small_unified_tier(true, total))
+    })
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn soft_streaming_budget_targets_the_16_gib_mac_tier() {
+    assert!(small_unified_tier(true, 16 << 30));
+    assert!(!small_unified_tier(true, 24 << 30));
+    assert!(!small_unified_tier(false, 16 << 30));
 }
 
 /// A `VICTORY_GPU_BUDGET_MB` value: a number of MB above zero, else none.

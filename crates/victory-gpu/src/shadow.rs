@@ -253,7 +253,18 @@ unsafe fn flush_writeback_spans(start: usize, data: *const u8, writes: &[(usize,
             let src = unsafe { data.add(span_from - start) };
             let _timed = crate::back_split::time(crate::back_split::Part::Write);
             crate::back_split::count(crate::back_split::Count::WriteCalls, 1);
-            crate::host::write_mapped(span_from as *mut u8, src, span_to - span_from);
+            let dst = span_from as *mut u8;
+            let len = span_to - span_from;
+            #[cfg(target_arch = "x86_64")]
+            let copied = unsafe {
+                // SAFETY: the guard is held, and the source is the separate shadow.
+                crate::texture::direct_read::try_writeback(dst, src, len)
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let copied = false;
+            if !copied {
+                crate::host::write_mapped(dst, src, len);
+            }
         }
         {
             let _timed = crate::back_split::time(crate::back_split::Part::Guard);
@@ -482,8 +493,9 @@ fn pooled(required: usize, preferred: usize) -> Option<Vec<u8>> {
 /// What no snapshot used for a while goes at the present ([`trim_pools`]).
 fn give_back(v: Vec<u8>) {
     let now = std::time::Instant::now();
+    let budget = if crate::resource::small_unified_mac() { POOL_BYTES / 2 } else { POOL_BYTES };
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.give(v, now, POOL_BYTES);
+    pool.give(v, now, budget);
 }
 
 /// At each present, release at most one cold buffer from the snapshot
@@ -521,6 +533,20 @@ unsafe impl Send for Shadow {}
 unsafe impl Sync for Shadow {}
 
 impl Shadow {
+    /// Publish a whole, explicit GPU title copy after its fence. Shader
+    /// writeback compares old and new bytes, which would miss an explicit
+    /// copy whose result happened to equal stale bytes in the host shadow.
+    pub(crate) fn finish_title_blit(self: &Arc<Self>, at: usize, len: usize) {
+        if !find_live(at as u64, at as u64 + len as u64)
+            .is_some_and(|current| Arc::ptr_eq(&current, self))
+        {
+            return;
+        }
+        let offset = at - self.start as usize;
+        crate::host::copy_mapped(at as *mut u8, self.data.wrapping_add(offset), len, true);
+        forget_range(at, len);
+    }
+
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
@@ -1192,7 +1218,9 @@ impl Shadow {
             // By 64 KiB piece: the copy compared with its bytes before the
             // submission, title memory read only where the GPU wrote.
             const PIECE: usize = 64 << 10;
-            let mut title = vec![0u8; PIECE];
+            // Unchanged GPU ranges never read title memory, so they do not
+            // need the temporary read buffer.
+            let mut title = Vec::new();
             let mut scratch = Vec::new();
             let mut writes: crate::watch::Runs = Vec::new();
             let mut synced = Vec::new();
@@ -1202,7 +1230,6 @@ impl Shadow {
                 // SAFETY: inside the mapping; only the submitting thread
                 // writes it.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                let title = &mut title[..n];
                 // A whole piece is compared once per submission, whichever
                 // declared ranges overlap it: then what the GPU wrote there
                 // went back.
@@ -1225,9 +1252,13 @@ impl Shadow {
                     && {
                         let _timed = crate::back_split::time(crate::back_split::Part::Read);
                         crate::back_split::read(start + at, n);
-                        crate::host::read_into((start + at) as *const u8, title)
+                        if title.len() < n {
+                            title.resize(n, 0);
+                        }
+                        crate::host::read_into((start + at) as *const u8, &mut title[..n])
                     }
                 {
+                    let title = &mut title[..n];
                     // Title memory with the GPU's bytes put in; the copy
                     // takes the title's bytes in turn.
                     let merged = {
@@ -1462,8 +1493,12 @@ impl Shadow {
     /// range (in order). What a range took a lock for — the widened source,
     /// and under it the process's
     /// guard lock — is taken once for all of them.
-    pub(crate) fn update_ranges(&self, ranges: &[(usize, usize)]) -> Vec<usize> {
-        let mut copied = vec![0; ranges.len()];
+    pub(crate) fn update_ranges(
+        &self,
+        ranges: &[(usize, usize)],
+    ) -> smallvec::SmallVec<[usize; 4]> {
+        let mut copied = smallvec::SmallVec::new();
+        copied.resize(ranges.len(), 0);
         self.update_ranges_into(ranges, &mut copied);
         copied
     }
@@ -1505,12 +1540,12 @@ impl Shadow {
             self.widened_source.lock().unwrap_or_else(|e| e.into_inner())
         };
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let clipped: Vec<(usize, usize)> = ranges
+        let clipped: smallvec::SmallVec<[(usize, usize); 4]> = ranges
             .iter()
             .map(|&(from, to)| (from.max(start), to.min(end)))
             .collect();
         if self.tracked.is_some() {
-            let busy: Vec<bool> = clipped
+            let busy: smallvec::SmallVec<[bool; 4]> = clipped
                 .iter()
                 .map(|&(from, to)| {
                     from < to
@@ -1787,7 +1822,17 @@ impl Shadow {
         let start = self.start as usize;
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
-        crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        #[cfg(target_arch = "x86_64")]
+        let copied = self.tracked.is_some() && !self.aliased && unsafe {
+            // SAFETY: this shadow owns a separate host buffer and the
+            // refresh owns this destination range until submission.
+            crate::texture::direct_read::try_buffer_copy(at, from as *const u8, to - from)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let copied = false;
+        if !copied {
+            crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        }
         if self.has_widened.load(Ordering::Acquire) {
             self.refresh_widened(from, to);
         }
@@ -2104,6 +2149,37 @@ unsafe impl Sync for Bitmap {}
 static BITMAPS: [std::sync::OnceLock<Option<Bitmap>>; 2] =
     [const { std::sync::OnceLock::new() }; 2];
 
+thread_local! {
+    // A landing parses its own GPU-captured bitmaps. Recording threads
+    // still bind the common shader UAV through view_writes.
+    static FLIGHT_BITMAP_DATA: std::cell::Cell<Option<[usize; 2]>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn with_flight_bitmap_data<R>(data: Option<[usize; 2]>, work: impl FnOnce() -> R) -> R {
+    struct Restore(Option<[usize; 2]>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FLIGHT_BITMAP_DATA.set(self.0);
+        }
+    }
+    let _restore = Restore(FLIGHT_BITMAP_DATA.replace(data));
+    work()
+}
+
+pub(super) fn flight_bitmap_buffers() -> Option<[ID3D12Resource; 2]> {
+    Some([bitmap(false)?._buffer.clone(), bitmap(true)?._buffer.clone()])
+}
+
+fn landing_bitmap_data(memory: bool) -> Option<usize> {
+    match FLIGHT_BITMAP_DATA.get() {
+        Some(data) => {
+            let at = data[usize::from(memory)];
+            (at != 0).then_some(at)
+        }
+        None => existing_bitmap(memory).map(|b| b.data),
+    }
+}
+
 /// The bitmap of other shaders, or (`memory`) of shaders that use title
 /// memory, whose marks go back only while it is not withheld
 /// (`crate::memory::withholding`).
@@ -2172,13 +2248,11 @@ fn free_locks(words: &mut [u32]) -> usize {
 /// counts are cleared.
 pub(crate) fn take_gave_up() -> u64 {
     let dwords = (victory_shader::emit::VIEW_WRITES_BYTES / 4) as usize;
-    BITMAPS
-        .iter()
-        .filter_map(|b| b.get()?.as_ref())
-        .map(|b| {
+    [false, true].into_iter().filter_map(landing_bitmap_data)
+        .map(|data| {
             // SAFETY: the mapped buffer of `dwords` dwords; the GPU is done
             // with it (one submission runs at a time, and none runs now).
-            let words = unsafe { std::slice::from_raw_parts_mut(b.data as *mut u32, dwords) };
+            let words = unsafe { std::slice::from_raw_parts_mut(data as *mut u32, dwords) };
             take_count(words)
         })
         .sum()
@@ -2200,6 +2274,7 @@ fn existing_bitmap(memory: bool) -> Option<&'static Bitmap> {
 /// slot's stays set in the bitmap until [`forget_read`]), and the slots to
 /// clear at the next [`take_reads`].
 static READS: Mutex<(Vec<u64>, Vec<u32>)> = Mutex::new((Vec::new(), Vec::new()));
+static FLIGHT_READS_SINCE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 /// Extracts set bits from `fresh` starting at bit `base` into `out`.
 #[inline]
@@ -2229,22 +2304,22 @@ pub(crate) fn take_reads_for(max_slots: u32, scan_memory: bool) -> Vec<u32> {
     }
     let total_words64 = (victory_shader::emit::HEAP_VIEWS / 64) as usize;
     let first64 = (victory_shader::emit::VIEW_READS / 64) as usize;
-    let b0 = existing_bitmap(false);
-    let b1 = existing_bitmap(true);
+    let b0 = landing_bitmap_data(false);
+    let b1 = landing_bitmap_data(true);
     if b0.is_none() && b1.is_none() {
         return Vec::new();
     }
-    let mut slice0 = b0.map(|b| {
-        debug_assert_eq!(b.data % align_of::<u64>(), 0);
+    let mut slice0 = b0.map(|data| {
+        debug_assert_eq!(data % align_of::<u64>(), 0);
         // SAFETY: `b.data` is page-aligned (`shared_buffer`), `VIEW_READS` and
         // `HEAP_VIEWS` are multiples of 64 bits, and the GPU is idle between
         // submissions while `Host::submitted` is held.
-        unsafe { std::slice::from_raw_parts_mut((b.data as *mut u64).add(first64), total_words64) }
+        unsafe { std::slice::from_raw_parts_mut((data as *mut u64).add(first64), total_words64) }
     });
-    let mut slice1 = b1.map(|b| {
-        debug_assert_eq!(b.data % align_of::<u64>(), 0);
+    let mut slice1 = b1.map(|data| {
+        debug_assert_eq!(data % align_of::<u64>(), 0);
         // SAFETY: as above for the title-memory bitmap.
-        unsafe { std::slice::from_raw_parts_mut((b.data as *mut u64).add(first64), total_words64) }
+        unsafe { std::slice::from_raw_parts_mut((data as *mut u64).add(first64), total_words64) }
     });
     let clamped_slots = max_slots.min(victory_shader::emit::HEAP_VIEWS);
     let scan_words = (clamped_slots as usize).div_ceil(64);
@@ -2270,6 +2345,21 @@ pub(crate) fn take_reads_for(max_slots: u32, scan_memory: bool) -> Vec<u32> {
     }
     if scan_words == 0 {
         return Vec::new();
+    }
+    // The GPU cleared its live read bits after taking this snapshot.
+    // Preserve repeat reads for texture eviction's separate consumer.
+    if FLIGHT_BITMAP_DATA.get().is_some() {
+        let mut pending = FLIGHT_READS_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.len() < scan_words {
+            pending.resize(scan_words, 0);
+        }
+        for words in [slice0.as_deref(), if scan_memory { slice1.as_deref() } else { None }]
+            .into_iter().flatten()
+        {
+            for (to, from) in pending[..scan_words].iter_mut().zip(words) {
+                *to |= *from;
+            }
+        }
     }
     let tail_rem = clamped_slots % 64;
     let last_mask = if tail_rem == 0 { u64::MAX } else { (1u64 << tail_rem) - 1 };
@@ -2364,6 +2454,12 @@ pub(crate) fn reads_since() -> Vec<u32> {
     let words64 = (victory_shader::emit::HEAP_VIEWS / 64) as usize;
     let first64 = (victory_shader::emit::VIEW_READS / 64) as usize;
     let mut slots = Vec::new();
+    {
+        let mut pending = FLIGHT_READS_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, word) in pending.iter_mut().enumerate() {
+            push_set_bits64(std::mem::take(word), i as u32 * 64, &mut slots);
+        }
+    }
     for b in [false, true].into_iter().filter_map(existing_bitmap) {
         debug_assert_eq!(b.data % align_of::<u64>(), 0);
         // SAFETY: the mapped bitmap's read marks (8-byte aligned); no submission runs.
@@ -2504,13 +2600,13 @@ pub(crate) fn copy_back_marks_for(
         if memory && !scan_memory {
             continue;
         }
-        let Some(b) = existing_bitmap(memory) else {
+        let Some(data) = landing_bitmap_data(memory) else {
             continue;
         };
-        debug_assert_eq!(b.data % align_of::<u64>(), 0);
+        debug_assert_eq!(data % align_of::<u64>(), 0);
         // SAFETY: the mapped bitmap (8-byte aligned); the GPU is done with it
         // (one submission runs at a time).
-        let bits = unsafe { std::slice::from_raw_parts_mut(b.data as *mut u64, words64) };
+        let bits = unsafe { std::slice::from_raw_parts_mut(data as *mut u64, words64) };
         // Marks of offsets past the bitmap land in its last bit, no copy's.
         if (bits[words64 - 1] & (1u64 << 63)) != 0 {
             bits[words64 - 1] &= !(1u64 << 63);
@@ -2791,6 +2887,137 @@ static ALIASED: RwLock<BTreeMap<u64, Arc<Shadow>>> = RwLock::new(BTreeMap::new()
 static ALIASED_SPAN: AtomicU64 = AtomicU64::new(0);
 static ALIASED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// At most one large physical buffer opened on its existing section pages.
+/// Its address and registry entry are changed under the ALIASED write lock.
+static MAPPED_ALIAS: AtomicU64 = AtomicU64::new(0);
+static DIRECT_MAPPING_COUNT: AtomicU64 = AtomicU64::new(0);
+
+const MIN_MAPPED_ALIAS_BYTES: u64 = 128 << 20;
+const MAX_MAPPED_ALIAS_BYTES: u64 = 256 << 20;
+pub(crate) const DIRECT_MAPPING_ALIGN: u64 = 16 << 10;
+
+fn mapped_alias_enabled(loose: bool) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SETTING: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *SETTING.get_or_init(|| {
+        std::env::var_os("VICTORY_ALIAS_MAPPED").map(|v| crate::switch::value_is_on(Some(&v)))
+    });
+    asked.unwrap_or(!loose) && *ENABLED.get_or_init(|| {
+        crate::watch::rosetta()
+            && crate::watch::fault_tracking()
+            && crate::switch::on("VICTORY_D3D12_WRITABLE_ALIAS")
+            && std::env::var_os("VICTORY_ALIAS_BUFFERS").is_none_or(|v| {
+                crate::switch::value_is_on(Some(&v))
+            })
+    })
+}
+
+fn direct_mapping(copy: &Shadow) -> bool {
+    copy.residency.as_ref().is_some_and(|residency| residency.direct_mapping)
+}
+
+fn large_physical_buffer(start: u64, len: u64) -> bool {
+    let page = crate::watch::PAGE as u64;
+    if start == 0 || !start.is_multiple_of(page) || !len.is_multiple_of(page)
+        || !(MIN_MAPPED_ALIAS_BYTES..=MAX_MAPPED_ALIAS_BYTES).contains(&len)
+    {
+        return false;
+    }
+    PHYSICAL_RUNS.get()
+        .and_then(|lookup| lookup(start as usize, len as usize))
+        .is_some_and(|(pages, _, sections)| pages as u64 == len / page && sections == 1)
+}
+
+#[derive(Clone, Copy)]
+enum MappedAliasReject {
+    Bounds,
+    Occupied,
+    PhysicalAlias,
+    MappingBusy,
+    HostMapping,
+}
+
+const MAPPED_REJECT_NAMES: [&str; 5] = [
+    "span exceeds bound", "overlapping buffer", "other physical views",
+    "mapping busy", "host mapping refused",
+];
+static LOOSE_ALIAS_REJECTIONS: Mutex<[(u64, u64, u64, u64); MAPPED_REJECT_NAMES.len()]> =
+    Mutex::new([(0, 0, 0, 0); MAPPED_REJECT_NAMES.len()]);
+
+fn open_mapped_alias(start: u64, len: u64, loose: bool) -> Result<Arc<Shadow>, MappedAliasReject> {
+    use MappedAliasReject as Reject;
+    let end = start.checked_add(len).ok_or(Reject::Bounds)?;
+    let host = host().ok_or(Reject::HostMapping)?;
+    let writing = crate::watch::writing(start as usize, len as usize);
+    writing.with_stable_mapping(|| {
+        if crate::watch::aliased(start as usize, len as usize) {
+            return Some(Err(Reject::PhysicalAlias));
+        }
+        let mut map = ALIASED.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(copy) = find_covering_in_map(&map, ALIASED_SPAN.load(Ordering::Relaxed), start, end) {
+            return Some(Ok(copy.clone()));
+        }
+        if (!loose && MAPPED_ALIAS.load(Ordering::Relaxed) != 0)
+            || map.range(..end).next_back().is_some_and(|(&s, copy)| s + copy.len > start)
+        {
+            return Some(Err(Reject::Occupied));
+        }
+        let Some(opened) = host.open_mapped_buffer(start as usize, len as usize, loose) else {
+            return Some(Err(Reject::HostMapping));
+        };
+        crate::host::name(&opened.buffer, || format!("shared title memory {start:#x}+{len:#x}"));
+        let shadow = Shadow::new_in_place(opened, start, len);
+        ALIASED_SPAN.fetch_max(len, Ordering::Relaxed);
+        map.insert(start, shadow.clone());
+        if !loose {
+            MAPPED_ALIAS.store(start, Ordering::Relaxed);
+            tracing::info!(target: "victory_gpu::host", start = format_args!("{start:#x}"), len,
+                "large mapped physical buffer opened zero-copy");
+        }
+        DIRECT_MAPPING_COUNT.fetch_add(1, Ordering::Release);
+        ALIASED_COUNT.fetch_add(1, Ordering::Release);
+        changed();
+        Some(Ok(shadow))
+    }).unwrap_or(Err(Reject::MappingBusy))
+}
+
+/// Section views can be unmapped or acquire another virtual view of their
+/// pages. Stop resolving new bindings to the old buffer in either case.
+pub(crate) fn forget_mapped_alias(at: usize, len: usize) {
+    if len == 0 || DIRECT_MAPPING_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let from = at as u64;
+    let to = from.saturating_add(len as u64);
+    let removed = {
+        let mut map = ALIASED.write().unwrap_or_else(|e| e.into_inner());
+        let first = map.range(..from).next_back()
+            .filter(|&(start, copy)| from < *start + copy.len)
+            .map_or(from, |(&start, _)| start);
+        let starts: smallvec::SmallVec<[u64; 4]> = map.range(first..to)
+            .filter_map(|(&start, copy)| direct_mapping(copy).then_some(start))
+            .collect();
+        let mut removed = smallvec::SmallVec::<[Arc<Shadow>; 4]>::new();
+        for start in starts {
+            if let Some(copy) = map.remove(&start) {
+                if MAPPED_ALIAS.load(Ordering::Relaxed) == start {
+                    MAPPED_ALIAS.store(0, Ordering::Relaxed);
+                }
+                removed.push(copy);
+            }
+        }
+        if !removed.is_empty() {
+            DIRECT_MAPPING_COUNT.fetch_sub(removed.len() as u64, Ordering::Release);
+            ALIASED_COUNT.fetch_sub(removed.len(), Ordering::Release);
+            changed();
+        }
+        removed
+    };
+    for copy in removed {
+        crate::bindless::forget_shadow(Arc::as_ptr(&copy) as usize);
+    }
+}
+
 pub(crate) fn has_aliased_overlap(start: u64, end: u64) -> bool {
     if ALIASED_COUNT.load(Ordering::Acquire) == 0 {
         return false;
@@ -2854,7 +3081,13 @@ pub(crate) fn unregister_aliased(start: u64) -> bool {
     let removed = {
         let mut map = ALIASED.write().unwrap_or_else(|e| e.into_inner());
         let removed = map.remove(&start);
-        if removed.is_some() {
+        if let Some(copy) = &removed {
+            if direct_mapping(copy) {
+                DIRECT_MAPPING_COUNT.fetch_sub(1, Ordering::Release);
+            }
+            if MAPPED_ALIAS.load(Ordering::Relaxed) == start {
+                MAPPED_ALIAS.store(0, Ordering::Release);
+            }
             ALIASED_COUNT.fetch_sub(1, Ordering::Release);
             changed();
         }
@@ -3175,6 +3408,18 @@ pub(crate) fn log_held() {
         aliased.0,
         aliased.1,
     );
+    let rejected = std::mem::take(
+        &mut *LOOSE_ALIAS_REJECTIONS.lock().unwrap_or_else(|e| e.into_inner()),
+    );
+    for (reason, (count, bytes, largest, start)) in MAPPED_REJECT_NAMES.into_iter().zip(rejected) {
+        if count > 0 {
+            let mapping = memory_kind(start as usize);
+            tracing::info!(
+                reason, windows = count, bytes, largest, start = format_args!("{start:#x}"),
+                %mapping, "loose alias fell back to a host copy"
+            );
+        }
+    }
     physical_census::log();
 }
 
@@ -3220,6 +3465,25 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
+/// A host buffer already backing this range. Do not allocate a new shadow
+/// for an operation the CPU can otherwise execute directly.
+pub(crate) fn find_live(address: u64, end: u64) -> Option<Arc<Shadow>> {
+    if end <= address {
+        return None;
+    }
+    if let Some(shadow) = find_aliased_covering(address, end) {
+        return Some(shadow);
+    }
+    {
+        let map = buffers_read();
+        if let Some(key) = enclosing(&map, MAX_SPAN.load(Ordering::Relaxed), address, end) {
+            return map.get(&key)?.shadow.clone();
+        }
+    }
+    let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    enclosing_window(&map, LOOSE_SPAN.load(Ordering::Relaxed), address, end).cloned()
+}
+
 fn find_uncached(address: u64, end: u64) -> Option<Arc<Shadow>> {
     // Direct title memory over pages shown at two addresses keeps its
     // copies (`crate::direct::refuses`).
@@ -3254,12 +3518,29 @@ fn find_uncached(address: u64, end: u64) -> Option<Arc<Shadow>> {
     // lookup takes its own, which it holds while it tells the trackers of
     // a mapping (and they may read the buffers).
     let mut tiled = found.and_then(|(key, len)| Some((key, crate::tiled::make(key.0, len)?)));
+    // The physical-page lookup takes the runtime's mapping lock. Do it
+    // before taking BUFFERS, then recheck the entry and section pages.
+    let mapped = found.filter(|&(key, len)| {
+        tiled.is_none()
+            && (MIN_MAPPED_ALIAS_BYTES..=MAX_MAPPED_ALIAS_BYTES).contains(&len)
+            && mapped_alias_enabled(false)
+            && large_physical_buffer(key.0, len)
+    });
     let mut map = buffers();
     let key = enclosing(&map, MAX_SPAN.load(Ordering::Relaxed), address, end);
     let Some(key) = key else {
         drop(map);
         return loose(address, end);
     };
+    if let Some((mapped_key, len)) = mapped
+        && key == mapped_key
+        && map.get(&key).is_some_and(|entry| entry.shadow.is_none() && entry.end - key.0 == len)
+        && !map.range((key.0.saturating_sub(MAX_SPAN.load(Ordering::Relaxed)), 0)..(key.0 + len, 0))
+            .any(|(_, entry)| entry.end > key.0 && entry.shadow.is_some())
+        && let Ok(alias) = open_mapped_alias(key.0, len, false)
+    {
+        return Some(alias);
+    }
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none()
         && let Some((_, copy)) = tiled.take().filter(|(k, _)| *k == key)
@@ -3375,6 +3656,66 @@ fn enclosing_window<V>(windows: &BTreeMap<(u64, u64), V>, span: u64, address: u6
         .map(|(_, v)| v)
 }
 
+/// Clip the window around the requested Metal pages. Never open bytes held
+/// by an independent shadow or a guard page already shown at another VA.
+fn clip_loose_span(
+    span: (u64, u64),
+    need: (u64, u64),
+    occupied: impl IntoIterator<Item = (u64, u64)>,
+) -> Option<(u64, u64)> {
+    let (mut from, mut to) = span;
+    for (start, end) in occupied {
+        if end <= need.0 {
+            from = from.max(end.checked_next_multiple_of(DIRECT_MAPPING_ALIGN)?);
+        } else if start >= need.1 {
+            to = to.min(start & !(DIRECT_MAPPING_ALIGN - 1));
+        } else {
+            return None;
+        }
+    }
+    Some((from, to))
+}
+
+fn try_loose_alias(
+    start: u64,
+    end: u64,
+    address: u64,
+    need_end: u64,
+) -> Result<Arc<Shadow>, MappedAliasReject> {
+    use MappedAliasReject as Reject;
+    let narrow = (
+        address & !(DIRECT_MAPPING_ALIGN - 1),
+        need_end.checked_next_multiple_of(DIRECT_MAPPING_ALIGN).ok_or(Reject::Bounds)?,
+    );
+    if narrow.1 - narrow.0 > MAX_MAPPED_ALIAS_BYTES {
+        return Err(Reject::Bounds);
+    }
+    let span = if end - start <= MAX_MAPPED_ALIAS_BYTES { (start, end) } else { narrow };
+    let buffers = buffers_read();
+    let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    let (from, to) = span;
+    let registered = buffers
+        .range((from.saturating_sub(MAX_SPAN.load(Ordering::Relaxed)), 0)..(to, 0))
+        .map(|(&(start, _), entry)| (start, entry.end));
+    let copied = loose
+        .range((from.saturating_sub(LOOSE_SPAN.load(Ordering::Relaxed)), 0)..(to, 0))
+        .map(|(&(start, len), _)| (start, start + len));
+    let (from, to) = clip_loose_span(span, narrow, registered.chain(copied)).ok_or(Reject::Occupied)?;
+    let page = PAGE as u64;
+    // Linked guard pages outside the request can be clipped. Links within
+    // it still require the copy path. The opener rechecks the survivors.
+    let linked = crate::watch::alias_links(from as usize, (to - from) as usize)
+        .into_iter().map(|(p, _)| (p as u64 * page, (p as u64 + 1) * page));
+    let (from, to) = clip_loose_span((from, to), narrow, linked)
+        .ok_or(Reject::PhysicalAlias)?;
+    match open_mapped_alias(from, to - from, true) {
+        Err(Reject::HostMapping) if (from, to) != narrow => {
+            open_mapped_alias(narrow.0, narrow.1 - narrow.0, true)
+        }
+        result => result,
+    }
+}
+
 /// The window copy for `[address, end)` outside buffers: one already made
 /// that holds it (a range spanning two windows has one of its own, which
 /// later ranges in it share), else a new one. None for memory that is not
@@ -3424,6 +3765,29 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
             enclosing_window(&map, LOOSE_SPAN.load(Ordering::Relaxed), address, end)
         {
             return Some(shadow.clone());
+        }
+    }
+    if mapped_alias_enabled(true) {
+        drop(map);
+        let rejection = match try_loose_alias(start, rounded_end, address, end) {
+            Ok(shadow) => return Some(shadow),
+            Err(reason) => reason,
+        };
+        map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(shadow) = find_aliased(address, end) {
+            return Some(shadow);
+        }
+        if let Some(shadow) = enclosing_window(&map, LOOSE_SPAN.load(Ordering::Relaxed), address, end) {
+            return Some(shadow.clone());
+        }
+        if cfg!(feature = "diagnostics") {
+            let mut rejected = LOOSE_ALIAS_REJECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+            let (count, bytes, biggest, at) = &mut rejected[rejection as usize];
+            *count += 1;
+            *bytes += len;
+            if len > *biggest {
+                (*biggest, *at) = (len, start);
+            }
         }
     }
     // Zero-copy instead of a copy per submission, where the whole window is
@@ -4235,6 +4599,62 @@ fn idle(copy: &Arc<Shadow>, tables: usize, frame: u64) -> bool {
     frame.saturating_sub(copy.used.load(Ordering::Relaxed)) >= IDLE_FRAMES && settled(copy, tables)
 }
 
+/// Limit duplicate loose memory before the system is under pressure. Keep
+/// recent windows and windows that still have work using them.
+const LOOSE_COPY_BUDGET: u64 = 512 << 20;
+const COLD_LOOSE_FRAMES: u64 = 4;
+
+pub(crate) fn release_cold_loose(frame: u64) -> (usize, u64) {
+    if !release_enabled() || !frame.is_multiple_of(4) {
+        return (0, 0);
+    }
+    let budget = if crate::resource::small_unified_mac() { 384 << 20 } else { LOOSE_COPY_BUDGET };
+    let gone = take_cold_loose(frame, budget, |_| true);
+    let (count, bytes, remade) = note_released(&gone);
+    if count > 0 {
+        tracing::info!(copies = count, bytes, made_again = remade, "cold loose host copies evicted");
+    }
+    (count, bytes)
+}
+
+fn take_cold_loose(
+    frame: u64,
+    budget: u64,
+    within: impl Fn(&Shadow) -> bool,
+) -> Vec<Arc<Shadow>> {
+    let mut loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    let copies = || loose.iter().filter(|(_, copy)| !copy.aliased && within(copy));
+    let total: u64 = copies().map(|(_, copy)| copy.len).sum();
+    if total <= budget {
+        return Vec::new();
+    }
+    let mut candidates: Vec<_> = copies()
+        .filter_map(|(&key, copy)| {
+            let used = copy.used.load(Ordering::Relaxed);
+            // Count only backing that can actually be freed. A page table
+            // or a saved command list can still use an otherwise cold copy.
+            (frame.saturating_sub(used) >= COLD_LOOSE_FRAMES && settled(copy, 0))
+                .then_some((used, key))
+        })
+        .collect();
+    candidates.sort_unstable();
+    let mut gone = Vec::new();
+    let mut remaining = total;
+    for (_, key) in candidates {
+        if remaining <= budget {
+            break;
+        }
+        if let Some(copy) = loose.remove(&key) {
+            remaining -= copy.len;
+            gone.push(copy);
+        }
+    }
+    if !gone.is_empty() {
+        changed();
+    }
+    gone
+}
+
 /// When a copy was last asked for, or the time now: milliseconds
 /// ([`crate::resource::now_ms`]) and presented frames.
 type Stamp = (u64, u64);
@@ -4575,6 +4995,114 @@ pub(crate) mod tests {
     use super::*;
     use crate::backend::{HostCommands, HostCompute, HostGpu};
 
+    #[test]
+    fn cold_loose_budget_recreates_a_copy_from_current_title_bytes() {
+        let p = crate::watch::tests::pool(1);
+        let at = p as u64;
+        // SAFETY: the test owns this committed page.
+        unsafe { (p as *mut u32).write_volatile(0x1122_3344) };
+        let Some(copy) = loose(at, at + 4) else { return };
+        assert!(!copy.is_aliased());
+        let frame = COLD_LOOSE_FRAMES + 10;
+        copy.used.store(10, Ordering::Relaxed);
+        assert_eq!(copy.update(p, 4).min(4), 4);
+        assert_eq!(copy.read_host(at, 1), [0x1122_3344]);
+        let mine = |candidate: &Shadow| candidate.start <= at && at < candidate.start + candidate.len;
+        assert!(take_cold_loose(frame, 0, mine).is_empty(), "still held by a caller");
+        let old = Arc::downgrade(&copy);
+        drop(copy);
+        assert!(take_cold_loose(frame - 1, 0, mine).is_empty(), "still warm");
+        assert_eq!(take_cold_loose(frame, 0, mine).len(), 1);
+        assert!(old.upgrade().is_none());
+        // SAFETY: the same committed page, after the former shadow has gone.
+        unsafe { (p as *mut u32).write_volatile(0xaabb_ccdd) };
+        let recreated = loose(at, at + 4).expect("recreate a cold loose copy");
+        assert_eq!(recreated.update(p, 4).min(4), 4);
+        assert_eq!(recreated.read_host(at, 1), [0xaabb_ccdd]);
+        assert!(drop_copy(&recreated));
+        drop(recreated);
+        crate::watch::tests::free(p);
+    }
+
+    #[test]
+    fn loose_alias_is_gpu_coherent_and_invalidated_on_unmap() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+        };
+
+        if !mapped_alias_enabled(true) {
+            return;
+        }
+        let host = host().expect("run with the Metal D3D12 bridge");
+        assert!(crate::watch::fault_tracking(), "run with VICTORY_FAULT_TRACKING=1");
+        let len = 2 * PAGE;
+        // SAFETY: anonymous section and a view owned by the test.
+        let (section, view) = unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE,
+                0, len as u32, std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            (section, MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len))
+        };
+        let address = view.Value as usize;
+        assert_ne!(address, 0);
+        let at = (address + PAGE + DIRECT_MAPPING_ALIGN as usize) as u64;
+        let copy = find(at, 4).expect("in-place section view");
+        assert!(copy.is_aliased());
+        assert!(direct_mapping(&copy));
+        assert_eq!(copy.range(), (at, DIRECT_MAPPING_ALIGN));
+        assert!(Arc::ptr_eq(&copy, &find(at, 4).unwrap()));
+        let sibling = find(address as u64, 4).expect("second loose alias in the same section");
+        assert!(direct_mapping(&sibling));
+        let (upload, upload_ptr) = host.upload_buffer(64).expect("upload buffer");
+        let (readback, readback_ptr) = host.shared_buffer(64).expect("readback buffer");
+        // SAFETY: both writes are to live CPU mappings before submission.
+        unsafe {
+            (at as *mut u32).write_volatile(0x0123_4567);
+            upload_ptr.cast::<u32>().write_volatile(0x89ab_cdef);
+        }
+        assert_eq!(copy.update(at as usize, 4), 0);
+        let list = host.new_list().expect("command list");
+        list.copy_buffer(&readback, 0, &copy.buffer, copy.offset(at), 4);
+        list.keep(&readback);
+        HostCommands::close(&list);
+        host.execute(&[&list]);
+        // SAFETY: the readback is mapped and the copy completed.
+        assert_eq!(unsafe { readback_ptr.cast::<u32>().read_volatile() }, 0x0123_4567);
+
+        let list = host.new_list().expect("command list");
+        list.copy_buffer(&copy.buffer, copy.offset(at), &upload, 0, 4);
+        list.keep(&upload);
+        HostCommands::close(&list);
+        host.execute(&[&list]);
+        // SAFETY: the original section view is live and the write completed.
+        assert_eq!(unsafe { (at as *const u32).read_volatile() }, 0x89ab_cdef);
+        assert_eq!(copy.copy_back(at as usize, 4), 0);
+
+        let unmapping = crate::watch::title_memory_unmapping(address, len);
+        assert!(find_aliased(at, at + 4).is_none());
+        assert!(find_aliased(address as u64, address as u64 + 4).is_none());
+        assert!(try_loose_alias(at, at + DIRECT_MAPPING_ALIGN, at, at + 4).is_err());
+        // SAFETY: owned section and view, after all recorded work completed.
+        unsafe {
+            assert_ne!(UnmapViewOfFile(view), 0);
+            assert_ne!(CloseHandle(section), 0);
+        }
+        drop(unmapping);
+    }
+
+    #[test]
+    fn loose_alias_clips_around_occupied_pages_without_trimming_the_request() {
+        let align = DIRECT_MAPPING_ALIGN;
+        let window = (align, 10 * align);
+        let request = (4 * align, 6 * align);
+        let occupied = [(2 * align, 2 * align + 1), (8 * align + 1, 9 * align)];
+        assert_eq!(clip_loose_span(window, request, occupied), Some((3 * align, 8 * align)));
+        assert_eq!(clip_loose_span(window, request, [(6 * align - 1, 7 * align)]), None);
+    }
+
     /// A shader's read mark of heap slot `slot` in the bitmap of shaders
     /// that use title memory (`memory`) or of the others.
     pub(crate) fn mark_read(memory: bool, slot: u32) {
@@ -4626,7 +5154,7 @@ pub(crate) mod tests {
         // SAFETY: writes within our three-page pool.
         unsafe { (p as *mut u8).write_bytes(0x5a, len) };
         assert_eq!(
-            copy.update_ranges(&[(p, p + PAGE), (p + 2 * PAGE, p + len)]),
+            copy.update_ranges(&[(p, p + PAGE), (p + 2 * PAGE, p + len)]).as_slice(),
             [PAGE, PAGE]
         );
         assert_eq!(copy.read_host(p as u64, 1), [0x5a5a5a5a]);

@@ -425,11 +425,13 @@ pub(crate) enum Early {
     /// `VICTORY_PREP_AHEAD=ranges`: the new flight reads title memory on
     /// the CPU (a fill or texture staging that overlaps writes, or host work).
     CpuRead,
+    /// Shadowed bottom-of-pipe writes must land before another GPU launch.
+    ShadowedWrite,
 }
 
 /// [`AHEAD`]'s slots: flights prepared while one was in the air, of them
 /// launched while it still was, then one per [`Early`].
-const AHEAD_SLOTS: usize = 2 + Early::CpuRead as usize + 1;
+const AHEAD_SLOTS: usize = 2 + Early::ShadowedWrite as usize + 1;
 
 /// Fence-wait microseconds incurred by preparation, indexed by the early
 /// landing reason. Copy-back and callbacks after the fence are excluded.
@@ -474,6 +476,12 @@ pub(crate) struct Writes {
     written: std::collections::HashSet<usize>,
     /// Whether its shaders mark what they write.
     marks: bool,
+    shadowed_spans: Vec<(usize, usize)>,
+    /// Exact writes, before page rounding and conservative shader marks.
+    copy_source_writes: Vec<(usize, usize, CopySourceWriter)>,
+    // Writes that can change title bytes when the CPU lands a flight.
+    // Aliased GPU writes are published on the queue and bypass this list.
+    queued_copy_blockers: Vec<(usize, usize)>,
 }
 
 impl Writes {
@@ -481,14 +489,89 @@ impl Writes {
     pub(crate) fn span(&mut self, from: usize, to: usize) {
         if from < to {
             self.spans.push((from, to));
+            if queued_title_copies_enabled() {
+                self.queued_copy_blockers.push((from, to));
+            }
         }
     }
 
     /// Adds a declared write of copy `copy` at `[from, to)`.
     pub(crate) fn declared(&mut self, copy: usize, from: usize, to: usize) {
         let page = crate::watch::PAGE;
+        self.track_copy_source(from, to, CopySourceWriter::Gpu);
         self.written.insert(copy);
         self.span(from / page * page, to.div_ceil(page).saturating_mul(page));
+    }
+
+    /// A declared mark range protects its pages and the copy's write state.
+    /// Its bounds tell us which bytes might change, never which were written.
+    pub(crate) fn bounded_mark(&mut self, copy: usize, from: usize, to: usize) {
+        let page = crate::watch::PAGE;
+        self.written.insert(copy);
+        self.span(from / page * page, to.div_ceil(page).saturating_mul(page));
+    }
+
+    /// Protect the tracked page and keep GPU dispatch behind the CPU write.
+    pub(crate) fn shadowed_write(&mut self, copy: usize, from: usize, to: usize) {
+        let page = crate::watch::PAGE;
+        let start = from / page * page;
+        let end = to.div_ceil(page).saturating_mul(page);
+        self.track_copy_source(from, to, CopySourceWriter::Cpu);
+        self.written.insert(copy);
+        self.span(start, end);
+        self.shadowed_spans.push((start, end));
+        for alias in crate::watch::alias_pages(start, end - start) {
+            let start = alias.saturating_mul(page);
+            let end = start.saturating_add(page);
+            self.span(start, end);
+            self.shadowed_spans.push((start, end));
+        }
+    }
+
+    pub(crate) fn aliased_gpu_write(&mut self, from: usize, to: usize) {
+        self.track_copy_source(from, to, CopySourceWriter::Gpu);
+        self.aliased_gpu_span(from, to);
+    }
+
+    pub(super) fn aliased_gpu_span(&mut self, from: usize, to: usize) {
+        if from < to {
+            self.spans.push((from, to));
+        }
+    }
+
+    fn blocks_queued_copy(&self, from: usize, to: usize, aliased: bool) -> bool {
+        if aliased {
+            self.queued_copy_blockers.iter().any(|&(a, b)| a < to && from < b)
+        } else {
+            // A copied endpoint can need the title bytes or a CPU merge,
+            // including where it only partly covers a live alias.
+            self.overlaps(from, to)
+        }
+    }
+
+    pub(crate) fn cpu_write(&mut self, from: usize, to: usize) {
+        self.track_copy_source(from, to, CopySourceWriter::Cpu);
+        self.span(from, to);
+    }
+
+    fn track_copy_source(&mut self, from: usize, to: usize, writer: CopySourceWriter) {
+        if from < to && title_copy_ranges_enabled() {
+            self.copy_source_writes.push((from, to, writer));
+        }
+    }
+
+    fn copy_source_writer(&self, from: usize, to: usize) -> CopySourceWriter {
+        let mut writer = CopySourceWriter::Conservative;
+        for &(a, b, candidate) in &self.copy_source_writes {
+            if from < b && a < to {
+                // A CPU write can replace a shader's result on landing.
+                if candidate == CopySourceWriter::Cpu {
+                    return candidate;
+                }
+                writer = candidate;
+            }
+        }
+        writer
     }
 
     /// Adds every byte of copy `copy` at `[from, to)`.
@@ -508,6 +591,9 @@ impl Writes {
         self.whole.extend(&other.whole);
         self.written.extend(&other.written);
         self.marks |= other.marks;
+        self.shadowed_spans.extend_from_slice(&other.shadowed_spans);
+        self.copy_source_writes.extend_from_slice(&other.copy_source_writes);
+        self.queued_copy_blockers.extend_from_slice(&other.queued_copy_blockers);
     }
 
     /// Sorts and merges the spans.
@@ -563,7 +649,9 @@ impl Writes {
         if w.marks {
             for (copy, from, len, aliased_only) in crate::shadow::mark_owner_extents() {
                 if aliased_only {
-                    w.span(from, from + len);
+                    // CPU reads still wait for this GPU write. Same-queue
+                    // blits can read the live buffer after the producer.
+                    w.aliased_gpu_span(from, from + len);
                 } else {
                     w.whole(copy, from, from + len);
                 }
@@ -602,6 +690,15 @@ pub(crate) fn conflicts_gpu_write(copy: usize, address: usize, len: usize) -> bo
     })
 }
 
+/// Check pending CPU writes before a refresh can skip a currently clean copy.
+pub(crate) fn pending_shadowed_write(from: usize, to: usize) -> bool {
+    AHEAD_OF.with(|w| {
+        w.borrow().as_ref().is_some_and(|w| {
+            from < to && w.shadowed_spans.iter().any(|&(a, b)| from < b && a < to)
+        })
+    })
+}
+
 /// Before a preparation refreshes `[address, address + len)` of copy
 /// `copy`: lands the flight in the air first if it writes there.
 #[allow(dead_code)]
@@ -618,6 +715,108 @@ pub(crate) fn before_gpu_write(copy: usize, address: usize, len: usize) {
     if conflicts_gpu_write(copy, address, len) {
         land_ahead(Early::Overlap);
     }
+}
+
+#[derive(Clone, Copy)]
+enum TitleCopyBlocker {
+    DirectMemory,
+    DestinationAlias,
+    SourceAlias,
+    SourceWrite,
+    DestinationWrite,
+    BothWrite,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopySourceWriter {
+    Cpu,
+    Gpu,
+    Conservative,
+}
+
+static TITLE_COPY_SOURCE_WRITERS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+static TITLE_COPY_BLOCKERS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static QUEUED_TITLE_COPIES: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+static QUEUED_COPY_FALLBACKS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Before copying title memory during preparation. The footprint tracks GPU
+/// writes, so a destination the GPU can read directly still requires landing.
+pub(super) fn before_title_copies(runs: &[&HostList]) {
+    if !title_copy_ranges_enabled() {
+        land_ahead(Early::TitleCopy);
+        return;
+    }
+    if PREPARING_AHEAD.with(std::cell::Cell::get).is_none() {
+        return;
+    }
+    let reason = if crate::direct::active() {
+        Some(TitleCopyBlocker::DirectMemory)
+    } else {
+        AHEAD_OF.with(|footprint| {
+            let footprint = footprint.borrow();
+            let mut reason = None;
+            runs.iter().any(|list| {
+                list.conflicting_title_copy(|dst, src, len| {
+                    if len == 0 {
+                        return false;
+                    }
+                    let (dst_end, src_end) = (dst.saturating_add(len), src.saturating_add(len));
+                    reason = if crate::watch::aliased(dst, len) {
+                        Some(TitleCopyBlocker::DestinationAlias)
+                    } else if crate::watch::aliased(src, len) {
+                        Some(TitleCopyBlocker::SourceAlias)
+                    } else if crate::shadow::has_aliased_overlap(dst as u64, dst_end as u64) {
+                        Some(TitleCopyBlocker::DestinationAlias)
+                    } else {
+                        footprint.as_ref().and_then(|writes| {
+                            let (dst_page, dst_page_end) = super::touched(dst, dst_end);
+                            let src_overlap = writes.overlaps(src, src_end);
+                            if src_overlap {
+                                let writer = writes.copy_source_writer(src, src_end);
+                                TITLE_COPY_SOURCE_WRITERS[writer as usize].fetch_add(1, Ordering::Relaxed);
+                            }
+                            match (src_overlap, writes.overlaps(dst_page, dst_page_end)) {
+                                (true, true) => Some(TitleCopyBlocker::BothWrite),
+                                (true, false) => Some(TitleCopyBlocker::SourceWrite),
+                                (false, true) => Some(TitleCopyBlocker::DestinationWrite),
+                                (false, false) => None,
+                            }
+                        })
+                    };
+                    reason.is_some()
+                })
+            });
+            reason
+        })
+    };
+    if let Some(reason) = reason {
+        TITLE_COPY_BLOCKERS[reason as usize].fetch_add(1, Ordering::Relaxed);
+        land_ahead(Early::TitleCopy);
+    }
+}
+
+fn title_copy_ranges_enabled() -> bool {
+    #[cfg(test)]
+    if TEST_TITLE_COPY_RANGES.with(std::cell::Cell::get) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PREP_TITLE_COPY_RANGES"))
+}
+
+fn queued_title_copies_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::watch::rosetta()
+            && std::env::var_os("VICTORY_GPU_TITLE_COPIES").is_none_or(|v| v != "0")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TITLE_COPY_RANGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Before a preparation reads title memory on the CPU: `[address, address
@@ -806,6 +1005,12 @@ pub(crate) fn prep_ranges_enabled() -> bool {
     })
 }
 
+fn flight_mark_snapshots_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::watch::rosetta()
+        && std::env::var_os("VICTORY_FLIGHT_MARK_SNAPSHOTS").is_none_or(|v| v != "0"))
+}
+
 /// The frame report's line for asynchronous submission, per frame over
 /// `frames` frames: nothing unless a flight was launched.
 pub(crate) fn log_frame(frames: f64) {
@@ -850,6 +1055,29 @@ pub(crate) fn log_frame(frames: f64) {
     }
     if prep_ahead_enabled() {
         let per = |n: u64| n as f64 / frames;
+        if title_copy_ranges_enabled() {
+            let [direct, dst_alias, src_alias, src_write, dst_write, both_write] =
+                TITLE_COPY_BLOCKERS.each_ref().map(|a| per(a.swap(0, Ordering::Relaxed)));
+            let [cpu, gpu, conservative] =
+                TITLE_COPY_SOURCE_WRITERS.each_ref().map(|a| per(a.swap(0, Ordering::Relaxed)));
+            tracing::info!(
+                "title-copy source dependencies per frame: CPU completion {cpu:.1}, \
+                 declared GPU write {gpu:.1}, conservative footprint {conservative:.1}"
+            );
+            tracing::info!(
+                "title-copy landing reasons per frame: direct memory {direct:.1}, destination alias {dst_alias:.1}, \
+                 source alias {src_alias:.1}, source overlaps pending write {src_write:.1}, \
+                 destination overlaps pending write {dst_write:.1}, both overlap pending writes {both_write:.1}"
+            );
+        }
+        if prep_ranges_enabled() {
+            let [callbacks, readbacks, shadowed] =
+                AHEAD_BLOCKERS.each_ref().map(|a| per(a.swap(0, Ordering::Relaxed)));
+            tracing::info!(
+                "prep-ahead unknown footprints per frame: callbacks {callbacks:.1}, \
+                 read-backs {readbacks:.1}, bottom-of-pipe writes into host copies {shadowed:.1}"
+            );
+        }
         let p = PROBE.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
         let r = &p[Probe::Optimistic as usize + 1..];
         tracing::info!(
@@ -872,7 +1100,7 @@ pub(crate) fn log_frame(frames: f64) {
              was {:.1}; landed it first for: not quiet at landing {:.1}, eviction {:.1}, view remake {:.1}, \
              barrier lists {:.1}, heap fill {:.1}, title copies {:.1}, marks of the new one {:.1}, no second \
              mark {:.1}; behind one not quiet by ranges {:.1} (VICTORY_PREP_AHEAD=ranges), landed it first for \
-             what it writes {:.1}, CPU reads {:.1}",
+             what it writes {:.1}, CPU reads {:.1}, shadowed bottom-of-pipe writes before launch {:.1}",
             per(ahead[0]),
             per(ahead[1]),
             per(ahead[2]),
@@ -886,6 +1114,7 @@ pub(crate) fn log_frame(frames: f64) {
             per(BEHIND_BY_RANGES.swap(0, Ordering::Relaxed)),
             per(ahead[10]),
             per(ahead[11]),
+            per(ahead[12]),
         );
         #[cfg(feature = "diagnostics")]
         {
@@ -902,9 +1131,62 @@ pub(crate) fn log_frame(frames: f64) {
                 ms(other),
             );
         }
+        let queued = QUEUED_TITLE_COPIES.swap(0, Ordering::Relaxed);
+        if queued > 0 {
+            tracing::info!("title copies queued as GPU blits per frame: {:.1}", per(queued));
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let [no_ahead, batch, queue, landing, list] =
+                QUEUED_COPY_FALLBACKS.each_ref().map(|c| per(c.swap(0, Ordering::Relaxed)));
+            if no_ahead + batch + queue + landing + list > 0.0 {
+                tracing::info!(
+                    "title-blit fallback batches/frame: no preparation overlap {no_ahead:.1}, multiple lists {batch:.1}, cross-queue or direct arena {queue:.1}, landing dependency {landing:.1}, list or backing ineligible {list:.1}"
+                );
+            }
+        }
     }
 }
 
+
+/// Opt in to preparing behind known bottom-of-pipe writes into host copies.
+pub(crate) fn shadowed_writes_enabled() -> bool {
+    #[cfg(test)]
+    if TEST_SHADOWED_WRITES.with(std::cell::Cell::get) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PREP_SHADOWED_WRITES"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SHADOWED_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Narrow marks only on lists whose writes are fully declared at recording.
+pub(crate) fn bounded_marks_enabled() -> bool {
+    #[cfg(test)]
+    if TEST_BOUNDED_MARKS.with(std::cell::Cell::get) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PREP_BOUNDED_MARKS"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BOUNDED_MARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// First reason a submission cannot provide a safe landing footprint.
+pub(crate) enum AheadBlocker {
+    Callback,
+    ReadBack,
+    ShadowedWrite,
+}
+
+static AHEAD_BLOCKERS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Why a landed flight was not quiet at landing, as bits of the probe below.
 #[derive(Clone, Copy)]
@@ -1077,6 +1359,7 @@ struct InFlight {
     fence_value: u64,
     queue_fence_value: u64,
     is_async: bool,
+    captured_marks: bool,
     segments: Vec<Arc<HostList>>,
     /// Copies whose pages it armed for its shaders' undeclared writes
     /// ([`arm_undeclared`]), disarmed once it has landed.
@@ -1122,7 +1405,7 @@ impl Host {
 
     pub(crate) fn execute_flight1_on(
         &self,
-        segments: Vec<Arc<HostList>>,
+        mut segments: Vec<Arc<HostList>>,
         barrier_before: Vec<bool>,
         use_async_queue: bool,
     ) {
@@ -1162,6 +1445,9 @@ impl Host {
                 self.finish_flight_locked(&mut submitted, Some(v), None);
             }
         }
+        let snapshot = (prep_ranges_enabled() && flight_mark_snapshots_enabled()
+            && !use_async_queue && !crate::direct::active() && self.mark_for_slot(slot).is_some())
+            .then(|| self.mark_snapshot_for_slot(slot)).flatten();
         // Behind all flights in the air when every one is quiet at landing or
         // (`VICTORY_PREP_AHEAD=ranges`) has known writes: union what the
         // preparation must keep off.
@@ -1185,6 +1471,39 @@ impl Host {
         } else {
             (false, None)
         };
+        let queued_title_blit = queued_title_copies_enabled()
+            && segments.iter().any(|s| s.has_title_copy())
+            && {
+                let planned = if !behind {
+                    Err(0)
+                } else if segments.len() != 1 {
+                    Err(1)
+                } else if use_async_queue || crate::direct::active() || {
+                    let flight = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+                    flight.flights.iter().any(|f| f.is_async)
+                } {
+                    Err(2)
+                } else {
+                    let blocked = std::cell::Cell::new(false);
+                    self.queued_title_copy(&segments[0], |from, to, aliased| {
+                        let hit = ahead_of.as_ref().is_some_and(|w| w.blocks_queued_copy(from, to, aliased));
+                        blocked.set(blocked.get() || hit);
+                        !hit
+                    }).ok_or(if blocked.get() { 3 } else { 4 })
+                };
+                match planned {
+                    Ok(copy) => {
+                        segments[0] = copy;
+                        QUEUED_TITLE_COPIES.fetch_add(1, Ordering::Relaxed);
+                        true
+                    }
+                    Err(_reason) => {
+                        #[cfg(feature = "diagnostics")]
+                        QUEUED_COPY_FALLBACKS[_reason].fetch_add(1, Ordering::Relaxed);
+                        false
+                    }
+                }
+            };
         if !behind {
             if ahead && self.has_in_flight() {
                 AHEAD[2 + Early::NotQuiet as usize].fetch_add(1, Ordering::Relaxed);
@@ -1220,7 +1539,7 @@ impl Host {
         }
         let prep = {
             let run_refs: Vec<&HostList> = segments.iter().map(|s| &**s).collect();
-            self.prepare_submission(next, slot, &run_refs, &barrier_before, false)
+            self.prepare_submission(next, slot, &run_refs, &barrier_before, false, queued_title_blit)
         };
         if probing {
             let asked = PROBE_ASKED.with(|p| p.borrow_mut().take()).unwrap_or_default();
@@ -1231,13 +1550,38 @@ impl Host {
                 probe_compare(&landed, &asked);
             }
         }
-        // Still behind a flight in the air: it lands before this one runs if
-        // this one marks its writes, or if there is no second mark.
-        if behind && segments.iter().any(|s| s.marks_writes()) {
-            land_ahead(Early::Marks);
+        if behind && self.has_in_flight() {
+            let mixed_mark_storage = {
+                let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+                state.flights.iter().any(|f| f.captured_marks != snapshot.is_some())
+            };
+            let marks_writes = segments.iter().any(|s| s.marks_writes());
+            let must_land = mixed_mark_storage || marks_writes && (
+                snapshot.is_none() || AHEAD_OF.with(|ahead| {
+                    ahead.borrow().as_ref().is_some_and(|older| {
+                        let mut next = Writes::default();
+                        if segments.iter().any(|s| s.ahead_writes(&mut next).is_err()) {
+                            return true;
+                        }
+                        let next = next.behind();
+                        // Separate bitmaps do not version a copied buffer.
+                        // An earlier landing still owns its bytes and tracker.
+                        older.written.iter().chain(&older.whole)
+                            .any(|copy| next.written.contains(copy) || next.whole.contains(copy))
+                    })
+                })
+            );
+            if must_land {
+                land_ahead(Early::Marks);
+            }
         }
         if behind && self.has_in_flight() && self.mark_for_slot(slot).is_none() {
             land_ahead(Early::NoMark);
+        }
+        let shadowed_write_pending =
+            AHEAD_OF.with(|w| w.borrow().as_ref().is_some_and(|w| !w.shadowed_spans.is_empty()));
+        if shadowed_write_pending {
+            land_ahead(Early::ShadowedWrite);
         }
         PREPARING_AHEAD.with(|c| c.set(None));
         AHEAD_OF.with(|w| w.borrow_mut().take());
@@ -1287,6 +1631,9 @@ impl Host {
         crate::resource::life::note(0, crate::resource::life::SUBMITTED, fence_value, 0);
 
         let mut group = prep.lists;
+        if let Some(snapshot) = snapshot {
+            group.push(snapshot.list());
+        }
         if let Some(mark) = mark {
             mark.arm(fence_value);
             group.push(mark.list());
@@ -1366,7 +1713,13 @@ impl Host {
         let writes = (!quiet && prep_ranges_enabled())
             .then(|| {
                 let mut w = Writes::default();
-                segments.iter().all(|s| s.ahead_writes(&mut w)).then_some(w)
+                match segments.iter().try_for_each(|s| s.ahead_writes(&mut w)) {
+                    Ok(()) => Some(w),
+                    Err(reason) => {
+                        AHEAD_BLOCKERS[reason as usize].fetch_add(1, Ordering::Relaxed);
+                        None
+                    }
+                }
             })
             .flatten();
         let split_count = native_boundaries.len();
@@ -1374,6 +1727,7 @@ impl Host {
             fence_value,
             queue_fence_value,
             is_async,
+            captured_marks: snapshot.is_some(),
             segments,
             armed,
             uploads: prep.uploads,
@@ -1606,7 +1960,16 @@ impl Host {
                 .into_iter()
                 .chain(flight.segments.iter().map(|s| &**s))
                 .collect();
-            self.finish_post_gpu(
+            let captured = flight.captured_marks.then(|| {
+                if flight.waited && mark.is_some_and(|m| m.saw(flight.fence_value)) {
+                    self.mark_snapshot_for_slot(flight.slot).map_or([0; 2], |s| s.data)
+                } else {
+                    // A skipped tail must never consume a previous use of
+                    // this slot or parse a newer flight's live bitmaps.
+                    [0; 2]
+                }
+            });
+            crate::shadow::with_flight_bitmap_data(captured, || self.finish_post_gpu(
                 &run_refs,
                 flight.batch,
                 flight.heaps,
@@ -1615,7 +1978,7 @@ impl Host {
                 gpu_duration,
                 None,
                 done,
-            );
+            ));
         }
 
         // Its copy-back is done: what it armed is as anything else again.
@@ -2575,6 +2938,48 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert!(w.whole.contains(&2) && w.written.contains(&1) && !w.whole.contains(&1));
     }
 
+    #[test]
+    fn copy_source_writer_distinguishes_cpu_gpu_and_conservative_bounds() {
+        let page = crate::watch::PAGE;
+        TEST_TITLE_COPY_RANGES.with(|enabled| enabled.set(true));
+        let mut gpu = Writes::default();
+        gpu.declared(1, page + 8, page + 16);
+        gpu.whole(2, page, 2 * page);
+        let mut cpu = Writes::default();
+        cpu.shadowed_write(1, page + 12, page + 16);
+        gpu.merge(&cpu);
+        let w = gpu.behind();
+        assert!(w.copy_source_writer(page + 8, page + 12) == CopySourceWriter::Gpu);
+        assert!(w.copy_source_writer(page + 12, page + 16) == CopySourceWriter::Cpu);
+        assert!(w.overlaps(page + 20, page + 24));
+        assert!(w.copy_source_writer(page + 20, page + 24) == CopySourceWriter::Conservative);
+        TEST_TITLE_COPY_RANGES.with(|enabled| enabled.set(false));
+    }
+
+    #[test]
+    fn bounded_marks_keep_the_written_page_and_fall_back_for_unknown_writes() {
+        let Some(host) = host() else { return };
+        TEST_BOUNDED_MARKS.with(|enabled| enabled.set(true));
+        let (_, address, copy) = title_page();
+        let address = address as usize;
+        let page = crate::watch::PAGE;
+        let list = host.new_list().expect("host list");
+        list.defer_gpu_write(&copy, address + 32, 4, true);
+        let mut w = Writes::default();
+        list.ahead_writes(&mut w).ok().expect("bounded footprint");
+        let w = w.behind();
+        assert!(!w.marks);
+        assert!(w.overlaps(address, address + 1));
+        assert!(!w.overlaps(address + page, address + page + 1));
+        assert!(w.copy_source_writer(address + 32, address + 36) == CopySourceWriter::Conservative);
+
+        list.note_unknown_gpu_write();
+        let mut w = Writes::default();
+        list.ahead_writes(&mut w).ok().expect("conservative footprint");
+        assert!(w.marks);
+        TEST_BOUNDED_MARKS.with(|enabled| enabled.set(false));
+    }
+
     /// 64 KiB of zeroed title memory on its own pages (never freed: see
     /// [`launches_behind_once`]), and its host copy.
     fn title_page() -> (*mut u8, u64, Arc<crate::shadow::Shadow>) {
@@ -3088,6 +3493,185 @@ void main() {
         until_taken(|| ranges_overlap_once(host));
     }
 
+    #[test]
+    fn queued_title_copy_distinguishes_gpu_and_landing_writes() {
+        if !queued_title_copies_enabled() {
+            return;
+        }
+        let page = crate::watch::PAGE;
+        let mut writes = Writes::default();
+        writes.aliased_gpu_write(page, page + 4);
+        writes.cpu_write(2 * page, 2 * page + 4);
+        writes.declared(1, 3 * page + 4, 3 * page + 8);
+        let writes = writes.behind();
+        assert!(writes.overlaps(page, page + 4));
+        assert!(!writes.blocks_queued_copy(page, page + 4, true));
+        assert!(writes.blocks_queued_copy(page, page + 4, false));
+        assert!(writes.blocks_queued_copy(2 * page, 2 * page + 4, true));
+        assert!(writes.blocks_queued_copy(3 * page, 3 * page + 4, true));
+    }
+
+    #[test]
+    fn marked_flights_queue_and_publish_disjoint_copied_pages() {
+        if !flight_mark_snapshots_enabled() {
+            return;
+        }
+        let host = host().expect("test requires the Metal bridge");
+        let _mode = ModeGuard::with_prep_ranges();
+        crate::resource::evict_unused();
+        let page = crate::watch::PAGE as u64;
+        let a_at = crate::watch::tests::pool(1) as u64;
+        let b_at = crate::watch::tests::pool(1) as u64;
+        crate::shadow::register(0x9500, a_at, page);
+        crate::shadow::register(0x9501, b_at, page);
+        let a_shadow = crate::shadow::find(a_at, page).expect("tracked source page");
+        let b_shadow = crate::shadow::find(b_at, page).expect("tracked destination page");
+        let [bitmap, _] = crate::shadow::flight_bitmap_buffers().expect("shader bitmap");
+        let make = |address: u64, shadow: &Arc<crate::shadow::Shadow>, value: u32| {
+            let (bit, _) = shadow.mark_entry(address).expect("registered mark");
+            shadow.update(address as usize, crate::watch::PAGE);
+            let (upload, bytes) = host.upload_buffer(8).expect("upload value and mark");
+            // SAFETY: the 8-byte upload buffer holds two dwords.
+            unsafe {
+                bytes.cast::<u32>().write(value);
+                bytes.add(4).cast::<u32>().write(1 << (bit % 32));
+            }
+            let list = Arc::new(host.new_list().expect("marked list"));
+            list.copy_buffer(&shadow.buffer, shadow.offset(address), &upload, 0, 4);
+            list.copy_buffer(&bitmap, u64::from(bit / 32) * 4, &upload, 4, 4);
+            list.keep(&upload);
+            list.keep(&bitmap);
+            shadow.gpu_writes(&list, address, 4, true);
+            list.close();
+            list
+        };
+        let first = make(a_at, &a_shadow, 0x1122_3344);
+        let second = make(b_at, &b_shadow, 0xaabb_ccdd);
+        assert!(first.marks_writes() && second.marks_writes());
+        TEST_BOUNDED_MARKS.with(|v| v.set(true));
+        TEST_PAUSE_LANDING.store(true, Ordering::Release);
+        let mut gate = Gate::hold(host);
+        let before = ahead_counts();
+        host.execute_flight1(vec![first], vec![]);
+        host.execute_flight1(vec![second], vec![]);
+        let after = ahead_counts();
+        let newest = host.flight.lock().unwrap_or_else(|e| e.into_inner())
+            .flights.back().expect("two queued flights").queue_fence_value;
+        gate.open();
+        host.wait_for_queue(false, newest);
+        // SAFETY: both GPU flights have completed, and the landing worker is paused.
+        let read = |at| {
+            // SAFETY: the registered title page is still mapped.
+            unsafe { (at as *const u32).read_volatile() }
+        };
+        let before_land = (read(a_at), read(b_at));
+        host.finish_flight_now();
+        TEST_PAUSE_LANDING.store(false, Ordering::Release);
+        TEST_BOUNDED_MARKS.with(|v| v.set(false));
+        // SAFETY: both CPU copybacks have completed.
+        let after_land = (read(a_at), read(b_at));
+        crate::shadow::unregister(0x9500, a_at);
+        crate::shadow::unregister(0x9501, b_at);
+        drop((a_shadow, b_shadow));
+        crate::watch::tests::free(a_at as usize);
+        crate::watch::tests::free(b_at as usize);
+        assert_eq!(after[1] - before[1], 1, "second marked flight launched ahead");
+        assert_eq!(after[2 + Early::Marks as usize], before[2 + Early::Marks as usize]);
+        assert_eq!(before_land, (0, 0));
+        assert_eq!(after_land, (0x1122_3344, 0xaabb_ccdd));
+    }
+
+    #[test]
+    fn queued_title_copy_reads_a_marked_gpu_producer_on_the_same_queue() {
+        if !queued_title_copies_enabled() {
+            return;
+        }
+        let host = host().expect("test requires the Metal bridge");
+        let _mode = ModeGuard::with_prep_ranges();
+        crate::resource::evict_unused();
+        let (upload, input) = host.shared_buffer(64).expect("producer input");
+        let (source, src) = host.shared_buffer(64).expect("aliased source");
+        let (dest, dst) = host.shared_buffer(64).expect("aliased destination");
+        // SAFETY: these are the live CPU mappings of the three host buffers.
+        unsafe {
+            input.cast::<u32>().write_volatile(0x1357_2468);
+            src.cast::<u32>().write_volatile(0);
+            dst.cast::<u32>().write_volatile(0);
+        }
+        let source = crate::shadow::Shadow::new_aliased(source, src, 0, src as u64, 64, 0);
+        let dest = crate::shadow::Shadow::new_aliased(dest, dst, 0, dst as u64, 64, 0);
+        crate::shadow::register_aliased(source.clone());
+        crate::shadow::register_aliased(dest.clone());
+        let producer = Arc::new(host.new_list().expect("GPU producer"));
+        producer.copy_buffer(&source.buffer, 0, &upload, 0, 4);
+        producer.keep(&upload);
+        source.gpu_writes(&producer, src as u64, 4, true);
+        producer.note_marks();
+        producer.close();
+        let copy = Arc::new(host.new_list().expect("deferred copy"));
+        copy.defer_copy(dst, src, 4);
+        copy.close();
+        assert!(host.queued_title_copy(&copy, |_, _, _| false).is_none());
+        assert!(host.queued_title_copy(&copy, |_, _, _| true).is_some());
+
+        let mut gate = Gate::hold(host);
+        let before = ahead_counts();
+        host.execute_flight1(vec![producer], vec![]);
+        host.execute_flight1(vec![copy], vec![]);
+        let after = ahead_counts();
+        gate.open();
+        host.finish_flight_now();
+        crate::shadow::unregister_aliased(src as u64);
+        crate::shadow::unregister_aliased(dst as u64);
+        assert_eq!(after[1] - before[1], 1, "queued behind the GPU producer");
+        assert_eq!(after[2 + Early::Overlap as usize], before[2 + Early::Overlap as usize]);
+        assert_eq!(after[2 + Early::TitleCopy as usize], before[2 + Early::TitleCopy as usize]);
+        // SAFETY: the read is after both flights have landed.
+        assert_eq!(unsafe { dst.cast::<u32>().read_volatile() }, 0x1357_2468);
+    }
+
+    #[test]
+    fn queued_title_copy_between_copied_shadows_publishes_to_the_cpu() {
+        if !queued_title_copies_enabled() {
+            return;
+        }
+        let host = host().expect("test requires the Metal bridge");
+        let _mode = ModeGuard::with_prep_ranges();
+        crate::resource::evict_unused();
+        let (src, src_at, source) = distinct_title_page(0x9400);
+        let (dst, dst_at, dest) = distinct_title_page(0x9401);
+        assert!(!source.is_aliased() && !dest.is_aliased());
+        let value = 0x1357_2468u32;
+        // SAFETY: both pointers refer to the test's registered title pages.
+        unsafe { src.cast::<u32>().write_volatile(value) };
+        source.update(src_at as usize, 4);
+        // The result exactly equals the stale host bytes. A normal shader
+        // writeback would find no change and leave title memory at zero.
+        dest.write_host(dst_at, &value.to_ne_bytes());
+        let copy = Arc::new(host.new_list().expect("deferred copy"));
+        copy.defer_copy(dst, src, 4);
+        copy.close();
+        let previous = Arc::new(host.new_list().expect("preceding command list"));
+        previous.close();
+        let mut gate = Gate::hold(host);
+        let before = ahead_counts();
+        let queued = QUEUED_TITLE_COPIES.load(Ordering::Relaxed);
+        host.execute_flight1(vec![previous], vec![]);
+        host.execute_flight1(vec![copy], vec![]);
+        let cpu_before_fence = unsafe { dst.cast::<u32>().read_volatile() };
+        let after = ahead_counts();
+        gate.open();
+        host.finish_flight_now();
+        let cpu_after_fence = unsafe { dst.cast::<u32>().read_volatile() };
+        crate::shadow::unregister(0x9400, src_at);
+        crate::shadow::unregister(0x9401, dst_at);
+        assert_eq!(QUEUED_TITLE_COPIES.load(Ordering::Relaxed) - queued, 1);
+        assert_eq!(after[1] - before[1], 1, "queued while earlier GPU work was in flight");
+        assert_eq!(after[2 + Early::TitleCopy as usize], before[2 + Early::TitleCopy as usize]);
+        assert_eq!(cpu_before_fence, 0);
+        assert_eq!(cpu_after_fence, value);
+    }
+
     fn ranges_overlap_once(host: &Host) -> bool {
         crate::resource::evict_unused();
         let (a_ptr, a, a_copy) = title_page();
@@ -3115,6 +3699,90 @@ void main() {
             assert_eq!(a_ptr.add(32).cast::<u32>().read_volatile(), 0x3333_0003);
         }
         taken
+    }
+
+    #[test]
+    fn prep_ranges_lands_shadowed_write_before_reading_its_page_or_launching() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        TEST_SHADOWED_WRITES.with(|enabled| enabled.set(true));
+        for same_page in [true, false] {
+            until_taken(|| shadowed_write_once(host, same_page));
+        }
+        TEST_SHADOWED_WRITES.with(|enabled| enabled.set(false));
+    }
+
+    fn shadowed_write_once(host: &Host, same_page: bool) -> bool {
+        let (a_ptr, a, a_copy) = title_page();
+        let (b_ptr, b, b_copy) = title_page();
+        let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
+        // SAFETY: b is a writable title page.
+        unsafe { b_ptr.cast::<u32>().write_volatile(0x1122_3344) };
+        a_copy.update(a as usize, crate::watch::PAGE);
+        let writer = Arc::new(host.new_list().expect("writer"));
+        writer.defer_write(a_ptr.wrapping_add(32), Written::Value(0x1234_5678), 4);
+        writer.close();
+        let before = ahead_counts();
+        TEST_PAUSE_LANDING.store(true, Ordering::Release);
+        host.execute_flight1(vec![writer], vec![]);
+        let (copy, address, expected) = if same_page {
+            (&a_copy, a + 32, 0x1234_5678)
+        } else {
+            (&b_copy, b, 0x1122_3344)
+        };
+        host.execute_flight1(vec![reads(host, copy, address, &out)], vec![]);
+        let after = ahead_counts();
+        TEST_PAUSE_LANDING.store(false, Ordering::Release);
+        host.finish_flight_now();
+        let gate = if same_page { Early::Overlap } else { Early::ShadowedWrite };
+        // SAFETY: both flights have landed, and these mappings are live.
+        unsafe {
+            assert_eq!(out_ptr.cast::<u32>().read_volatile(), expected);
+            assert_eq!(a_ptr.add(32).cast::<u32>().read_volatile(), 0x1234_5678);
+        }
+        after[0] - before[0] == 1 && after[2 + gate as usize] - before[2 + gate as usize] == 1
+    }
+
+    #[test]
+    fn prep_title_copy_ranges_allows_disjoint_copy_and_waits_for_source_write() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        TEST_TITLE_COPY_RANGES.with(|enabled| enabled.set(true));
+        for overlaps_source in [false, true] {
+            until_taken(|| title_copy_ranges_once(host, overlaps_source));
+        }
+        TEST_TITLE_COPY_RANGES.with(|enabled| enabled.set(false));
+    }
+
+    fn title_copy_ranges_once(host: &Host, overlaps_source: bool) -> bool {
+        let (_, a, a_copy) = title_page();
+        let (src_ptr, _, _) = title_page();
+        let (dst_ptr, _, _) = title_page();
+        // SAFETY: src_ptr is writable title memory.
+        unsafe { src_ptr.cast::<u32>().write_volatile(0x1122_3344) };
+        let before = ahead_counts();
+        TEST_PAUSE_LANDING.store(true, Ordering::Release);
+        host.execute_flight1(vec![writes_back(host, &a_copy, a, 0xCAFE_BABE)], vec![]);
+        let list = Arc::new(host.new_list().expect("copy list"));
+        let src = if overlaps_source { a as *const u8 } else { src_ptr };
+        list.defer_copy(dst_ptr, src, 4);
+        list.close();
+        host.execute_flight1(vec![list], vec![]);
+        let after = ahead_counts();
+        TEST_PAUSE_LANDING.store(false, Ordering::Release);
+        host.finish_flight_now();
+        // SAFETY: both flights have landed, and the destination is still live.
+        assert_eq!(
+            unsafe { dst_ptr.cast::<u32>().read_volatile() },
+            if overlaps_source { 0xCAFE_BABE } else { 0x1122_3344 },
+        );
+        let waits = after[2 + Early::TitleCopy as usize] - before[2 + Early::TitleCopy as usize];
+        after[0] - before[0] == 1 && waits == u64::from(overlaps_source)
+            && after[1] - before[1] == u64::from(!overlaps_source)
     }
 
     /// A submission whose shaders mark their writes is prepared behind a

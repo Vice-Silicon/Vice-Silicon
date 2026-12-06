@@ -51,7 +51,7 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline, TargetFormats};
 use super::schedule::{
-    COMPUTE_BUDGET, Lane, PriorityQueue, WaitBudgets, lane_for, sync_compute_enabled,
+    Lane, PriorityQueue, WaitBudgets, compute_pipeline_budget, lane_for, sync_compute_enabled,
 };
 
 /// What a host pipeline is made from, and the host pipeline once made.
@@ -534,7 +534,7 @@ fn wait(p: &Pending, frame: u64) {
             shaders = ?p.shaders,
             frame,
             waited_ms = outcome.waited.as_millis() as u64,
-            budget_secs = COMPUTE_BUDGET.as_secs(),
+            budget_secs = compute_pipeline_budget().as_secs(),
             "compute dispatch dropped: pipeline was not ready within the compute wait budget"
         );
     }
@@ -552,7 +552,7 @@ fn wait(p: &Pending, frame: u64) {
     if outcome.pipeline_timed_out && !p.compute_given_up.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             shaders = ?p.shaders,
-            budget_secs = COMPUTE_BUDGET.as_secs(),
+            budget_secs = compute_pipeline_budget().as_secs(),
             "compute pipeline exceeded per-pipeline wait budget; falling back to the normal frame budget"
         );
     }

@@ -34,6 +34,8 @@ pub(crate) struct Times {
 struct State {
     /// The latest end of GPU work so far.
     until: u64,
+    until_submission: u64,
+    until_seq: u64,
     /// The submission of the command buffer before.
     submission: u64,
     /// The current submission's first command buffer: its kernel start.
@@ -55,6 +57,8 @@ struct Sums {
     gaps: u64,
     gaps_over_ms: u64,
     longest: u64,
+    longest_edge: [u64; 4],
+    longest_before_schedule: u64,
     /// From a submission's first commit to the GPU starting on it.
     first_lag: u64,
     firsts: u64,
@@ -68,6 +72,8 @@ struct Sums {
 
 static STATE: Mutex<State> = Mutex::new(State {
     until: 0,
+    until_submission: 0,
+    until_seq: 0,
     submission: 0,
     first_committed: 0,
     sums: Sums {
@@ -77,6 +83,8 @@ static STATE: Mutex<State> = Mutex::new(State {
         gaps: 0,
         gaps_over_ms: 0,
         longest: 0,
+        longest_edge: [0; 4],
+        longest_before_schedule: 0,
         first_lag: 0,
         firsts: 0,
         tail: 0,
@@ -127,14 +135,22 @@ pub(crate) fn finished(t: Times) {
         s.sums.latency += gap - cpu;
         s.sums.gaps += 1;
         s.sums.gaps_over_ms += u64::from(gap >= 1_000_000);
-        s.sums.longest = s.sums.longest.max(gap);
+        if gap > s.sums.longest {
+            s.sums.longest = gap;
+            s.sums.longest_edge = [s.until_submission, s.until_seq, t.submission, t.seq];
+            s.sums.longest_before_schedule = cpu;
+        }
         TOTAL_STARVED.fetch_add(cpu, Ordering::Relaxed);
         TOTAL_LATENCY.fetch_add(gap - cpu, Ordering::Relaxed);
     }
     let busy = t.end.saturating_sub(t.start.max(until));
     TOTAL_BUSY.fetch_add(busy, Ordering::Relaxed);
     TOTAL_BUFFERS.fetch_add(1, Ordering::Relaxed);
-    s.until = until.max(t.end);
+    if t.end > until {
+        s.until = t.end;
+        s.until_submission = t.submission;
+        s.until_seq = t.seq;
+    }
     s.sums.command_buffers += 1;
     if t.last && t.kernel_start != 0 {
         s.sums.tail += t.end.saturating_sub(t.kernel_start);
@@ -166,7 +182,7 @@ pub(crate) fn line(unit: &str, per: f64, secs: f64, busy: u64, encoders: u64) ->
     let ms = |ns: u64| ns as f64 / 1e6 / per;
     let wall = secs * 1e3 / per;
     let avg = |ns: u64, n: u64| ns as f64 / 1e6 / n.max(1) as f64;
-    format!(
+    let mut line = format!(
         "victory-d3d12: GPU timeline per {unit}: busy {:.1} ms of {wall:.1} ({:.0}%), {:.1} us of GPU time an encoder; \
          idle between command buffers {:.1} ms: {:.1} waiting for the next submission, {:.1} for the rest of a submission \
          to be encoded, {:.1} after a commit ({:.0} gaps, {:.1} of them 1 ms or more, the longest {:.2} ms); \
@@ -190,7 +206,20 @@ pub(crate) fn line(unit: &str, per: f64, secs: f64, busy: u64, encoders: u64) ->
         avg(sums.tail, sums.lasts),
         avg(sums.span, sums.lasts),
         sums.command_buffers as f64 / per,
-    )
+    );
+    if sums.longest >= 100_000_000 {
+        use std::fmt::Write;
+        let [from, from_seq, to, to_seq] = sums.longest_edge;
+        let before = sums.longest_before_schedule;
+        let _ = write!(
+            line,
+            "; longest gap submission {from} buffer #{from_seq} -> {to} buffer #{to_seq} \
+             ({:.2} ms before Metal kernel start, {:.2} ms after)",
+            before as f64 / 1e6,
+            (sums.longest - before) as f64 / 1e6,
+        );
+    }
+    line
 }
 
 /// GPU totals since the start, in nanoseconds: busy, idle with the next

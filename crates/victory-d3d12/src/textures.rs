@@ -105,6 +105,15 @@ pub(crate) fn describe(
 /// The `WMTTextureUsage` of a texture of `desc` in Metal pixel format
 /// `metal`.
 pub(crate) fn usage(desc: &D3D12_RESOURCE_DESC, metal: u32) -> u32 {
+    let flags = desc.Flags;
+    // Typed, depth-only attachments with SRVs forbidden use the base Metal
+    // texture for every DSV. No format view or shader access is needed.
+    if flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+        && flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).0 == 0
+        && matches!(desc.Format, DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_D32_FLOAT)
+    {
+        return texture_usage::RENDER_TARGET;
+    }
     let mut usage = texture_usage::SHADER_READ | texture_usage::PIXEL_FORMAT_VIEW;
     if desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 {
         usage |= texture_usage::SHADER_WRITE;

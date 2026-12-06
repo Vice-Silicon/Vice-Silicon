@@ -30,13 +30,23 @@ pub(crate) fn msc(gpu: &Gpu) -> Option<&'static Msc> {
 /// victorymsc converts to DXIL first), `<digest>.metallib` and
 /// `<digest>.json` (the converter's reflection), to look at outside the
 /// game (`xcrun metal-objdump -d <digest>.metallib` shows its AIR).
+/// `VICTORY_D3D12_DUMP_DIGESTS` optionally limits this to a comma-separated
+/// list of the digests printed by the GPU profiler.
 pub(crate) fn dump(input: &[u8], converted: &victory_metal::Converted) {
     static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    static DIGESTS: OnceLock<Option<String>> = OnceLock::new();
     let Some(dir) = DIR.get_or_init(|| std::env::var_os("VICTORY_D3D12_DUMP").map(Into::into))
     else {
         return;
     };
     let name = digest(input);
+    if DIGESTS
+        .get_or_init(|| std::env::var("VICTORY_D3D12_DUMP_DIGESTS").ok())
+        .as_ref()
+        .is_some_and(|filter| !filter.split(',').any(|digest| digest.trim() == name))
+    {
+        return;
+    }
     let _ = std::fs::write(dir.join(format!("{name}.in")), input);
     let _ = std::fs::write(dir.join(format!("{name}.metallib")), &converted.metallib);
     let _ = std::fs::write(dir.join(format!("{name}.json")), &converted.reflection);

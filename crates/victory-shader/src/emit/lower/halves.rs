@@ -287,26 +287,42 @@ impl Lower<'_> {
         }
         let dwords = group.div_ceil(2 * HALF) * 2;
         let (words, borrowed) = self.exchange_words(dwords)?;
-        let f = self.relabelled_flat();
-        let five = self.s.m.i32(5);
-        let slot = self.s.m.bin(at, Bin::LShr, f, five);
-        self.group_sync(at);
-        let saved = borrowed.then(|| self.borrow(f, at));
-        let mine = self.s.m.element(at, words, slot);
-        self.s.m.store(at, mine, own);
-        self.group_sync(at);
-        let host_waves = group.div_ceil(HALF);
-        let mut acc = zero;
-        for w in 0..host_waves {
-            let idx = self.s.m.i32(w);
-            let ptr = self.s.m.element(at, words, idx);
-            let val = self.s.m.load(at, ptr);
-            acc = self.s.m.bin(at, Bin::Or, acc, val);
-        }
+        let flat = self.relabelled_flat();
+        let saved = if borrowed {
+            self.group_sync(at);
+            Some(self.borrow(flat, at))
+        } else {
+            None
+        };
+        let clear = self.s.m.new_block();
+        let cleared = self.s.m.new_block();
+        let publish = self.s.m.new_block();
+        let read = self.s.m.new_block();
+        let vote = self.s.m.element(at, words, zero);
+        let first_thread = self.s.m.cmp(at, pred::EQ, flat, zero);
+        self.s.m.terminate(at, Term::CondBr(first_thread, clear, cleared));
+        self.s.m.atomic(clear, Rmw::Xchg, vote, zero);
+        self.s.m.terminate(clear, Term::Br(cleared));
+
+        self.group_sync(cleared);
+        let mask = self.s.m.i32(HALF - 1);
+        let lane = self.s.m.bin(cleared, Bin::And, flat, mask);
+        let leader = self.s.m.cmp(cleared, pred::EQ, lane, zero);
+        let active = self.s.m.cmp(cleared, pred::NE, own, zero);
+        let publishes = self.s.m.bin(cleared, Bin::And, leader, active);
+        self.s.m.terminate(cleared, Term::CondBr(publishes, publish, read));
+        let one = self.s.m.i32(1);
+        self.s.m.atomic(publish, Rmw::Or, vote, one);
+        self.s.m.terminate(publish, Term::Br(read));
+
+        self.group_sync(read);
+        let result = self.s.m.atomic(read, Rmw::Or, vote, zero);
+        self.group_sync(read);
         if let Some(saved) = saved {
-            self.give_back(f, saved, at);
+            self.give_back(flat, saved, read);
         }
-        Ok(self.s.m.cmp(at, pred::NE, acc, zero))
+        self.cur = read;
+        Ok(self.s.m.cmp(read, pred::NE, result, zero))
     }
 
     /// What each half of this lane's console wave gave as `own` (a dword

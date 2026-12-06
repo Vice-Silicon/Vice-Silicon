@@ -153,6 +153,7 @@ enum Op {
     Phi(Vec<(V, usize)>),
     /// `getelementptr` over the pointee type, from a pointer.
     Gep(Ty, V, Vec<V>),
+    Alloca(Ty, V),
     Load(V),
     /// Pointer, value.
     Store(V, V),
@@ -573,6 +574,13 @@ impl Module {
         let ty = self.ptr_in(elem, space);
         let zero = self.i32(0);
         self.push(block, ty, Op::Gep(arr, ptr, vec![zero, index]))
+    }
+    /// One function-local slot, aligned to match this emitter's loads and stores.
+    #[allow(dead_code)] // The Wave64 state-machine emitter will call this.
+    pub fn local_slot(&mut self, ty: Ty) -> V {
+        let pointer = self.ptr(ty);
+        let count = self.i32(1);
+        self.push(0, pointer, Op::Alloca(ty, count))
     }
     pub fn load(&mut self, block: usize, ptr: V) -> V {
         let TypeDef::Ptr(ty, _) = self.types[self.type_of(ptr).0 as usize] else {
@@ -1224,6 +1232,11 @@ impl Module {
                         r.extend(idx.iter().map(|&i| rel(i)));
                         w.record(43, &r);
                     }
+                    Op::Alloca(ty, count) => {
+                        // Explicit element type, absolute count ID, and 4-byte alignment.
+                        w.record(19, &[u64::from(ty.0), u64::from(self.type_of(*count).0),
+                            u64::from(abs(*count)), (1 << 6) | 3]);
+                    }
                     // Alignment 4 (log2 + 1), not volatile.
                     Op::Load(p) => w.record(20, &[rel(*p), u64::from(inst.ty.0), 3, 0]),
                     Op::Store(p, v) => w.record(44, &[rel(*p), rel(*v), 3, 0]),
@@ -1324,7 +1337,7 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
             f(*a);
             f(*b);
         }
-        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) => f(*v),
+        Op::Cast(_, v) | Op::Extract(v, _) | Op::Alloca(_, v) | Op::Load(v) => f(*v),
         Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
             f(*a);
             f(*b);
@@ -1457,6 +1470,27 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_slot_is_serialized_across_blocks() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let output_ty = m.func_ty(void, vec![i32t]);
+        let output = m.function("output", output_ty, None, false);
+        let entry = m.new_block();
+        let exit = m.new_block();
+        let slot = m.local_slot(i32t);
+        let value = m.i32(40);
+        m.store(entry, slot, value);
+        m.terminate(entry, Term::Br(exit));
+        let result = m.load(exit, slot);
+        m.call(exit, output, vec![result]);
+        m.terminate(exit, Term::Ret);
+        assert!(m.write().starts_with(b"BC\xc0\xde"));
+    }
 
     #[test]
     fn vbr_and_blocks() {

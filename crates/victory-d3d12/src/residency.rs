@@ -45,13 +45,15 @@ fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether every allocation is resident through the set
-/// (`VICTORY_D3D12_NO_RESIDENCY` turns the set off, for comparing).
+/// Whether to maintain the global residency set. The tile mapping set
+/// has its own switch and lifetime.
+fn global_set_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_D3D12_NO_RESIDENCY").is_none())
+}
+
+/// Whether every allocation is resident through the global set.
 pub(crate) fn active() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *OFF.get_or_init(|| std::env::var_os("VICTORY_D3D12_NO_RESIDENCY").is_some()) {
-        return false;
-    }
     ACTIVE.load(Ordering::Acquire)
 }
 
@@ -190,7 +192,7 @@ fn flush_tiles(gpu: &Gpu, done: u64) {
 
 /// `h` joins the set at the next submission.
 pub(crate) fn add(h: Handle) {
-    if h != 0 {
+    if h != 0 && global_set_enabled() {
         state().pending.push(h);
     }
 }
@@ -270,7 +272,7 @@ fn flush_inner(gpu: &Gpu, force_remove: bool) {
     let done = submit::done_ticket();
     flush_tiles(gpu, done);
     let mut s = state();
-    let needs_add = !s.failed && (s.set == 0 || !s.pending.is_empty());
+    let needs_add = global_set_enabled() && !s.failed && (s.set == 0 || !s.pending.is_empty());
     let mut ready_in_set = 0usize;
     let mut ready_other = 0usize;
     for &(_, in_set, t) in &s.retired {

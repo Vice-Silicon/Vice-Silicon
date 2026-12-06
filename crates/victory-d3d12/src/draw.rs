@@ -458,8 +458,22 @@ fn open(
     depth: Option<views::Target>,
     clear: Option<&Clear>,
     area: Option<(u32, u32)>,
+    discard_attachment: Option<Handle>,
 ) -> bool {
     let (mut info, width, height) = pass_info(colors, depth, clear, area);
+    if let Some(texture) = discard_attachment {
+        for color in &mut info.colors {
+            if color.texture == texture && color.load_action == rm::LOAD {
+                color.load_action = rm::LOAD_DONT_CARE;
+            }
+        }
+        if info.depth.texture == texture && info.depth.load_action == rm::LOAD {
+            info.depth.load_action = rm::LOAD_DONT_CARE;
+        }
+        if info.stencil.texture == texture && info.stencil.load_action == rm::LOAD {
+            info.stencil.load_action = rm::LOAD_DONT_CARE;
+        }
+    }
     let Some(encoder) = batch.render(&mut info) else {
         eprintln!("victory-d3d12: Metal refused a render pass");
         return false;
@@ -540,6 +554,7 @@ pub(crate) fn clear(
             &colors,
             depth.as_ref().map(one),
             Some(&to),
+            None,
             None,
         ) {
             batch.end();
@@ -696,6 +711,7 @@ pub(crate) fn draw(
     indirect: Option<(Handle, u64)>,
     groups: Option<(Handle, u64)>,
 ) {
+    let discard_attachment = batch.discard_attachment.take();
     let Some(p) = pipeline.and_then(|p| p.cast_object_ref::<Pipeline>().ok()) else {
         stub("a draw without a pipeline");
         return;
@@ -738,7 +754,7 @@ pub(crate) fn draw(
     let area = (gfx.colors.is_empty() && depth.is_none()).then(|| attachmentless_area(gfx));
     let same = matches!(&batch.open, Open::Render(o)
         if o.colors == gfx.colors && o.depth == depth && area.is_none_or(|a| (o.width, o.height) == a));
-    if !same && !open(gpu, batch, &gfx.colors, depth, None, area) {
+    if !same && !open(gpu, batch, &gfx.colors, depth, None, area, discard_attachment) {
         return;
     }
     if indirect.is_some() && g.geometry.is_some() && groups.is_none() {
@@ -765,13 +781,17 @@ pub(crate) fn draw(
             .map(|v| v.3),
         _ => None,
     };
-    let mut compile_started = None;
+    let mut compile_time = std::time::Duration::ZERO;
     let variant = match known {
         Some(pso) => Ok((pso, false)),
         None => {
-            compile_started = Some(std::time::Instant::now());
+            let started = std::time::Instant::now();
             submit::phase(submit::Phase::PipelineVariant);
             let variant = g.variant_made(gpu, strides);
+            if matches!(&variant, Ok((_, true)) | Err(_)) {
+                compile_time = started.elapsed();
+                batch.inline_pso += compile_time;
+            }
             submit::phase(submit::Phase::Encoding);
             if let (Ok((pso, _)), Open::Render(pass)) = (&variant, &mut batch.open)
                 && pass.bound.on
@@ -793,12 +813,7 @@ pub(crate) fn draw(
     };
     if made {
         submit::add(submit::S::DrawCompiles, 1);
-        if let Some(started) = compile_started {
-            submit::add(
-                submit::S::DrawCompileUs,
-                started.elapsed().as_micros() as u64,
-            );
-        }
+        submit::add(submit::S::DrawCompileUs, compile_time.as_micros() as u64);
     }
     batch.drew();
     let Batch {
