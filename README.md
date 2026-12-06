@@ -1,10 +1,28 @@
-<p align="center"><img src="docs/images/banner.svg" alt="VIctory for macOS: a neon tropical sunset with palm trees, a coastal skyline and a MacBook on the shore"></p>
+# Vice Silicon — GTA VI on Apple Silicon (Direct Metal)
 
-<h1 align="center">VIctory for macOS</h1>
+**Community & Dev Discord:** https://discord.gg
+
+Vice Silicon is an active Apple Silicon build & optimization branch of `VIctory-macOS`, focused on getting GTA VI (Xbox Series S build) running smoothly on **16 GB+ Macs** using Direct Metal, MetalFX upscaling, and AI-assisted Rust/shader optimization.
+
+### Current Progress (Base M4 MacBook Pro, 16 GB)
+* **Completed 120/120-frame movement captures** in Series S mode (`1080p` MetalFX output) without hitting memory cutoffs.
+* **Shader translation:** Wave64 non-EXEC mask joins lowered to 32-lane Metal SIMD (`02384a60fda6f2d0` compiling cleanly) and linked mesh outputs packed under Metal's 32 KiB limit.
+* **Memory & Pacing:** Added cold loose-shadow eviction (`512 MiB` budget), direct 182.5 MB physical mapping aliasing (`VICTORY_ALIAS_MAPPED=1`), same-queue GPU title blits (`VICTORY_GPU_TITLE_COPIES=1`), and per-slot write-mark overlap in `flight.rs`.
+* **Current Focus (Road to 10 → 30 FPS):** Cutting remaining pre-submission CPU/fence waits, reducing GPU encoder/barrier overhead, and keeping peak RAM safely below 11 GiB on 16 GB Macs.
+
+### How to Contribute or Test
+* **Builders & AI Coders:** Fork this repo and open a **Pull Request** against `main`—see `crates/victory-gpu/`, `crates/victory-d3d12/`, and `crates/victory-shader/`.
+* **Testers:** Grab the prebuilt launcher from **Releases** (or build from source below) and open an **Issue** or post in Discord with your Mac chip, RAM, FPS, and logs.
+
+---
+
+<p align="center"><img src="docs/images/banner.svg" alt="Vice Sillicon: a neon tropical sunset with palm trees, a coastal skyline and a MacBook on the shore"></p>
+
+<h1 align="center">Vice Sillicon</h1>
 
 <p align="center">
 Grand Theft Auto VI is only out on consoles. This project runs the Xbox Series build on Apple Silicon Macs, from a copy of the game that you own.<br>
-It is built on <a href="https://github.com/Marvisak/VIctory">VIctory</a>, which does the same on Windows, and it brings that work to the Mac through Wine and Metal.
+Vice Sillicon builds on <a href="https://github.com/pragyaangaur/VIctory-macOS">VIctory for macOS</a> and the original <a href="https://github.com/Marvisak/VIctory">VIctory</a> project. It runs through Wine and Metal.
 </p>
 
 <p align="center">
